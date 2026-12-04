@@ -1,0 +1,10 @@
+// One native backend for both in-process Goose execution and compiled users.
+// No SQL algorithms or test-only allocation hooks belong in this package.
+c_sources = ["../platform/native.c", "../platform/ffi.c", "../platform/host.c", "../platform/arrow.c", "../platform/trace.c", "../platform/public_records.c"];
+c_sources_linux = ["../platform/linux/io.c"];
+c_sources_macos = ["../platform/macos/io.c"];
+c_sources_windows = ["../platform/windows/io.c"];
+c_flags_cc = ["-std=c11", "-fno-fast-math", "-ffp-contract=off"];
+c_libs_linux = ["pthread"];
+c_libs_macos = ["pthread"];
+c_libs_windows = ["ntdll", "bcrypt", "advapi32"];

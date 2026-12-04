@@ -1,0 +1,40 @@
+import goossql from "../../src";
+import goossql.memory;
+import goossql.statement_metrics;
+
+fn main() {
+    var broker = gs_memory::Broker {}; assert(gs_memory::init(broker,1,1048576) == 0);
+    let created = gs_memory::open(broker,gs_memory::Limits {}); assert(created.status == 0); var owner = created.handle;
+    assert(gs_memory::begin_observation(broker,owner,1,0,0) == 0);
+    var first = gs_memory::reserve(broker,owner,gs_memory::QUERY,256,128); assert(first.status == 0);
+    assert(gs_memory::commit(broker,first.handle) == 0);
+    let a = gs_memory::finish_observation(broker,owner,1);
+    assert(a.status == 0 && a.value.live == 128 && a.value.retained == 256);
+    assert(a.value.peak_live == 128 && a.value.peak_retained == 256);
+    assert(gs_memory::begin_observation(broker,owner,2,0,0) == 0);
+    var second = gs_memory::reserve(broker,owner,gs_memory::QUERY,512,512); assert(second.status == 0);
+    assert(gs_memory::commit(broker,second.handle) == 0);
+    let b = gs_memory::finish_observation(broker,owner,2);
+    assert(b.status == 0 && b.value.live == 512 && b.value.peak_live == 512 && b.value.peak_retained == 512);
+    assert(gs_memory::begin_observation(broker,owner,1,a.value.live,a.value.retained) == 0);
+    assert(gs_memory::begin_observation(broker,owner,2,b.value.live,b.value.retained) == gs_memory::BUSY);
+    assert(gs_memory::reuse_live(broker,owner,gs_memory::QUERY,64) == 0);
+    var pending = gs_memory::reserve(broker,owner,gs_memory::QUERY,64,64); assert(pending.status == 0);
+    assert(gs_memory::release_reservation(broker,pending.handle) == 0);
+    assert(gs_memory::begin_observation(broker,owner,1,0,0) == 0);
+    assert(gs_memory::reuse_live(broker,owner,gs_memory::QUERY,32) == 0);
+    let nested = gs_memory::finish_observation(broker,owner,1);
+    assert(nested.status == 0 && nested.value.depth == 1 && nested.value.live == 224);
+    let resumed = gs_memory::finish_observation(broker,owner,1);
+    assert(resumed.status == 0 && resumed.value.depth == 0 && resumed.value.live == 224);
+    assert(resumed.value.retained == 256 && resumed.value.peak_live == 256 && resumed.value.peak_retained == 320);
+    assert(gs_memory::finish_observation(broker,owner,1).status == gs_memory::MISUSE);
+    var metrics = gs_statement_metrics::Carrier { workspace_live: resumed.value.live, workspace_retained: resumed.value.retained };
+    gs_statement_metrics::record(metrics,gs_statement_metrics::Counters { peak_live_bytes: resumed.value.peak_live, peak_retained_bytes: resumed.value.peak_retained });
+    gs_statement_metrics::reset(metrics);
+    assert(metrics.value.counters.peak_live_bytes == 0 && metrics.value.counters.peak_retained_bytes == 0);
+    assert(metrics.workspace_live == 224 && metrics.workspace_retained == 256);
+    assert(gs_memory::release_live(broker,owner,gs_memory::QUERY,736) == 0);
+    assert(gs_memory::close(broker,owner) == 0);
+    print("isolated interleaved statement peaks, nested scopes, admitted overlap, reused capacity and reset baselines: ok");
+}

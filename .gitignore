@@ -1,0 +1,26 @@
+# Build products, bootstrapped tools, and verification evidence
+/build/
+
+# Downloaded Goose release (the build pins its own compiler)
+/goose-v[0-9]*/
+/goose-v[0-9]*.tar.gz
+/goose-v[0-9]*.zip
+
+# Standalone inventory build products
+/examples/inventory/inventory
+/examples/inventory/inventory-report
+/examples/inventory/inventory-goose-report
+/examples/inventory/inventory_report_bridge.o
+/examples/inventory/inventory_report_generated.c
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Private development notes and environment overrides
+/.local/
+.env
+.env.*
+
+# macOS Finder metadata
+.DS_Store
