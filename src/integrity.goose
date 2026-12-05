@@ -25,15 +25,17 @@ struct Finding {
 struct Result {
     status: i32 = 0, cleanup_status: i32 = 0, finding: Finding = Finding {},
     pages_read: u64 = 0, rows_checked: u64 = 0, index_entries: u64 = 0,
-    native_status: i32 = 0, native_error: gs_native::Error = gs_native::Error {}
+    native_status: i32 = 0, native_error: gs_native::Error = gs_native::Error {}, subcode: u32 = 0
 }
 struct Frame { page: u64 = gs_page::NULL_PAGE, child: i64 = -1, level: i64 = -1 }
 struct Scratch {
     page: u8[:], other: u8[:], previous: u8[:], stack: Frame[:],
     ownership: gs_integrity_ownership::State
 }
-fn fail(result: Result&, status: i32, code: u32, page: u64, object: u64, row: u64, detail: const u8[:]) -> i32 {
-    result.status = status; result.finding = Finding { code: code, page_id: page, object_id: object, row_id: row };
+fn fail(result: Result&, status: i32, code: u32, page: u64, object: u64, row: u64,
+        detail: const u8[:], subcode: u32 = 0) -> i32 {
+    result.status = status; result.subcode = subcode;
+    result.finding = Finding { code: code, page_id: page, object_id: object, row_id: row };
     let n = min(detail.len,result.finding.detail.len);
     result.finding.detail[..n].move_from(detail[..n]); result.finding.detail_bytes = n; return status;
 }
@@ -49,12 +51,12 @@ fn read<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, db: i64, id
         return fail(result,status,HEADER,id,0,0,"page read, checksum, sequence or header");
     } return 0;
 }
-fn claim<C,Poll>(broker: gs_memory::Broker&, external: gs_integrity_ownership::External, scratch: Scratch&,
+fn claim<C,Poll>(broker: gs_memory::Broker&, external: gs_query_sort::Workspace, scratch: Scratch&,
     result: Result&, id: u64, object: u64, row: u64, meter: gs_work::Meter&, context: C&) -> i32 {
     let status = gs_integrity_ownership::visit(broker,external,scratch.ownership,id,meter,context,Poll);
     return if status == 0 { 0 } else { fail(result,status,OWNERSHIP,id,object,row,"cycle, duplicate ownership or reference limit") };
 }
-fn overflow<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, external: gs_integrity_ownership::External,
+fn overflow<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, external: gs_query_sort::Workspace,
     scratch: Scratch&, result: Result&, tree: gs_btree::Tree, cell: gs_tree_page::Cell,
     meter: gs_work::Meter&, context: C&) -> i32 {
     var remaining: i64 = cell.logical_length - cell.payload_length; var id = cell.first_overflow;
@@ -76,7 +78,7 @@ fn overflow<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, externa
 // detects cross-tree aliases. CLRS §22.3 DFS, Bayer/McCreight B+ trees:
 // https://doi.org/10.1007/BF00288683 . O(P*H + key bytes) reads, H<=64,
 // O(H + one page + one previous cell) traversal scratch; no recursive ROOT SCC.
-fn walk<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, external: gs_integrity_ownership::External,
+fn walk<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, external: gs_query_sort::Workspace,
     tree: gs_btree::Tree, scratch: Scratch&, result: Result&, meter: gs_work::Meter&, context: C&) -> i32 {
     var depth: i64 = 0; scratch.stack[0] = Frame { page: tree.root };
     var previous_leaf = gs_page::NULL_PAGE; var expected_next = gs_page::NULL_PAGE; var previous_length: i64 = 0;
@@ -134,7 +136,7 @@ fn walk<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, external: g
     return if expected_next == gs_page::NULL_PAGE { 0 } else { fail(result,gs_page::CORRUPT,SIBLING,previous_leaf,tree.owner,0,"last leaf has successor") };
 }
 fn free_pages<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, db: i64,
-    external: gs_integrity_ownership::External, scratch: Scratch&, result: Result&, meter: gs_work::Meter&, context: C&) -> i32 {
+    external: gs_query_sort::Workspace, scratch: Scratch&, result: Result&, meter: gs_work::Meter&, context: C&) -> i32 {
     var id = pager.databases[db].committed_state.free_head;
     while id != gs_page::NULL_PAGE {
         var status = claim(broker,external,scratch,result,id,1,0,meter,context,Poll); if status != 0 { return status; }
@@ -195,7 +197,7 @@ fn load_catalog<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, db:
 // For FULL SQL data checks call integrity_logical.check after this succeeds.
 fn physical<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, db: i64, mode: u8,
     contract: gs_format::Contract, lease: gs_host::Lease, cache: gs_catalog::Cache&, scratch: Scratch&,
-    external: gs_integrity_ownership::External, meter: gs_work::Meter&, context: C&) -> Result {
+    external: gs_query_sort::Workspace, meter: gs_work::Meter&, context: C&) -> Result {
     var result = Result {};
     if !gs_pager::valid(pager,db) || (mode != QUICK && mode != FULL) || pager.databases[db].active ||
        pager.databases[db].statement || pager.databases[db].frozen || pager.databases[db].cleanup_pending ||

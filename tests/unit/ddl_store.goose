@@ -19,7 +19,7 @@ fn scratch(w: Workspace&) -> gs_schema_ddl::Scratch {
 }
 fn prepare(sql: const u8[:], schema: gs_catalog::View, session: const gs_catalog::Session&, output: gs_schema_ddl::Blueprint&,
     b: gs_memory::Broker&, lease: gs_host::Lease) {
-    var ast = gs_parser::Ast {}; var json = gs_json::JsonWorkspace {}; var w = Workspace {};
+    var ast = gs_parser::Ast {}; let json: gs_json::Budget? = null; var w = Workspace {};
     var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
     assert(gs_parser::parse_metered(sql,ast,gs_parser::ParseLimits {},meter,pure,gs_work::uninterrupted).status == 0);
     var c = gs_schema_ddl::Compiler { sql: sql, ast: ast, json: json, schema: schema, scratch: scratch(w),
@@ -107,7 +107,7 @@ fn empty_physical(c: gs_schema_verify::Context&, pager: gs_pager::Store&, b: gs_
 }
 fn publish(p: gs_ddl_store::Pool&, b: gs_memory::Broker&, h: gs_ddl_store::Handle, pager: gs_pager::Store&,
     session: gs_catalog::Session&, cache: gs_catalog::Cache&, lease: gs_host::Lease, verification: gs_schema_verify::Context&) {
-    var w = Workspace {}; var json = gs_json::JsonWorkspace {}; var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
+    var w = Workspace {}; let json: gs_json::Budget? = null; var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
     var result = gs_schema_ddl::Result {};
     {
         var input = gs_ddl_store::empty(p); assert(gs_ddl_store::view(p,b,h,input) == 0);

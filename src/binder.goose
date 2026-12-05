@@ -4,6 +4,7 @@ import .hash_table;
 import .siphash;
 import .bytes;
 import .aggregate;
+import .error;
 namespace gs_binder;
 
 // Constraint propagation and typed register lowering, PDF §§9–11,20,24.
@@ -615,7 +616,13 @@ recursive fn infer_binary<C,Poll>(b: Binder&, id: i64, context: gs_value::Type, 
             let at = b.plan.bound[a].descriptor;
             let ct = b.plan.bound[c].descriptor;
             if at.tag == gs_value::DECIMAL && ct.tag == gs_value::DECIMAL {
-                if token.kind == '/' || token.kind == '%' { fail(b,gs_expression::UNSUPPORTED,id,meter,poll_context,Poll); }
+                if token.kind == '/' || token.kind == '%' {
+                    fail(b,gs_expression::UNSUPPORTED,id,meter,poll_context,Poll);
+                    if token.kind == '/' && b.diagnostic.status == gs_expression::UNSUPPORTED {
+                        b.diagnostic.subcode = gs_error::DECIMAL_DIVISION;
+                    }
+                    return unknown();
+                }
                 let scale: i64 = if token.kind == '*' { at.scale as i64 + ct.scale as i64 } else { if at.scale > ct.scale { at.scale } else { ct.scale } };
                 let ai: i64 = at.precision - at.scale;
                 let ci: i64 = ct.precision - ct.scale;

@@ -47,7 +47,7 @@ fn main() {
             assert(gs_statistics::open(broker,collector,owner,definitions,config,collector_lease,meter,context,gs_work::uninterrupted) == 0);
             var cell: u8[2048] = [0;2048]; var row_bytes: u8[8192] = [0;8192]; var arena: u8[8192] = [0;8192]; var defined: bool[64] = [false;64];
             var values: gs_value::Value[7] = [gs_value::Value {};7]; var selected: gs_value::Value[7] = [gs_value::Value {};7]; var registers: gs_value::Value[64] = [gs_value::Value {};64];
-            var json = gs_json::JsonWorkspace {}; let scratch = gs_analyze::Scratch { cell: cell, row: row_bytes, arena: arena, defined: defined };
+            let json: gs_json::Budget? = null; let scratch = gs_analyze::Scratch { cell: cell, row: row_bytes, arena: arena, defined: defined };
             let policy = gs_analyze::Guard { schema_epoch: epoch };
             assert(gs_analyze::validate_operation(pager,db,policy,true) == gs_catalog::MISUSE);
             assert(gs_pager::begin(pager,broker,db) == 0 && gs_pager::begin_statement(pager,broker,db) == 0);
@@ -80,17 +80,15 @@ fn main() {
             assert(composite.status == 0 && composite.prefix.estimated_distinct == 80.0 && composite.prefix.average_matching_rows == 1.0);
             var hex: u8[131072] = [0;131072]; let encoded_hex = gs_builtin::hex(gs_value::Value { descriptor: gs_value::Type { tag: gs_value::BLOB }, is_null: false, bytes: payload },hex);
             assert(encoded_hex.status == 0); print("STATISTICS_HEX=",encoded_hex.value.bytes);
-            let stored_length = stored_bytes.len; let payload_length = payload.len;
+            let payload_length = payload.len;
             var original_payload: u8[65536] = [0;65536]; original_payload[..payload_length].move_from(payload);
-            var changed: u8[65536] = [0;65536]; var short: u8[8] = [91;8];
-            let required = gs_analyze::change_record(stored_bytes,1,short,meter,context,gs_work::uninterrupted);
-            assert(required.status == gs_catalog::LIMIT && required.required == stored_bytes.len); for byte in short { assert(byte == 91); }
-            assert(gs_analyze::change_record(stored_bytes,gs_statistics::MAX_U64,changed,meter,context,gs_work::uninterrupted).status == 0);
-            let changed_record = gs_catalog::decode(changed[..stored_length]); let changed_span = gs_catalog::field(changed_record,153);
-            assert(gs_statistics::account_payload_changes(changed[changed_span.offset..changed_span.offset + changed_span.length],9,meter,context,gs_work::uninterrupted) == 0);
+            let span = gs_catalog::field(stored_record,153);
+            let counter,counter_status = gs_statistics::change_counter_offset(payload,meter,context,gs_work::uninterrupted);
+            assert(counter_status == 0);
             assert(gs_pager::begin(pager,broker,db) == 0 && gs_pager::begin_statement(pager,broker,db) == 0);
             pager.databases[db].work = meter;
-            assert(gs_catalog::replace(pager,broker,session,cache,changed[..stored_length],context,gs_analyze_fixture::verify,gs_analyze_fixture::verify_schema) == 0); meter = pager.databases[db].work;
+            assert(gs_catalog::patch_storage_u64(pager,broker,session,cache,19,span.offset + counter,gs_statistics::MAX_U64,true) == 0);
+            meter = pager.databases[db].work;
             assert(gs_pager::commit_statement(pager,broker,db) == 0 && gs_pager::commit(pager,broker,db) == 0);
             let current_view = gs_catalog::view(cache);
             let current = gs_catalog::lookup_id(current_view,19); let current_record = gs_catalog::decode(current);

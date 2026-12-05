@@ -130,7 +130,7 @@ fn prepare_metered<C,Poll>(encoded: const u8[:], bindings: const Binding[:], w: 
     for i in bindings.len {
         if !spend() { return gs_binder::Diagnostic { status: meter.status }; }
         let item = bindings[i];
-        if item.scope > 2 || item.object_id < 16 || item.object_id == gs_page::NULL_PAGE || item.column_id == 0 || item.column_id == gs_page::NULL_PAGE ||
+        if item.scope > 2 || !gs_page::valid_object_id(item.object_id) || item.column_id == 0 || item.column_id == gs_page::NULL_PAGE ||
            !gs_value::valid_type(item.descriptor) { return gs_binder::Diagnostic { status: gs_binder::MISUSE }; }
         if i > 0 && compare(bindings[i - 1],item.scope,item.object_id,item.column_id) >= 0 { return gs_binder::Diagnostic { status: gs_binder::MISUSE }; }
         plan.column_types.push(item.descriptor);

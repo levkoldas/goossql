@@ -229,13 +229,20 @@ static int diagnostics(sh_shell *s, const char *what)
         if (!s->has_counters) { fputs("shell: enable .stats on and execute a statement first\n",stderr); return SH_USAGE; }
         return sh_print_counters(stdout,&s->last_counters);
     } else if (!strcmp(what,"build")) {
-        gs_build_metadata build=SH_HEADER(gs_build_metadata); status=gs_build_info(&build);
+        uint32_t abi=0;
+        gs_version_details build=SH_HEADER(gs_version_details); status=gs_version_info(&abi,sizeof build,&build);
         if (status != GS_OK) return sh_error(s,(gs_statement){0},status,"build metadata");
-        fprintf(stdout,"format=%" PRIu32 " sql=%" PRIu32 " catalog=%" PRIu32 " key=%" PRIu32
+        fprintf(stdout,"api=%" PRIu32 " abi=%" PRIu32 " format=%" PRIu32 " sql=%" PRIu32 " catalog=%" PRIu32 " key=%" PRIu32
             " checksum=%" PRIu32 " schema_expression=%" PRIu32 " statistics=%" PRIu32 " registry_bytes=%" PRIu64 " registry_sha256=",
-            build.format_revision,build.sql_revision,build.catalog_revision,build.key_revision,
+            build.api_revision,abi,build.format_revision,build.sql_revision,build.catalog_revision,build.key_revision,
             build.checksum_revision,build.schema_expression_revision,build.statistics_revision,build.registry_bytes);
         for (unsigned i=0; i<32; i++) fprintf(stdout,"%02x",build.registry_sha256[i]);
+        fputs(" build_sha256=",stdout);
+        for (unsigned i=0; i<32; i++) fprintf(stdout,"%02x",build.build_sha256[i]);
+        fprintf(stdout," platform=%" PRIu32 " qualified_durable=%" PRIu32 " qualified=%" PRIu64 " compiler=",
+            build.platform,build.qualified_durable,build.qualified_primitives);
+        if (fwrite(build.compiler_revision.data,1,(size_t)build.compiler_revision.size,stdout) != build.compiler_revision.size)
+            return SH_IO;
         fputc('\n',stdout);
     } else return SH_USAGE;
     return ferror(stdout) ? SH_IO : 0;
@@ -328,6 +335,7 @@ static int administration(sh_shell *s, const char *command, int argc, char **arg
 static void help(FILE *f)
 {
     fputs("goossql [--create|--read-only] [--json] [DATABASE|-] [SCRIPT|-]\n"
+        "goossql --migrate SOURCE CLOSED_DEST PLAN\n"
         "Default database is private memory; an on-disk database is never implicitly created.\n"
         ".help | .quit | .mode csv|json\n"
         ".csv [--header=on|off --delimiter=CHAR|tab --quote=CHAR --null=TEXT --newline=lf|crlf]\n"
@@ -440,6 +448,10 @@ int sh_script(sh_shell *s, FILE *input)
 }
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1],"--migrate")) {
+        if (argc != 5) { help(stderr); return SH_USAGE; }
+        return sh_migrate(argv[2],argv[3],argv[4]);
+    }
     sh_shell shell={0};
     shell.csv=(sh_csv_options){.header=1,.delimiter=',',.quote='"',.newline="\n",.max_field=1048576,.max_row=8388608,.batch_bytes=16777216,.batch_rows=128,.atomic=1};
     int create=0, read_only=0, arg=1, result=0;

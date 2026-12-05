@@ -212,6 +212,17 @@ static int32_t windows_relative_open(HANDLE parent, const WCHAR *name, int lengt
     return GS_NATIVE_OK;
 }
 
+void gs_native_build_capabilities(gs_native_capabilities *out)
+{
+    *out = (gs_native_capabilities){
+        .abi_revision = GS_NATIVE_ABI_REVISION, .platform = GS_NATIVE_PLATFORM_WINDOWS,
+        .implemented_primitives = GS_NATIVE_CAP_RELATIVE_OPEN | GS_NATIVE_CAP_POSITIONED_IO |
+            GS_NATIVE_CAP_FILE_SYNC | GS_NATIVE_CAP_DIRECTORY_SYNC | GS_NATIVE_CAP_NOREPLACE |
+            GS_NATIVE_CAP_REPLACE | GS_NATIVE_CAP_LOCKS | GS_NATIVE_CAP_RANDOM
+    };
+    /* Directory FlushFileBuffers is implemented but not a qualified guarantee. */
+}
+
 int32_t gs_native_get_capabilities(gs_native_capabilities *out, gs_native_error *error)
 {
     int32_t status = gs_native_owner_check(error);
@@ -219,14 +230,7 @@ int32_t gs_native_get_capabilities(gs_native_capabilities *out, gs_native_error 
         return status;
     if (out == NULL)
         return gs_native_result(error, GS_NATIVE_INVALID, 0);
-    memset(out, 0, sizeof(*out));
-    out->abi_revision = GS_NATIVE_ABI_REVISION;
-    out->platform = GS_NATIVE_PLATFORM_WINDOWS;
-    out->implemented_primitives = GS_NATIVE_CAP_RELATIVE_OPEN | GS_NATIVE_CAP_POSITIONED_IO |
-        GS_NATIVE_CAP_FILE_SYNC | GS_NATIVE_CAP_DIRECTORY_SYNC | GS_NATIVE_CAP_NOREPLACE |
-        GS_NATIVE_CAP_REPLACE | GS_NATIVE_CAP_LOCKS | GS_NATIVE_CAP_RANDOM;
-    /* Directory FlushFileBuffers may be unsupported. This is an implemented
-     * attempt, not verified support, much less a crash-persistent rename claim. */
+    gs_native_build_capabilities(out);
     return gs_native_result(error, GS_NATIVE_OK, 0);
 }
 

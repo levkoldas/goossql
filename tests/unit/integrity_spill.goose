@@ -2,7 +2,7 @@ import os;
 import goossql from "../../src";
 import goossql.integrity_ownership;
 
-fn pass(broker: gs_memory::Broker&, external: gs_integrity_ownership::External, corrupt: bool) -> i32 {
+fn pass(broker: gs_memory::Broker&, external: gs_query_sort::Workspace, corrupt: bool) -> i32 {
     var empty: u8[0] = []; var state = gs_integrity_ownership::State { bitmap: empty };
     var meter = gs_work::unlimited(); var context = gs_work::Pure {};
     assert(gs_integrity_ownership::begin(broker,external,state,10000) == 0 && state.external);
@@ -34,7 +34,7 @@ fn main() {
         var temporary_lease = gs_temporary::allocate_run(temporary_pool,temporary_accounting,broker,owner); assert(temporary_lease.status == 0);
         let run: gs_temporary::Run& = temporary_pool.runs[temporary_lease.handle.index]; var quota = gs_temporary::Quota {};
         assert(gs_temporary::init_quota(broker,owner,quota,3704,33554432) == 0); var io = gs_native::IOBudget {};
-        let external = gs_integrity_ownership::External { slab: slab, tracker: tracker, run: run, quota: quota, rows: rows, sorter: sorter,
+        let external = gs_query_sort::Workspace { slab: slab, tracker: tracker, run: run, quota: quota, rows: rows, sorter: sorter,
             io: io, owner: owner, runtime: 3705, invocation: 1, options: gs_query_sort::Options { memory_bytes: 4096, hard_row_bytes: 128, temp_parent: parent } };
         assert(pass(broker,external,false) == 0); assert(pass(broker,external,true) == gs_page::CORRUPT);
         var empty: u8[0] = []; var state = gs_integrity_ownership::State { bitmap: empty };

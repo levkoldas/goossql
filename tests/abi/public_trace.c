@@ -31,8 +31,6 @@ int main(void)
     assert(gs_open_options_default(&options) == GS_OK); options.flags = GS_OPEN_MEMORY;
     struct tracing t = {0};
     assert(gs_open(NULL, 0, &options, &t.connection) == GS_OK);
-    gs_build_metadata metadata = { HEADER(gs_build_metadata) };
-    assert(gs_build_info(&metadata) == GS_OK && metadata.format_revision == 1 && metadata.statistics_revision == 2 && metadata.registry_bytes == 22642);
     gs_trace_options registration = { HEADER(gs_trace_options), .callback = trace, .context = &t };
     assert(gs_set_trace(&registration) == GS_OK);
     static const uint8_t sql[] = "SELECT 42";

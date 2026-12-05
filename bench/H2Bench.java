@@ -124,8 +124,9 @@ class H2Bench {
     }
     static Result fixture(Connection connection, List<String> setup, List<String> sql, List<String> teardown) throws Exception {
         execute(connection, setup, false);
-        try { return execute(connection, sql, true); }
-        finally { execute(connection, teardown, false); }
+        Result result = execute(connection, sql, true);
+        execute(connection, teardown, false);
+        return result;
     }
     static String quote(String value) {
         if (value == null) return "null";
@@ -169,13 +170,19 @@ class H2Bench {
                 calibration.add(System.nanoTime() - start);
             }
             Result expected = fixture(connection, setup, sql, teardown);
+            StringJoiner verification = new StringJoiner(",", "[", "]");
             for (int i = 0; i < repetitions; i++) {
                 execute(connection, setup, false);
                 long start = System.nanoTime();
-                execute(connection, sql, false);
+                Result timed = execute(connection, sql, false);
                 samples.add(System.nanoTime() - start);
                 execute(connection, teardown, false);
-                if (!fixture(connection, setup, sql, teardown).equals(expected)) throw new SQLException("result changed across repetitions");
+                Result verified = fixture(connection, setup, sql, teardown);
+                if (!verified.equals(expected) || timed.rows != verified.rows) {
+                    throw new SQLException("timed drain or independently replayed result changed across repetitions");
+                }
+                verification.add("{\"rows\":" + verified.rows + ",\"timed_rows\":" + timed.rows
+                        + ",\"checksum\":" + quote(verified.checksum) + "}");
             }
             StringBuilder settings = new StringBuilder("{");
             for (Map.Entry<String,String> entry : options.entrySet()) {
@@ -183,7 +190,17 @@ class H2Bench {
                 settings.append(quote(entry.getKey())).append(':').append(quote(entry.getValue()));
             }
             settings.append('}');
-            String output = "{\"name\":" + quote(fields[0]) + ",\"backend\":\"h2\",\"mode\":" + quote(args[6]) + ",\"status\":\"ok\",\"rawsamples_ns\":" + samples + ",\"rows\":" + expected.rows + ",\"checksum\":" + quote(expected.checksum) + ",\"runtime_options\":" + settings + ",\"jdbc_url\":" + quote(args[0]) + ",\"java_version\":" + quote(System.getProperty("java.runtime.version")) + ",\"frontend\":\"embedded JDBC prepare/execute/getObject; includes JVM/JIT/GC, not native C performance\",\"wrapper_calibration\":{\"case\":\"1000 prepare/execute/drain SELECT 1; includes engine work; no subtraction\",\"rawsamples_ns\":" + calibration + "},\"cache_state\":{\"engine\":\"warm after untimed validation\",\"os\":\"uncontrolled; preload warms OS; not cold\"},\"durability\":" + quote(args[6].equals("memory") ? "non-durable memory" : "embedded MVStore WRITE_DELAY=0; distinct H2 contract; not hardware-qualified") + ",\"metrics\":{\"engine_live_bytes\":null,\"retained_bytes\":null,\"sync_count\":null,\"write_amplification\":null},\"unavailable_metrics\":\"engine allocator peak, retained capacity, sync count and physical write amplification not instrumented by JDBC\"}\n";
+            String output = "{\"name\":" + quote(fields[0]) + ",\"backend\":\"h2\",\"mode\":" + quote(args[6])
+                    + ",\"status\":\"ok\",\"rawsamples_ns\":" + samples + ",\"repetitions_requested\":" + repetitions
+                    + ",\"verification_samples\":" + verification + ",\"rows\":" + expected.rows + ",\"checksum\":" + quote(expected.checksum)
+                    + ",\"runtime_options\":" + settings + ",\"jdbc_url\":" + quote(args[0])
+                    + ",\"java_version\":" + quote(System.getProperty("java.runtime.version"))
+                    + ",\"frontend\":\"embedded JDBC prepare/execute/getObject; includes JVM/JIT/GC, not native C performance\""
+                    + ",\"wrapper_calibration\":{\"case\":\"1000 prepare/execute/drain SELECT 1; includes engine work; no subtraction\",\"rawsamples_ns\":" + calibration + "}"
+                    + ",\"cache_state\":{\"engine\":\"warm after untimed validation\",\"os\":\"uncontrolled; preload warms OS; not cold\"}"
+                    + ",\"durability\":" + quote(args[6].equals("memory") ? "non-durable memory" : "embedded MVStore WRITE_DELAY=0; distinct H2 contract; not hardware-qualified")
+                    + ",\"metrics\":{\"engine_live_bytes\":null,\"retained_bytes\":null,\"sync_count\":null,\"write_amplification\":null}"
+                    + ",\"unavailable_metrics\":\"engine allocator peak, retained capacity, sync count and physical write amplification not instrumented by JDBC\"}\n";
             Files.writeString(Path.of(args[4]), output, StandardOpenOption.CREATE_NEW);
         }
     }

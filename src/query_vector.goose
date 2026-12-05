@@ -1,0 +1,247 @@
+import binary;
+import .relational;
+import .batch;
+namespace gs_query_vector;
+
+// Forward-only compiled bytecode. Each PC owns a selection of the lanes that
+// reach it; branches transfer lanes, never evaluate the other arm. Flat
+// scalar words have validity and definition bitmaps. Byte words reference
+// an immutable batch column or plan constant, like a dictionary selection
+// (https://duckdb.org/docs/1.4/internals/vector#dictionary-vectors), not copies
+// or pointers into scratch. Time O(instructions + registers*lanes/8 + reached
+// instructions + compared bytes); space O(instructions + registers*lanes).
+const MAX_LANES: i64 = 2048;
+const SCRATCH_BYTES: i64 = 65536;
+const NO_MATCH: i64 = -1;
+struct Layout { entries: i64 = 0, bitmap_bytes: i64 = 0 }
+
+struct Cell { bits: i64 = 0, present: bool = false }
+struct Inputs {
+    columns: const gs_batch::Vector[:], constants: const gs_relational::Constant[:], bytes: const u8[:]
+}
+// All registers and output banks use one word per lane. Fixed widths store
+// their canonical value bits; variable widths store a batch column (>=0)
+// or the complement of an absolute plan constant ordinal.
+fn word(value: gs_value::Value) -> i64 {
+    return if value.descriptor.tag == gs_value::DOUBLE { binary::bits_of_f64(value.real) as! i64 } else { value.integer };
+}
+fn value(input: Inputs, physical: i64, descriptor: gs_value::Type, cell: Cell) -> gs_value::ValueResult {
+    var result = gs_value::Value { descriptor: descriptor, is_null: !cell.present };
+    if cell.present {
+        if gs_expression::bytes_type(descriptor.tag) {
+            if cell.bits >= 0 {
+                let source = gs_batch::at(input.columns[cell.bits],physical);
+                if source.status != 0 { return source; }
+                result.bytes = source.value.bytes;
+            } else {
+                let span = input.constants[~cell.bits].bytes;
+                if !gs_relational::contains(span,input.bytes.len) { return gs_value::ValueResult { status: gs_expression::MISUSE }; }
+                result.bytes = input.bytes[span.start..span.start + span.count];
+            }
+        } else if descriptor.tag == gs_value::DOUBLE { result.real = binary::f64_of_bits(cell.bits as! u64); }
+        else { result.integer = cell.bits; }
+    }
+    return gs_value::ValueResult { value: result };
+}
+fn eligible<C,Poll>(plan: const gs_relational::View&, spec: gs_relational::Expression,
+    fields: gs_relational::Span, meter: gs_work::Meter&, context: C&) -> bool {
+    // Only side-effect-free expressions may run across a validated window.
+    // Reached SQL value errors stay attached to the lane that reached them.
+    if !gs_value::valid_type(spec.descriptor) || spec.effects.external_effects ||
+       spec.effects.volatility != gs_binder::IMMUTABLE || spec.effects.parameter_dependent ||
+       !gs_relational::contains(spec.registers,plan.register_types.len) ||
+       !gs_relational::contains(spec.instructions,plan.instructions.len) ||
+       !gs_relational::contains(spec.constants,plan.constants.len) ||
+       !gs_relational::contains(spec.inputs,plan.ids.len) ||
+       !gs_relational::contains(fields,plan.ids.len) ||
+       layout(spec,1).entries == 0 { return false; }
+    for i in spec.registers.count {
+        if !gs_work::spend(meter,context,1,Poll) || !gs_value::valid_type(plan.register_types[spec.registers.start + i]) { return false; }
+    }
+    for pc in spec.instructions.count {
+        if !gs_work::spend(meter,context,1,Poll) { return false; }
+        let op = plan.instructions[spec.instructions.start + pc];
+        if op.opcode == gs_expression::LOAD_COLUMN {
+            if op.index < 0 || op.index >= spec.inputs.count { return false; }
+            let input = plan.ids[spec.inputs.start + op.index];
+            if input < 0 || input >= plan.operands.len || plan.operands[input].kind != gs_relational::COLUMN_INPUT { return false; }
+        } else if op.opcode == gs_expression::LOAD_CONSTANT {
+            if op.index < 0 || op.index >= spec.constants.count { return false; }
+        } else if op.opcode == gs_expression::CAST {
+            if op.a < 0 || op.a >= spec.registers.count { return false; }
+            // Casting between bytes borrows the original span. Formatting
+            // fixed-width values as TEXT would need a different owner.
+            let source = plan.register_types[spec.registers.start + op.a].tag;
+            if op.descriptor.tag == gs_value::TEXT && !gs_expression::bytes_type(source) { return false; }
+        } else if op.opcode >= gs_expression::JUMP && op.opcode <= gs_expression::BRANCH_NOT_NULL {
+            if op.target <= pc || op.target >= spec.instructions.count { return false; }
+        } else if op.opcode != gs_expression::COPY && op.opcode != gs_expression::RETURN &&
+            (op.opcode < gs_expression::ADD || op.opcode > gs_expression::BOOLEAN_OR) { return false; }
+        if op.opcode == gs_expression::RETURN && !gs_expression::same(op.descriptor,spec.descriptor) { return false; }
+    }
+    return true;
+}
+fn layout(spec: gs_relational::Expression, lanes: i64) -> Layout {
+    if lanes < 1 || lanes > MAX_LANES || spec.registers.count < 1 || spec.registers.count > SCRATCH_BYTES / 8 ||
+        spec.instructions.count < 1 || spec.instructions.count > SCRATCH_BYTES / 8 { return Layout {}; }
+    let cells = spec.registers.count * lanes;
+    let entries = spec.instructions.count + lanes * 2 + cells;
+    let bitmap = (cells + 7) / 8;
+    return if entries * 8 + 2 * bitmap <= SCRATCH_BYTES { Layout { entries,bitmap } } else { Layout {} };
+}
+fn mark(bits: u8[:], index: i64, present: bool) {
+    let at = index / 8; let mask = 1 as u8 << (index % 8);
+    bits[at] = if present { bits[at] | mask } else { bits[at] & ~mask };
+}
+fn read_cell(values: const i64[:], valid: const u8[:], at: i64) -> Cell {
+    if !gs_batch::present(valid,at) { return Cell {}; }
+    return Cell { bits: values[at], present: true };
+}
+struct Lanes { first: i64 = 0, count: i64, selection: gs_batch::Selection = gs_batch::Selection {} }
+fn physical(lanes: Lanes, lane: i64) -> i64 {
+    return if lanes.selection.active { lanes.selection.indices[lane] } else { lanes.first + lane };
+}
+// The interpreter owns no result storage. The sink receives each lane's
+// cell or a reached SQL value error; statement failures never go
+// through the sink. The caller retains row order when publishing results.
+fn execute_metered<C,Emit,Poll>(plan: const gs_relational::View&, spec: gs_relational::Expression,
+    columns: const gs_batch::Vector[:], mapping: const i64[:], active: Lanes,
+    scratch: i64[:], bitmaps: u8[:], meter: gs_work::Meter&, context: C&) -> i32 {
+    let lanes = active.count;
+    let size = layout(spec,lanes);
+    if size.entries == 0 || active.first < 0 || active.first > gs_batch::MAX_ROWS - lanes ||
+       (active.selection.active && active.selection.indices.len != lanes) ||
+       size.entries - lanes > scratch.len || size.bitmap_bytes * 2 > bitmaps.len ||
+       mapping.len != spec.inputs.count { return gs_expression::MISUSE; }
+    let n = spec.instructions.count;
+    let cells = spec.registers.count * lanes;
+    let heads = scratch[..n];
+    let links = scratch[n..n + lanes];
+    let values = scratch[n + lanes..n + lanes + cells];
+    let defined = bitmaps[..size.bitmap_bytes];
+    let valid = bitmaps[size.bitmap_bytes..size.bitmap_bytes * 2];
+    let types = plan.register_types[spec.registers.start..spec.registers.start + spec.registers.count];
+    let input = Inputs { columns: columns, constants: plan.constants, bytes: plan.bytes };
+    var empty: u8[0] = [];
+    for i in n {
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+        heads[i] = -1;
+    }
+    for i in size.bitmap_bytes {
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+        defined[i] = 0; valid[i] = 0;
+    }
+    for lane in lanes {
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+        links[lane] = lane - 1;
+    }
+    heads[0] = lanes - 1;
+    for pc in n {
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+        if heads[pc] < 0 { continue; }
+        let op = plan.instructions[spec.instructions.start + pc];
+        let args = gs_expression::arguments(op);
+        if (args >= 1 && (op.a < 0 || op.a >= types.len)) || (args >= 2 && (op.b < 0 || op.b >= types.len)) ||
+            (op.opcode < gs_expression::JUMP && (op.destination < 0 || op.destination >= types.len)) {
+            return gs_expression::MISUSE;
+        }
+        var lane = heads[pc];
+        while lane >= 0 {
+            if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+            let next = links[lane];
+            if (args >= 1 && !gs_batch::present(defined,op.a * lanes + lane)) || (args >= 2 && !gs_batch::present(defined,op.b * lanes + lane)) {
+                return gs_expression::MISUSE;
+            }
+            let a = if args >= 1 { read_cell(values,valid,op.a * lanes + lane) } else { Cell {} };
+            if op.opcode == gs_expression::RETURN {
+                Emit(lane,gs_error::Code {},a);
+                lane = next; continue;
+            }
+            var target = pc + 1;
+            if op.opcode >= gs_expression::JUMP {
+                let take = op.opcode == gs_expression::JUMP ||
+                    (op.opcode == gs_expression::BRANCH_TRUE && a.present && a.bits == 1) ||
+                    (op.opcode == gs_expression::BRANCH_FALSE && a.present && a.bits == 0) ||
+                    (op.opcode == gs_expression::BRANCH_NULL && !a.present) ||
+                    (op.opcode == gs_expression::BRANCH_NOT_NULL && a.present);
+                if take { target = op.target; }
+            } else {
+                var cell = a;
+                var descriptor = types[op.destination];
+                if op.opcode == gs_expression::LOAD_CONSTANT {
+                    let ordinal = spec.constants.start + op.index;
+                    let constant = plan.constants[ordinal];
+                    descriptor = constant.descriptor;
+                    cell.present = !constant.is_null;
+                    cell.bits = if gs_expression::bytes_type(descriptor.tag) { ~ordinal }
+                        else if descriptor.tag == gs_value::DOUBLE { binary::bits_of_f64(constant.real) as! i64 } else { constant.integer };
+                } else if op.opcode == gs_expression::LOAD_COLUMN {
+                    let column = mapping[op.index];
+                    if column < 0 || column >= columns.len { return gs_expression::MISUSE; }
+                    let decoded = gs_batch::at(columns[column],physical(active,lane));
+                    if decoded.status != 0 { return decoded.status; }
+                    descriptor = decoded.value.descriptor;
+                    cell.present = !decoded.value.is_null;
+                    cell.bits = if gs_expression::bytes_type(descriptor.tag) { column } else { word(decoded.value) };
+                } else if op.opcode == gs_expression::COPY { descriptor = types[op.a]; }
+                else {
+                    let row = physical(active,lane);
+                    let left = value(input,row,types[op.a],a);
+                    if left.status != 0 { return left.status; }
+                    let right = if args == 2 { value(input,row,types[op.b],read_cell(values,valid,op.b * lanes + lane)) }
+                        else { gs_value::ValueResult {} };
+                    if right.status != 0 { return right.status; }
+                    let result = if op.opcode == gs_expression::CAST {
+                        let cast = gs_cast::cast_metered(left.value,op.descriptor,empty,meter,context,Poll);
+                        gs_value::ValueResult { status: cast.status, value: cast.value, subcode: cast.subcode }
+                    } else if op.opcode <= gs_expression::NEGATE { gs_expression::arithmetic(op,left.value,right.value) }
+                        else { gs_expression::predicate(op.opcode,left.value,right.value,meter,context,Poll) };
+                    if result.status == gs_expression::RANGE || result.status == gs_expression::TYPE {
+                        Emit(lane,gs_error::Code { status: result.status, subcode: result.subcode },Cell {});
+                        lane = next; continue;
+                    }
+                    if result.status != 0 { return result.status; }
+                    descriptor = result.value.descriptor;
+                    cell = Cell { bits: if gs_expression::bytes_type(descriptor.tag) { a.bits } else { word(result.value) },
+                        present: !result.value.is_null };
+                }
+                if !gs_expression::same(descriptor,types[op.destination]) { return gs_expression::TYPE; }
+                let at = op.destination * lanes + lane;
+                values[at] = cell.bits;
+                mark(defined,at,true); mark(valid,at,cell.present);
+            }
+            if target <= pc || target >= n { return gs_expression::MISUSE; }
+            links[lane] = heads[target]; heads[target] = lane;
+            lane = next;
+        }
+    }
+    return 0;
+}
+
+// mapping maps local expression input IDs to physical source columns.
+// Publish the selected source-order prefix before the first reached SQL
+// fault; status is reserved for immediate execution errors.
+struct Filtered { status: i32 = 0, rows: i64 = 0, fault: gs_error::Code = gs_error::Code {} }
+fn select_metered<C,Poll>(plan: const gs_relational::View&, spec: gs_relational::Expression,
+    columns: const gs_batch::Vector[:], mapping: const i64[:], first: i64, lanes: i64,
+    selected: i64[:], scratch: i64[:], bitmaps: u8[:], meter: gs_work::Meter&, context: C&) -> Filtered {
+    if lanes < 1 || lanes > selected.len || spec.descriptor.tag != gs_value::BOOLEAN {
+        return Filtered { status: gs_expression::MISUSE };
+    }
+    var first_fault = lanes;
+    var fault = gs_error::Code {};
+    fn keep(lane: i64, error: gs_error::Code, cell: Cell) {
+        if error.status != 0 && lane < first_fault { first_fault = lane; fault = error; }
+        selected[lane] = if error.status == 0 && cell.present && cell.bits == 1 { first + lane } else { NO_MATCH };
+    }
+    let evaluated = execute_metered(plan,spec,columns,mapping,Lanes { first: first, count: lanes },
+        scratch,bitmaps,meter,context,keep,Poll);
+    if evaluated != 0 { return Filtered { status: evaluated }; }
+    var kept: i64 = 0;
+    for lane in first_fault {
+        if !gs_work::spend(meter,context,1,Poll) { return Filtered { status: meter.status }; }
+        let outcome = selected[lane];
+        if outcome != NO_MATCH { selected[kept] = outcome; kept += 1; }
+    }
+    return Filtered { rows: kept, fault: fault };
+}

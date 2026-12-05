@@ -1,7 +1,7 @@
 """Independent format-1 oracle, specified by PDF sections 15, 30 and 31.
 
-This is validation code, not an engine or a production parser. CRC32C uses the
-byte-table recurrence from RFC 3720 Appendix B.4, unlike the production bit loop:
+This is validation code, not an engine or a production parser. Its CRC32C table
+is derived independently from the polynomial in RFC 3720 Appendix B.4:
 https://www.rfc-editor.org/rfc/rfc3720#appendix-B.4
 It costs O(n) time and O(256) table space. Explicit-endian struct operations
 (https://docs.python.org/3/library/struct.html) occur only after bounds checks.
@@ -17,10 +17,14 @@ import struct
 PAGE_BYTES = 4096
 HEADER_BYTES = 64
 NULL_PAGE = (1 << 64) - 1
+OBJECT_ID_EXHAUSTED = (1 << 64) - 2
 BIGINT_MIN = -(1 << 63)
 BIGINT_MAX = (1 << 63) - 1
 TIMESTAMP_MIN = -62135596800000000
 TIMESTAMP_MAX = 253402300799999999
+MAX_ROW_FIELDS = 1024
+MAX_ROW_BYTES = 32 * 1024 * 1024
+MAX_SCALAR_BYTES = 16 * 1024 * 1024
 CORRUPT = 1013
 FORMAT_UNSUPPORTED = 1014
 BOOLEAN, BIGINT, DOUBLE, DECIMAL, TEXT, BLOB, DATE, TIMESTAMP = range(1, 9)
@@ -38,6 +42,10 @@ class DecodeError(ValueError):
 def _require(condition, message, status=CORRUPT):
     if not condition:
         raise DecodeError(message, status)
+
+
+def valid_object_id(value):
+    return 16 <= value < OBJECT_ID_EXHAUSTED
 
 
 def _span(data, offset, width):
@@ -117,7 +125,7 @@ def decode_common_page(data, physical_page_id, committed_sequence):
              page_id == 1 if kind == STATE else page_id >= 2, "reserved page ID")
     pointer = lambda value: value == NULL_PAGE or (value >= 2 and value != page_id)
     if tree:
-        _require(owner == 1 if flags == CATALOG_TREE else 16 <= owner < NULL_PAGE,
+        _require(owner == 1 if flags == CATALOG_TREE else valid_object_id(owner),
                  "tree owner")
         _require(lower == 64 + count * 4 and lower <= upper <= PAGE_BYTES,
                  "slot boundaries")
@@ -129,10 +137,10 @@ def decode_common_page(data, physical_page_id, committed_sequence):
     else:
         _require(lower == upper == level == 0, "non-tree boundaries")
         if kind == OVERFLOW:
-            _require(owner == 1 or 16 <= owner < NULL_PAGE, "overflow owner")
-            _require(count <= 4032 and pointer(aux0) and 0 < aux1 < NULL_PAGE,
-                     "overflow metadata")
-            _require(owner == 1 or aux1 <= BIGINT_MAX, "overflow row ID")
+            _require(owner == 1 or valid_object_id(owner), "overflow owner")
+            _require(count <= 4032 and pointer(aux0), "overflow metadata")
+            _require(valid_object_id(aux1) if owner == 1 else 1 <= aux1 <= BIGINT_MAX,
+                     "overflow owning identity")
         else:
             _require(owner == 1 and aux1 == NULL_PAGE, "system metadata")
             if kind == FREE_TRUNK:
@@ -236,6 +244,7 @@ def decode_scalar(data, descriptor):
         value, = _unpack("<I", data)
         _require(value <= 3652058, "date domain")
         return value
+    _require(len(data) <= MAX_SCALAR_BYTES, "scalar length")
     if kind == TEXT:
         try:
             return bytes(data).decode("utf-8", "strict")
@@ -284,8 +293,10 @@ class RowDirectory:
 
 
 def decode_row_directory(data):
+    _require(len(data) <= MAX_ROW_BYTES, "row length limit")
     count, reserved, value_bytes = _unpack("<HHI", data)
     _require(reserved == 0, "row reserved word")
+    _require(count <= MAX_ROW_FIELDS, "row field count limit")
     directory_bytes = 4 * (count + 1)
     bitmap_bytes = (count + 7) // 8
     values_start = 8 + directory_bytes + bitmap_bytes

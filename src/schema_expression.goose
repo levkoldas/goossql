@@ -91,8 +91,8 @@ fn validate_node_metered<C,Poll>(tree: Tree, index: i64, meter: gs_work::Meter&,
         return if same(value.value.descriptor,n.descriptor) { 0 } else { CORRUPT };
     }
     if n.opcode == COLUMN {
-        if n.child_count != 0 || atom.len != 24 || gs_page::read_u64(atom,0) < 16 ||
-            gs_page::read_u64(atom,0) == gs_page::NULL_PAGE || gs_page::read_u64(atom,8) == gs_page::NULL_PAGE || gs_page::read_u64(atom,8) == 0 { return CORRUPT; }
+        if n.child_count != 0 || atom.len != 24 || !gs_page::valid_object_id(gs_page::read_u64(atom,0)) ||
+            gs_page::read_u64(atom,8) == gs_page::NULL_PAGE || gs_page::read_u64(atom,8) == 0 { return CORRUPT; }
         if gs_page::read_u16(atom,16) > 2 || !gs_format::zero(atom[18..24]) { return FORMAT_UNSUPPORTED; }
         return 0;
     }

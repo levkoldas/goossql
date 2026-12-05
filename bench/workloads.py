@@ -18,6 +18,7 @@ class Case:
     native_required: bool = False
     adaptation: str = "BIGINT/TEXT/BLOB common subset; DECIMAL/DATE outputs excluded"
     peer_scan_join: bool = False
+    sqlite_comparable: bool = True
     expected_error: str | None = None
 
     def record(self):
@@ -40,6 +41,13 @@ def corpus(manifest, seed):
         add(f"point.unique.{state}.engine_cold", "point", f"@enginecold:SELECT id,customer_id FROM orders WHERE id={ident}", portable=False, native_required=True, adaptation="fresh native connection/page cache before query; OS cache uncontrolled/warm, memory mode must fail prerequisite")
         add(f"point.composite.{state}.engine_cold", "point", f"@enginecold:SELECT order_id,line_no,quantity FROM order_lines WHERE order_id={ident} AND line_no=1", portable=False, native_required=True, adaptation="fresh native connection/page cache before query; OS cache uncontrolled/warm, memory mode must fail prerequisite")
     add("point.empty", "point", "SELECT id,payload FROM empty_rows WHERE id=1")
+    movement = 1 + key % counts["stock_movements"]
+    other_movement = 1 + movement % counts["stock_movements"]
+    disjunction = f"id={movement} OR id={other_movement}"
+    for arm, predicate in (("indexed", disjunction), ("forced_scan", f"CASE WHEN {disjunction} THEN TRUE ELSE FALSE END")):
+        add(f"range.or.{arm}", "range",
+            f"SELECT id,quantity,note FROM stock_movements WHERE {predicate} ORDER BY id",
+            adaptation="same typed rows and ordering; CASE hides the disjunction from the access-path recognizer")
     for size in (1, 10, 1000, 100000):
         # stock_movements exceeds 100000 rows in the canonical million-row data.
         upper = counts["stock_movements"]
@@ -73,16 +81,47 @@ def corpus(manifest, seed):
         ("outer", "SELECT c.id,COUNT(o.id) FROM customers c LEFT JOIN orders o ON c.id=o.customer_id GROUP BY c.id ORDER BY c.id"),
     ):
         add(f"join.{name}", "join", sql, peer_scan_join=True)
+    # These forced quadratic cases test equivalence/plan search, not
+    # full-scale join throughput. Keep both arms on the same seeded slice;
+    # the large, skewed and outer joins above still see the whole dataset.
+    sample_rows = min(256, counts["stock_movements"])
+    sample_start = min(max(1, movement - sample_rows // 2), counts["stock_movements"] - sample_rows + 1)
+    interval = f"id>={sample_start} AND id<{sample_start + sample_rows}"
+    sampled = f"(SELECT id,order_id,quantity FROM stock_movements WHERE {interval})"
+    join_keys = "a.order_id=b.order_id AND a.quantity=b.quantity"
+    for arm, predicate in (("equi", join_keys), ("forced_nested", f"CASE WHEN {join_keys} THEN TRUE ELSE FALSE END")):
+        add(f"join.equivalence.{arm}", "join",
+            f"SELECT COUNT(*),SUM(a.id+b.id) FROM {sampled} a JOIN {sampled} b ON {predicate}",
+            peer_scan_join=True,
+            adaptation=f"same {sample_rows}-row seeded slice; CASE prevents extracting physical equality keys")
+    anchor = "CREATE TABLE bench_join_rows(id BIGINT PRIMARY KEY,quantity BIGINT NOT NULL);"
+    anchor += f"INSERT INTO bench_join_rows SELECT id,quantity FROM stock_movements WHERE {interval};"
+    anchor += "CREATE TABLE bench_join_anchor(id BIGINT);"
+    anchor += f"INSERT INTO bench_join_anchor VALUES({movement}),(NULL);ANALYZE bench_join_rows;"
+    lookup = "b.id=c.id"
+    for arm, predicate in (("connected", lookup), ("original_tree", f"CASE WHEN {lookup} THEN TRUE ELSE FALSE END")):
+        add(f"join.enumeration.{arm}", "join",
+            "SELECT COUNT(*),SUM(a.id) FROM bench_join_rows a JOIN bench_join_rows b ON a.quantity=b.quantity "
+            f"JOIN bench_join_anchor c ON {predicate}", anchor, "DROP TABLE bench_join_anchor;DROP TABLE bench_join_rows",
+            peer_scan_join=True, adaptation=f"same {sample_rows}-row seeded slice; CASE fences the last equality from join enumeration")
+    ordering_setup = "ANALYZE customers;ANALYZE orders;ANALYZE order_lines"
+    for arm, order in (("indexed", "l.order_id,l.line_no"),
+                       ("forced_sort", "CASE WHEN l.order_id IS NOT NULL THEN l.order_id ELSE NULL END,l.line_no")):
+        add(f"join.ordering.{arm}", "join",
+            "SELECT l.order_id,l.line_no,c.id FROM customers c JOIN orders o ON c.id=o.customer_id "
+            f"JOIN order_lines l ON l.order_id=o.id ORDER BY {order} LIMIT 8 OFFSET 2", ordering_setup,
+            peer_scan_join=True, adaptation="identical total key; CASE prevents borrowing the join's index order")
     for name, sql in (
         ("few", "SELECT product_id%8,COUNT(*),SUM(quantity) FROM stock_movements GROUP BY product_id%8 ORDER BY product_id%8"),
         ("many", "SELECT order_id,COUNT(*),SUM(quantity) FROM order_lines GROUP BY order_id ORDER BY order_id"),
         ("distinct", "SELECT DISTINCT product_id,quantity FROM order_lines ORDER BY product_id,quantity"),
+        ("count", 'SELECT COUNT(*) AS "Count" FROM order_lines'),
         ("exact_integer", "SELECT SUM(quantity),SUM(quantity*quantity),COUNT(*) FROM order_lines"),
         ("float", "SELECT product_id,SUM(CAST(quantity AS DOUBLE)) FROM order_lines GROUP BY product_id ORDER BY product_id"),
     ):
         add(f"aggregate.{name}", "aggregate", sql, peer_scan_join=True, adaptation="floating sums of small integers stay exactly representable below 2^53; not proof of general floating aggregation equivalence" if name == "float" else "exact bounded BIGINT aggregate")
-    add("aggregate.exact_decimal", "aggregate", "SELECT SUM(total),COUNT(*) FROM orders", portable=False, adaptation="SQLite has no exact DECIMAL; run only exact-decimal engines, never SQLite floating proof", peer_scan_join=True)
-    add("point.date_decimal", "point", f"SELECT id,created,total FROM orders WHERE id={key}", portable=False, adaptation="native DECIMAL and DATE semantics; SQLite storage adaptation is not semantic proof")
+    add("aggregate.exact_decimal", "aggregate", "SELECT SUM(total),COUNT(*) FROM orders", portable=False, sqlite_comparable=False, adaptation="SQLite has no exact DECIMAL; run only exact-decimal engines, never SQLite floating proof", peer_scan_join=True)
+    add("point.date_decimal", "point", f"SELECT id,created,total FROM orders WHERE id={key}", portable=False, sqlite_comparable=False, adaptation="native DECIMAL and DATE semantics; SQLite storage adaptation is not semantic proof")
     add("scan.integer", "scan", "SELECT id,product_id,quantity FROM stock_movements ORDER BY id", peer_scan_join=True)
     for ordering, expression in (("ordered", "id"), ("reverse", "id DESC"), ("random", f"(id*{rng.randrange(1001, 10000, 2)})%1000003,id")):
         for size in (1, 10, 1000, 100000):
@@ -102,16 +141,17 @@ def corpus(manifest, seed):
         if action == "open_large_catalog":
             setup = ";".join(f"CREATE TABLE bench_catalog_{i}(id BIGINT PRIMARY KEY)" for i in range(256))
             teardown = ";".join(f"DROP TABLE bench_catalog_{i}" for i in range(256))
-        add(f"operations.{action}", "operations", f"@operation:{operation} {verification}", setup, teardown, portable=False, native_required=True, adaptation="requires actually qualified native storage; unsupported/unqualified is FAIL")
+        add(f"operations.{action}", "operations", f"@operation:{operation} {verification}", setup, teardown, portable=False, native_required=True, sqlite_comparable=not operation.startswith("recover_"), adaptation="requires actually qualified native storage for Goose; unsupported/unqualified is FAIL")
     add("embedding.prepare", "embedding", ";".join(f"SELECT id FROM customers WHERE id={customer}" for _ in range(1000)), adaptation="1000 short statements, each prepared/finalized through native API")
     for action, operation, sql in (("bind_reuse", "bind", "SELECT id FROM customers WHERE id=?"), ("callback", "callback", "SELECT bench_identity(id) FROM customers ORDER BY id"), ("row_copy", "rowcopy", "SELECT name,note FROM customers ORDER BY id")):
         add(f"embedding.{action}", "embedding", f"@embedding:{operation} {sql}", adaptation="native embedding API path, not language-wrapper performance")
     return cases
 
 
-def write_tsv(path, case):
-    fields = (case.name, case.setup, case.measured, case.teardown)
-    if any("\t" in value or "\n" in value or "\r" in value for value in fields):
-        raise ValueError(f"workload TSV delimiter in {case.name}")
+def write_tsv(path, cases):
     with path.open("x", encoding="utf-8", newline="") as stream:
-        stream.write("\t".join(fields) + "\n")
+        for case in cases:
+            fields = (case.name, case.setup, case.measured, case.teardown)
+            if any("\t" in value or "\n" in value or "\r" in value for value in fields):
+                raise ValueError(f"workload TSV delimiter in {case.name}")
+            stream.write("\t".join(fields) + "\n")

@@ -23,7 +23,7 @@ const SEGMENT_CHARGE: u64 = 192;
 const MAX_ROWS: u64 = 9223372036854775807;
 struct Handle { runtime: u64 = 0, invocation: u64 = 0, index: i64 = -1, generation: u64 = 0 }
 struct Result { status: i32 = 0, handle: Handle = Handle {} }
-struct Index { status: i32 = 0, index: i64 = -1, query_limited: bool = false }
+struct Index { status: i32 = 0, index: i64 = -1, subcode: u32 = 0 }
 struct Cells {
     start: i64 = 0, capacity: i64 = 0, retained: u64 = 0, live: bool = false,
     owner: gs_memory::RetainedOwner = gs_memory::RetainedOwner {}
@@ -36,6 +36,7 @@ struct Store {
     memory_bytes: i64 = 0, hard_row_bytes: i64 = 0, memory_used: i64 = 0, max_row_bytes: i64 = 0,
     spill_buffer_bytes: i64 = gs_spool::DEFAULT_BUFFER,
     rows: u64 = 0, first_block: i64 = -1, last_block: i64 = -1,
+    encoded_bytes: u64 = 0,
     first_spool: i64 = -1, last_spool: i64 = -1, loaded_spool: i64 = -1,
     borrow_buffer: gs_slab::Handle = gs_slab::Handle {}, pending_row: gs_slab::Handle = gs_slab::Handle {},
     schema_set: bool = false, fields: i64 = 0
@@ -104,6 +105,15 @@ fn count(p: const Pool&, h: Handle) -> u64 {
 // Empty stores and invalid handles return zero; closing/reopening resets it.
 fn max_row_bytes(p: const Pool&, h: Handle) -> i64 {
     let i = index(p,h); return if i < 0 { 0 } else { p.stores[i].max_row_bytes };
+}
+// Canonical payload bytes across memory and disk, excluding spill framing.
+// Saturation is sufficient for all consumers, whose budget is below u64 max.
+fn encoded_bytes(p: const Pool&, h: Handle) -> u64 {
+    let i = index(p,h); return if i < 0 { 0 } else { p.stores[i].encoded_bytes };
+}
+fn record_row(s: Store&, bytes: i64) {
+    s.rows += 1; gs_work::count(s.encoded_bytes,bytes as u64);
+    if bytes > s.max_row_bytes { s.max_row_bytes = bytes; }
 }
 fn fail(p: Pool&, i: i64, result: gs_temporary::Result) -> gs_temporary::Result {
     p.stores[i].failed = true; return result;
@@ -177,6 +187,7 @@ fn ensure_workspace<C,Poll>(b: gs_memory::Broker&, p: Pool&, store: i64,
 }
 fn drop_buffers(b: gs_memory::Broker&, slab: gs_slab::Pool&, p: Pool&, segment: i64) -> i32 {
     let s .= p.spools[segment].spool;
+    gs_spool::discard_read(s);
     if s.data_buffer.pool != 0 {
         let status = gs_slab::release(slab,b,s.data_buffer); if status != 0 { return status; }
     }
@@ -216,11 +227,11 @@ fn load_buffers(b: gs_memory::Broker&, slab: gs_slab::Pool&, p: Pool&, store: i6
     let s .= p.spools[segment].spool;
     if s.data_buffer.pool == 0 {
         let data = gs_slab::allocate_checked(slab,b,s.owner,gs_memory::QUERY,gs_slab::BYTES,
-            gs_spool::MIN_BUFFER,gs_memory::Handle {},false);
+            if s.seekable { gs_spool::MIN_BUFFER } else { s.soft_buffer },gs_memory::Handle {},false);
         if data.status != 0 { return data.status; }
         s.data_buffer = data.handle;
     }
-    if s.index_buffer.pool == 0 {
+    if s.seekable && s.index_buffer.pool == 0 {
         let data = gs_slab::allocate_checked(slab,b,s.owner,gs_memory::QUERY,gs_slab::BYTES,
             gs_spill_format::INDEX_BYTES,gs_memory::Handle {},false);
         if data.status != 0 { return data.status; }
@@ -249,7 +260,7 @@ fn new_block(b: gs_memory::Broker&, slab: gs_slab::Pool&, p: Pool&, store: i64, 
     if bytes > BLOCK_BYTES { bytes = BLOCK_BYTES; }
     if bytes < framed { bytes = framed; }
     let data = gs_slab::allocate_checked(slab,b,owner,gs_memory::QUERY,gs_slab::BYTES,bytes,gs_memory::Handle {},false);
-    if data.status != 0 { return Index { status: data.status, query_limited: data.status == gs_memory::LIMIT }; }
+    if data.status != 0 { return Index { status: data.status, subcode: data.subcode }; }
     p.blocks[i].data = data.handle;
     return Index { index: i };
 }
@@ -269,23 +280,30 @@ fn release_blocks<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, p: Pool&,
     }
     p.stores[store].last_block = -1; return 0;
 }
-fn ensure_run<C,Poll>(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, r: gs_temporary::Run&,
-                      q: gs_temporary::Quota&, owner: gs_memory::Handle, parent: u64,
-                      meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+fn spill_admission(r: const gs_temporary::Run&, q: const gs_temporary::Quota&, owner: gs_memory::Handle, parent: u64, query_limited: bool) -> gs_temporary::Result {
     if q.identity == 0 || !gs_memory::same(q.owner,owner) { return gs_temporary::Result { status: gs_temporary::MISUSE }; }
-    if q.limit == 0 { return gs_temporary::Result { status: gs_temporary::LIMIT }; }
+    if !r.active && parent == 0 {
+        return gs_temporary::Result { status: gs_temporary::LIMIT, subcode: if query_limited { gs_error::QUERY_MEMORY } else { 0 } };
+    }
+    if q.limit == 0 { return gs_temporary::Result { status: gs_temporary::LIMIT, subcode: gs_error::TEMP_BYTES }; }
+    return gs_temporary::Result {};
+}
+fn ensure_run<C,Poll>(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, r: gs_temporary::Run&,
+                      q: gs_temporary::Quota&, owner: gs_memory::Handle, parent: u64, query_limited: bool,
+                      meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+    let admitted = spill_admission(r,q,owner,parent,query_limited);
+    if admitted.status != 0 { return admitted; }
     if r.active {
         return gs_temporary::Result { status: if gs_temporary::check(r,q) && r.writable &&
             gs_memory::same(r.owner,owner) && r.parent == parent { 0 } else { gs_temporary::MISUSE } };
     }
-    if parent == 0 { return gs_temporary::Result { status: gs_temporary::LIMIT }; }
     return gs_temporary::create(b,t,r,owner,q,parent,meter,context,io,Poll);
 }
 fn allocate_segment<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budget::Tracker&,
                        r: gs_temporary::Run&, q: gs_temporary::Quota&, p: Pool&, store: i64,
-                       meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+                       meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&, seekable: bool = true) -> gs_temporary::Result {
     if !gs_temporary::check(r,q) { return gs_temporary::Result { status: gs_temporary::MISUSE }; }
-    if gs_temporary::descriptors_available(q) < 2 { return gs_temporary::Result { status: gs_temporary::LIMIT }; }
+    if gs_temporary::descriptors_available(q) < (if seekable { 2 } else { 1 }) { return gs_temporary::Result { status: gs_temporary::LIMIT, subcode: gs_error::TEMP_DESCRIPTORS }; }
     let owner = p.stores[store].owner;
     var i = p.free_spools;
     if i >= 0 {
@@ -311,11 +329,48 @@ fn allocate_segment<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_n
     p.spools[i].next = -1; p.spools[i].previous = previous; p.spools[i].free_next = -1;
     if previous >= 0 { p.spools[previous].next = i; } else { p.stores[store].first_spool = i; }
     p.stores[store].last_spool = i;
-    var hard = p.stores[store].hard_row_bytes + 100;
-    if hard < gs_spool::MIN_BUFFER { hard = gs_spool::MIN_BUFFER; }
-    let soft = if hard < p.stores[store].spill_buffer_bytes { hard } else { p.stores[store].spill_buffer_bytes };
+    let buffer = p.stores[store].spill_buffer_bytes;
+    let row = p.stores[store].hard_row_bytes + 100;
+    let hard = max(if seekable { gs_spool::MIN_BUFFER } else { buffer },row);
     return gs_spool::create(b,t,slab,r,q,p.spools[i].spool,store as u64,p.stores[store].generation,
-        true,soft,hard,gs_memory::Handle {},meter,context,io,Poll);
+        seekable,min(buffer,hard),hard,gs_memory::Handle {},meter,context,io,Poll);
+}
+
+// A sorted run is read only once, in order. Use the same ownership and
+// reclamation as random-access stores, but one sequential spool: no row
+// blocks, seek index, segment compaction or repeated rewrites.
+fn open_run<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budget::Tracker&, r: gs_temporary::Run&,
+    q: gs_temporary::Quota&, p: Pool&, h: Handle&, owner: gs_memory::Handle, runtime: u64, invocation: u64,
+    hard_row_bytes: i64, buffer_bytes: i64, parent: u64, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+    let ready = ensure_run(b,t,r,q,owner,parent,true,meter,context,io,Poll);
+    if ready.status != 0 { return ready; }
+    let opened = open(b,p,owner,runtime,invocation,0,hard_row_bytes);
+    if opened.status != 0 { return gs_temporary::Result { status: opened.status }; }
+    h = opened.handle;
+    p.stores[h.index].spill_buffer_bytes = buffer_bytes;
+    return allocate_segment(b,slab,t,r,q,p,h.index,meter,context,io,false,Poll);
+}
+fn run_segment(b: const gs_memory::Broker&, p: const Pool&, h: Handle) -> i64 {
+    let store = checked(b,p,h); if store < 0 { return -1; }
+    let segment = p.stores[store].first_spool;
+    return if segment >= 0 && segment == p.stores[store].last_spool && !p.spools[segment].spool.seekable { segment } else { -1 };
+}
+fn append_run<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, r: gs_temporary::Run&,
+    q: gs_temporary::Quota&, p: Pool&, h: Handle, row: const u8[:], meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+    let segment = run_segment(b,p,h); if segment < 0 { return gs_temporary::Result { status: gs_temporary::MISUSE }; }
+    return gs_spool::append_owned_row(b,slab,r,q,p.spools[segment].spool,row,meter,context,io,Poll);
+}
+fn seal_run<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, r: gs_temporary::Run&,
+    q: gs_temporary::Quota&, p: Pool&, h: Handle, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+    let segment = run_segment(b,p,h); if segment < 0 { return gs_temporary::Result { status: gs_temporary::MISUSE }; }
+    return finish_segment(b,slab,r,q,p,segment,meter,context,io,Poll);
+}
+fn next_run<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, r: gs_temporary::Run&,
+    p: Pool&, h: Handle, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_spool::Row {
+    let segment = run_segment(b,p,h); if segment < 0 { return gs_spool::Row { status: gs_temporary::MISUSE }; }
+    let ready = load_buffers(b,slab,p,h.index,segment);
+    if ready != 0 { return gs_spool::Row { status: ready }; }
+    return gs_spool::next(b,slab,r,p.spools[segment].spool,meter,context,io,Poll);
 }
 fn remove_segment(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budget::Tracker&,
                   r: gs_temporary::Run&, q: gs_temporary::Quota&, p: Pool&, store: i64, segment: i64) -> gs_temporary::Result {
@@ -405,7 +460,7 @@ fn new_segment<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native
         if !gs_work::spend(meter,context,1,Poll) { return gs_temporary::Result { status: meter.status }; }
         let tail = p.stores[store].last_spool;
         if gs_temporary::descriptors_available(q) < 2 || tail < 0 || p.spools[tail].previous < 0 {
-            return gs_temporary::Result { status: gs_temporary::LIMIT };
+            return gs_temporary::Result { status: gs_temporary::LIMIT, subcode: gs_error::TEMP_DESCRIPTORS };
         }
         let protected = protect_borrow(b,slab,p,store);
         if protected != 0 { return gs_temporary::Result { status: protected }; }
@@ -449,7 +504,8 @@ fn write_memory<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, r: gs_tempo
             if !gs_work::spend(meter,context,1,Poll) { return gs_temporary::Result { status: meter.status }; }
             let row = gs_spill_format::row_at(view.bytes[..p.blocks[block_index].used],offset);
             if row.status != 0 { return gs_temporary::Result { status: row.status }; }
-            let written = emit_encoded(b,slab,r,q,p,store,output,view.bytes[row.offset..row.offset + row.length],meter,context,io,Poll);
+            let written = gs_spool::append_owned_row(b,slab,r,q,p.spools[output].spool,
+                view.bytes[row.offset..row.offset + row.length],meter,context,io,Poll);
             if written.status != 0 { return written; }
             offset = row.offset + row.length;
         }
@@ -462,8 +518,6 @@ fn spill_memory<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_nativ
                         r: gs_temporary::Run&, q: gs_temporary::Quota&, p: Pool&, store: i64,
                         meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
     if p.stores[store].memory_used == 0 { return gs_temporary::Result {}; }
-    let workspace = ensure_workspace(b,p,store,meter,context,Poll);
-    if workspace != 0 { return gs_temporary::Result { status: workspace }; }
     let invalidated = invalidate(b,slab,p,store);
     if invalidated != 0 { return gs_temporary::Result { status: invalidated }; }
     let created = new_segment(b,slab,t,r,q,p,store,meter,context,io,Poll);
@@ -482,21 +536,19 @@ fn spill_append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_nativ
                         r: gs_temporary::Run&, q: gs_temporary::Quota&, p: Pool&, store: i64,
                         values: const gs_value::Value[:], bytes: i64, parent: u64,
                         meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
-    let ready = ensure_run(b,t,r,q,p.stores[store].owner,parent,meter,context,io,Poll);
+    let ready = ensure_run(b,t,r,q,p.stores[store].owner,parent,p.stores[store].memory_bytes != 0,meter,context,io,Poll);
     if ready.status != 0 { return ready; }
     let staged = p.stores[store].memory_used != 0 || gs_temporary::descriptors_available(q) < 4;
     if staged {
         // Own the complete row, not just Value headers: compaction can overwrite
         // both decoder cells and the disk/group buffer supplying variable data.
         let allocated = gs_slab::allocate(slab,b,p.stores[store].owner,gs_memory::QUERY,gs_slab::BYTES,bytes);
-        if allocated.status != 0 { return gs_temporary::Result { status: allocated.status }; }
+        if allocated.status != 0 { return gs_temporary::Result { status: allocated.status, subcode: allocated.subcode }; }
         p.stores[store].pending_row = allocated.handle;
         let view = gs_slab::view(slab,b,p.stores[store].pending_row);
         if view.status != 0 { return gs_temporary::Result { status: view.status }; }
         let encoded = gs_value::encode_validated_row_metered(values,view.bytes[..bytes],meter,context,Poll);
         if encoded != 0 { return gs_temporary::Result { status: encoded }; }
-        let workspace = ensure_workspace(b,p,store,meter,context,Poll);
-        if workspace != 0 { return gs_temporary::Result { status: workspace }; }
     }
     let created = new_segment(b,slab,t,r,q,p,store,meter,context,io,Poll);
     if created.status != 0 { return created; }
@@ -509,7 +561,7 @@ fn spill_append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_nativ
     if staged {
         let view = gs_slab::view(slab,b,p.stores[store].pending_row);
         if view.status != 0 { return gs_temporary::Result { status: view.status }; }
-        appended = emit_encoded(b,slab,r,q,p,store,output,view.bytes[..bytes],meter,context,io,Poll);
+        appended = gs_spool::append_owned_row(b,slab,r,q,p.spools[output].spool,view.bytes[..bytes],meter,context,io,Poll);
     } else { appended = gs_spool::append(b,slab,r,q,p.spools[output].spool,values,meter,context,io,Poll); }
     if appended.status != 0 { return appended; }
     if staged {
@@ -520,8 +572,7 @@ fn spill_append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_nativ
     if borrowed != 0 { return gs_temporary::Result { status: borrowed }; }
     let sealed = finish_segment(b,slab,r,q,p,output,meter,context,io,Poll);
     if sealed.status != 0 { return sealed; }
-    p.stores[store].rows += 1;
-    if bytes > p.stores[store].max_row_bytes { p.stores[store].max_row_bytes = bytes; }
+    record_row(p.stores[store],bytes);
     let invalidated = invalidate(b,slab,p,store);
     if invalidated != 0 { return gs_temporary::Result { status: invalidated }; }
     let released = release_blocks(b,slab,p,store,meter,context,Poll);
@@ -540,7 +591,10 @@ fn append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budg
     if p.stores[store].rows == MAX_ROWS { return fail(p,store,gs_temporary::Result { status: gs_temporary::LIMIT }); }
     let size = gs_value::row_size_metered(values,meter,context,Poll);
     if size.status != 0 { return fail(p,store,gs_temporary::Result { status: size.status }); }
-    if size.bytes > p.stores[store].hard_row_bytes { return fail(p,store,gs_temporary::Result { status: gs_temporary::LIMIT }); }
+    if size.bytes > p.stores[store].hard_row_bytes {
+        return fail(p,store,gs_temporary::Result { status: gs_temporary::LIMIT, subcode: gs_error::ROW_BYTES,
+            required: size.bytes as u64, available: p.stores[store].hard_row_bytes as u64 });
+    }
     if p.stores[store].schema_set && values.len != p.stores[store].fields { return fail(p,store,gs_temporary::Result { status: gs_value::TYPE }); }
     if !p.stores[store].schema_set {
         let admitted = ensure_cells(b,p.stores[store].owner,p.stores[store].schema,p.types,values.len,
@@ -571,7 +625,7 @@ fn append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budg
     if block_index < 0 {
         let allocated = new_block(b,slab,p,store,framed);
         if allocated.status != 0 {
-            if allocated.query_limited && meter.status == 0 {
+            if allocated.subcode == gs_error::QUERY_MEMORY && meter.status == 0 {
                 // Use minimum-sized grouped spool buffers after broker pressure;
                 // retrying the refused 64KiB group would not reclaim retained
                 // backing. Actual rows, including this row, are committed once.
@@ -579,7 +633,7 @@ fn append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budg
                 let spilled = spill_append(b,slab,t,r,q,p,store,values,size.bytes,parent,meter,context,io,Poll);
                 return if spilled.status != 0 { fail(p,store,spilled) } else { spilled };
             }
-            return fail(p,store,gs_temporary::Result { status: allocated.status });
+            return fail(p,store,gs_temporary::Result { status: allocated.status, subcode: allocated.subcode });
         }
         block_index = allocated.index;
     }
@@ -590,12 +644,11 @@ fn append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budg
     let encoded = gs_value::encode_validated_row_metered(values,view.bytes[start + 4..start + framed],meter,context,Poll);
     if encoded != 0 { return fail(p,store,gs_temporary::Result { status: encoded }); }
     p.blocks[block_index].used += framed; p.blocks[block_index].rows += 1;
-    p.stores[store].memory_used += framed; p.stores[store].rows += 1;
-    if size.bytes > p.stores[store].max_row_bytes { p.stores[store].max_row_bytes = size.bytes; }
+    p.stores[store].memory_used += framed; record_row(p.stores[store],size.bytes);
     let invalidated = invalidate(b,slab,p,store);
     if invalidated != 0 { return fail(p,store,gs_temporary::Result { status: invalidated }); }
     if p.stores[store].memory_used <= p.stores[store].memory_bytes { return gs_temporary::Result {}; }
-    let ready = ensure_run(b,t,r,q,p.stores[store].owner,parent,meter,context,io,Poll);
+    let ready = ensure_run(b,t,r,q,p.stores[store].owner,parent,true,meter,context,io,Poll);
     if ready.status != 0 { return fail(p,store,ready); }
     let spilled = spill_memory(b,slab,t,r,q,p,store,meter,context,io,Poll);
     if spilled.status != 0 { return fail(p,store,spilled); }
@@ -618,7 +671,11 @@ fn read<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, r: gs_temporary::Ru
         if remaining < rows {
             let buffered = load_buffers(b,slab,p,store,segment);
             if buffered != 0 { return gs_spool::Row { status: buffered }; }
-            return gs_spool::seek(b,slab,r,p.spools[segment].spool,remaining,meter,context,io,Poll);
+            let source .= p.spools[segment].spool;
+            if remaining != 0 && source.cursor.returned == remaining && !source.cursor.ended {
+                return gs_spool::next(b,slab,r,source,meter,context,io,Poll);
+            }
+            return gs_spool::seek(b,slab,r,source,remaining,meter,context,io,Poll);
         }
         remaining -= rows; segment = p.spools[segment].next;
     }

@@ -38,6 +38,12 @@ INSERT INTO prices VALUES (1, CAST(-0.01 AS DECIMAL(18,2)));
 
 Decimal `+`/`-` align scales and grow result precision by a carry digit (capped at 18). Multiplication sums scales and precisions (precision capped at 18); scale above 18 requires explicit operand rescaling. Overflow never silently truncates. Decimal `/` is unsupported: use `DECIMAL_DIV(a,b,literal_scale)`, yielding `DECIMAL(18,scale)` with half-even rounding. BIGINT SUM and DECIMAL SUM use exact wide accumulation with final range checking; decimal SUM/AVG return `DECIMAL(18,s)`, with AVG half-even rounding. Floating aggregate last bits can vary with a valid plan.
 
+Division by zero and BIGINT remainder by zero return `RANGE` with
+`GS_SUBCODE_DIVIDE_BY_ZERO`, distinct from numeric overflow. NULL operands
+still yield typed NULL rather than raising a zero-divisor error.
+Ordinary DECIMAL `/` returns `UNSUPPORTED` at prepare time with a
+`DECIMAL_DIV` hint, available from the connection diagnostic and the shell.
+
 ## Expressions, comparison and NULL
 
 Precedence, high to low: calls/parentheses; unary signs; `* / %`; `+ -`; `||`; comparisons, BETWEEN, IN, LIKE and IS tests; NOT; AND; OR. Comparisons do not chain. Supported forms include searched/simple CASE, CAST, COALESCE, NULLIF, scalar subqueries, EXISTS, IN lists/subqueries, BETWEEN, case-sensitive LIKE with optional one-scalar ESCAPE, `IS [NOT] NULL`, and `IS [NOT] DISTINCT FROM`.
@@ -51,6 +57,9 @@ CASE evaluates only the selected result branch; simple CASE evaluates its operan
 ## Queries, joins, grouping and ordering
 
 SELECT supports DISTINCT, `*`/qualified `*`, FROM, WHERE, GROUP BY, HAVING, ORDER BY, LIMIT and OFFSET; FROM may be omitted. Inputs may be tables/views, aliased derived queries, parenthesized joins or registered table functions. INNER, LEFT, RIGHT and FULL JOIN require ON or USING; CROSS JOIN takes neither. USING emits merged names first, then remaining left/right columns; qualified source columns remain accessible. FULL merged values coalesce both sides. Derived tables require aliases and cannot reference sibling FROM inputs.
+Each query block accepts up to 64 FROM inputs. Parenthesized joins share the
+block's count; a derived query counts as one input in its parent and has its
+own limit.
 
 UNION/UNION ALL, INTERSECT and EXCEPT are supported. INTERSECT binds more tightly; UNION/EXCEPT associate left to right. Set branches require compatible fixed output shapes/types. Ordinary nonrecursive WITH and restricted WITH RECURSIVE are supported. Recursive CTEs require anchor `UNION ALL` recursive term, exactly one self-reference and matching resolved column types; no mutual recursion, implicit widening or cycle detection. The self-reference cannot be under a nullable outer-join side, aggregate, window, DISTINCT, subquery or nested recursive CTE. Recursion has independent iteration/row/work limits; an outer LIMIT is not a termination guarantee.
 
@@ -76,7 +85,37 @@ ORDER BY o.id;
 
 CREATE TABLE supports named/unnamed NOT NULL, NULL, PRIMARY KEY, UNIQUE, DEFAULT, CHECK, generated columns and foreign keys. CREATE VIEW supports an optional output-name list. CREATE [UNIQUE] INDEX supports expressions with ASC/DESC, INCLUDE columns and a partial WHERE predicate. Partial predicates include only TRUE rows; FALSE and UNKNOWN are excluded. INCLUDE changes covering payload, not ordering/uniqueness. An index is used only when its filter and expression match can be proved; no algebraic-equivalence or plan-shape guarantee is implied.
 
-Persisted expressions use schema-safe immutable built-ins, not parameters, host callbacks, subqueries, aggregates, windows or runtime-clock functions. Generated columns explicitly require `GENERATED ALWAYS AS (...) STORED` or `VIRTUAL`; dependencies may include other generated columns but must be acyclic. Omit them from INSERT, or use DEFAULT to request recomputation; explicit values are rejected. Generated columns can participate in CHECK/NOT NULL/UNIQUE/indexes, but primary-key and FK child/parent columns must be ordinary stored columns.
+Building or validating indexes on populated tables can spill sorted entries.
+Authorize a temporary directory and sufficient quota for large schema changes;
+failure rolls back the statement rather than publishing a partial index.
+See [temporary storage](operations.md#resources-and-temporary-storage).
+
+A covering index interval can serve simple key columns, INCLUDE columns,
+and exactly matching projected expressions from the stored key without
+fetching the base row. The index must also supply any columns still used
+by residual filters or joins, not just the SELECT list.
+For full scans, statistics may favor a smaller complete covering index;
+a partial index is never used as a substitute for the full table.
+Matching key order, including NULL placement after any fixed leading
+terms, can avoid a separate sort. A B-tree can walk either direction; a
+backward walk reverses every key direction and its NULL placement.
+An inclusive `BETWEEN` can supply both search bounds.
+For a selective `OR` with an index interval for every arm, the engine
+can read each interval and fetch each matching base row once. Repeated
+matches for the same row are discarded; equal output from distinct rows
+is preserved. The original predicate still filters the candidates.
+
+Persisted expressions use schema-safe immutable built-ins, not parameters,
+host callbacks, subqueries, aggregates, windows or runtime-clock functions.
+Generated columns require `GENERATED ALWAYS AS (...) STORED` or `VIRTUAL`;
+dependencies may include other generated columns but must be acyclic.
+Omit generated columns from INSERT, or use `DEFAULT` for their positions in
+a named `INSERT … VALUES` list. `UPDATE … SET generated_column = DEFAULT`,
+including the update arm of an upsert, recomputes the value from the new row.
+Other explicit assignments, including NULL or input from `INSERT … SELECT`,
+fail during prepare. Generated columns can participate in CHECK, NOT NULL,
+UNIQUE and indexes. Primary-key and foreign-key columns must be ordinary
+stored columns.
 
 Foreign keys reference a declared full PRIMARY KEY/UNIQUE column key of exactly matching types/collation. Standalone partial/expression unique indexes are not FK parents or upsert conflict targets. Options have this grammar order:
 
@@ -94,6 +133,10 @@ Writes are INSERT with VALUES, query or DEFAULT VALUES; UPDATE SET with optional
 
 INSERT/UPDATE/DELETE accept RETURNING scalar output or `*`, including generated values. DELETE captures OLD, INSERT/UPDATE capture NEW before referential actions/AFTER triggers. Trigger/cascade side effects add no output rows; later trigger edits do not alter already captured values. Subqueries, aggregates, windows and table functions are forbidden in RETURNING. Initial execution completes the whole statement (and autocommit) before exposing output; resetting/finalizing output does not undo that write. Explicit transactions still need a later COMMIT, and a live result cursor must be closed first.
 
+Cancellation or Arrow export failure while consuming `RETURNING` does not
+undo the completed write or change its affected count. The diagnostic reports
+`COMMITTED` for autocommit or `TRANSACTION_OPEN` inside an explicit transaction.
+
 Triggers are `CREATE TRIGGER name AFTER INSERT|UPDATE|DELETE ON table FOR EACH ROW [WHEN (...)] BEGIN ...; END`, with INSERT/UPDATE/DELETE bodies and OLD/NEW row references as appropriate. No RETURNING in a trigger body. Trigger ordering, cascades, constraints and generated values are engine-controlled; external callback effects are never transactional.
 
 Transactions are BEGIN [TRANSACTION], COMMIT, ROLLBACK, SAVEPOINT name, ROLLBACK TO [SAVEPOINT] name and RELEASE [SAVEPOINT] name. DDL participates in transactions. ANALYZE [name] updates statistics. EXPLAIN accepts optional `(FORMAT TEXT)` or `(FORMAT JSON)` before a statement; it does not execute providers to sample data. Plans and chosen execution order are not stable application APIs.
@@ -107,6 +150,9 @@ The finite scalar catalog is ABS, SIGN, ROUND, DECIMAL_DIV, LENGTH, OCTET_LENGTH
 ## JSON, providers and Arrow
 
 JSON is validated TEXT, not a ninth SQL type. Functions are JSON_VALID, JSON_EXISTS, JSON_TYPE, JSON_QUERY, JSON_VALUE_TEXT, JSON_VALUE_BIGINT, JSON_VALUE_DECIMAL(document,pointer,literal_precision,literal_scale), JSON_VALUE_DOUBLE and JSON_VALUE_BOOLEAN. Other extractors take document and pointer. Whole-document validation rejects trailing input and duplicate decoded object names. JSON_VALID returns FALSE for invalid JSON but still raises LIMIT on resource exhaustion. Other functions reject malformed JSON; wrong kinds are errors, not coercions from strings.
+
+JSON parse scratch counts against the connection's query and total memory
+limits and is released when the function returns, including on failure.
 
 Pointers follow [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901): empty selects root, `/` separates tokens, `~0`/`~1` escape `~`/`/`; no URI-fragment syntax. Object matching is exact decoded Unicode. Missing paths yield SQL NULL except JSON_EXISTS→FALSE; present JSON null yields EXISTS→TRUE, TYPE→`'null'`, QUERY→`'null'`, and typed VALUE→SQL NULL. JSON_QUERY preserves the chosen source fragment rather than reserializing it. BIGINT extraction is exact; DECIMAL rounds half-even to the literal target descriptor; DOUBLE must remain finite. These pure functions can be used in generated expressions and indexes.
 

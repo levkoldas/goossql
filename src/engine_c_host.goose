@@ -66,8 +66,8 @@ fn remember(handle: gs_runtime::Handle, kind: i32, result: gs_host::Result, clea
 }
 fn register(connection: gs_runtime::Handle, name: const u8[:], definition: const gs_host_native::Definition&, kind: i32) -> Result {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return Result { status: guarded }; }
-    if definition.struct_size != 160 || definition.abi_revision != 1 || definition.reserved != 0 ||
-       definition.metadata.struct_size != 104 || definition.metadata.abi_revision != 1 {
+    if definition.struct_size != 160 || definition.abi_revision != gs_ffi::ABI_REVISION || definition.reserved != 0 ||
+       definition.metadata.struct_size != 104 || definition.metadata.abi_revision != gs_ffi::ABI_REVISION {
         return Result { status: gs_memory::MISUSE };
     }
     if (kind != gs_runtime::FUNCTION && kind != gs_runtime::TABLE_FUNCTION) ||

@@ -15,7 +15,7 @@ struct Result {
 struct Version { table: u64 = 0, row: u64 = 0, version: u64 = 0, upsert: bool = false }
 struct Versions { entries: Version[:], count: i64 = 0 }
 struct Scratch {
-    defined: bool[:], arena: u8[:], row_bytes: u8[:], cell: u8[:], index_cell: u8[:], catalog: u8[:]
+    defined: bool[:], arena: u8[:], row_bytes: u8[:], cell: u8[:], index_cell: u8[:]
 }
 // Sorted-array statement-local mutation versions. Lookup O(log(changed rows)),
 // insertion O(changed rows), O(changed rows) admitted storage. No count/epoch is
@@ -35,7 +35,7 @@ fn current_version<C,Poll>(versions: const Versions&, table: u64, row: u64, mete
 }
 fn touch_metered<C,Poll>(versions: Versions&, table: u64, row: u64, expected: u64, check_expected: bool, upsert: bool,
     meter: gs_work::Meter&, context: C&) -> Result {
-    if versions.count < 0 || versions.count > versions.entries.len || !gs_catalog::object_id(table) || !gs_tree_page::valid_row_id(row) { return Result { status: gs_memory::MISUSE }; }
+    if versions.count < 0 || versions.count > versions.entries.len || !gs_page::valid_object_id(table) || !gs_tree_page::valid_row_id(row) { return Result { status: gs_memory::MISUSE }; }
     let at = version(versions,table,row,meter,context,Poll); if at < 0 { return Result { status: meter.status }; }
     let exists = at < versions.count && versions.entries[at].table == table && versions.entries[at].row == row;
     let observed = if exists { versions.entries[at].version } else { 0 as u64 };
@@ -54,39 +54,36 @@ fn touch_metered<C,Poll>(versions: Versions&, table: u64, row: u64, expected: u6
     versions.entries[at].version = observed + 1; if upsert { versions.entries[at].upsert = true; } return Result { row: row };
 }
 fn publish_root(pager: gs_pager::Store&, broker: gs_memory::Broker&, session: gs_catalog::Session&, cache: gs_catalog::Cache&,
-    tree: gs_btree::Tree&, root: u64, scratch: u8[:], meter: gs_work::Meter&) -> i32 {
+    tree: gs_btree::Tree&, root: u64, meter: gs_work::Meter&) -> i32 {
     if root == tree.root { return 0; }
     let entered = gs_query_index::enter(pager,tree.db,meter); if entered != 0 { return entered; }
-    let status = gs_catalog::update_physical_root(pager,broker,session,cache,tree.owner,root,scratch);
+    let status = gs_catalog::update_physical_root(pager,broker,session,cache,tree.owner,root);
     gs_query_index::leave(pager,tree.db,meter); if status == 0 { tree.root = root; } return status;
 }
 fn erase(pager: gs_pager::Store&, broker: gs_memory::Broker&, session: gs_catalog::Session&, cache: gs_catalog::Cache&,
-    tree: gs_btree::Tree&, cell: const u8[:], catalog: u8[:], meter: gs_work::Meter&) -> i32 {
+    tree: gs_btree::Tree&, cell: const u8[:], meter: gs_work::Meter&) -> i32 {
     let entered = gs_query_index::enter(pager,tree.db,meter); if entered != 0 { return entered; }
     let status, root = gs_btree::erase(pager,broker,tree,cell); gs_query_index::leave(pager,tree.db,meter);
     if status != 0 { return if status == gs_btree::NOT_FOUND { gs_catalog::CORRUPT } else { status }; }
-    return publish_root(pager,broker,session,cache,tree,root,catalog,meter);
+    return publish_root(pager,broker,session,cache,tree,root,meter);
 }
 fn insert(pager: gs_pager::Store&, broker: gs_memory::Broker&, session: gs_catalog::Session&, cache: gs_catalog::Cache&,
-    tree: gs_btree::Tree&, cell: const u8[:], catalog: u8[:], meter: gs_work::Meter&) -> i32 {
+    tree: gs_btree::Tree&, cell: const u8[:], meter: gs_work::Meter&) -> i32 {
     let entered = gs_query_index::enter(pager,tree.db,meter); if entered != 0 { return entered; }
     let status, root = gs_btree::insert(pager,broker,tree,cell); gs_query_index::leave(pager,tree.db,meter);
-    if status != 0 { return status; } return publish_root(pager,broker,session,cache,tree,root,catalog,meter);
+    if status != 0 { return status; } return publish_root(pager,broker,session,cache,tree,root,meter);
 }
 // Pass the borrowed descriptor by value: its byte/default origins, not the
 // lifetime of a caller's descriptor copy, must bound the decoded row.
 fn read_metered<C,Poll>(view: const gs_catalog::View&, table: gs_table_schema::Descriptor, row_id: u64,
     pager: gs_pager::Store&, broker: gs_memory::Broker&, programs: gs_schema_program::Pool&, s: Scratch,
-    row: gs_value::Value[:], registers: gs_value::Value[:], json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&,
+    row: gs_value::Value[:], registers: gs_value::Value[:], json: gs_json::Budget?, clock: const gs_builtin::StatementClock&,
     meter: gs_work::Meter&, context: C&) -> Result {
     if !table.ready || row.len != table.storage.bindings.len || s.cell.len < 1056 { return Result { status: gs_memory::MISUSE }; }
     let loaded = gs_mutation_constraints::tree(view,table.db,table.object,meter,context,Poll); if loaded.status != 0 { return Result { status: loaded.status }; }
     var probe: u8[32] = [0;32]; gs_catalog::probe(row_id,probe);
     let entered = gs_query_index::enter(pager,table.db,meter); if entered != 0 { return Result { status: entered }; }
-    let found = gs_btree::seek(pager,broker,loaded.tree,probe); gs_query_index::leave(pager,table.db,meter);
-    if found.status != 0 { return Result { status: found.status, object: table.object, row: row_id }; }
-    let synchronized = gs_query_index::enter(pager,table.db,meter); if synchronized != 0 { return Result { status: synchronized }; }
-    let current = gs_btree::current(pager,broker,loaded.tree,found.cursor,s.cell); gs_query_index::leave(pager,table.db,meter);
+    let current = gs_btree::lookup(pager,broker,loaded.tree,probe,s.cell); gs_query_index::leave(pager,table.db,meter);
     if current.status != 0 { return Result { status: current.status, object: table.object, row: row_id }; }
     let cell_header = gs_btree::probe_header(loaded.tree);
     let cell = gs_tree_page::decode_cell(s.cell[..current.length],cell_header);
@@ -99,9 +96,10 @@ fn read_metered<C,Poll>(view: const gs_catalog::View&, table: gs_table_schema::D
     let entered = gs_query_index::enter(pager,table.db,meter); if entered != 0 { return Result { status: entered }; }
     let length, status = gs_btree::read_row(pager,broker,loaded.tree,s.cell[..current.length],s.row_bytes); gs_query_index::leave(pager,table.db,meter);
     if status != 0 { return Result { status: status }; }
-    let decoded = gs_row_layout::decode_metered(layout,s.row_bytes[..length],row,meter,context,Poll); if decoded != 0 { return Result { status: decoded }; }
+    let decoded = gs_row_layout::decode_metered(layout,s.row_bytes[..length],row,meter,context,Poll);
+    if decoded.status != 0 { return Result { status: decoded.status, subcode: decoded.subcode, object: table.object, row: row_id }; }
     let evaluated = gs_generated_row::evaluate_metered(programs,broker,table.storage.targets,table.storage.order,row,registers,s.defined,s.arena,json,clock,meter,context,Poll);
-    return Result { status: evaluated.status, object: table.object, row: row_id, bytes_used: evaluated.bytes_used };
+    return Result { status: evaluated.status, subcode: evaluated.subcode, object: table.object, row: row_id, bytes_used: evaluated.bytes_used };
 }
 // The encoded physical entry is authoritative: expression/partial keys are
 // never recomputed for validation, and INCLUDE payload is not key identity.
@@ -134,7 +132,7 @@ fn change_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: c
     requested_row: u64, old: const gs_value::Value[:], new: const gs_value::Value[:], expected_version: u64, check_version: bool, upsert: bool,
     versions: Versions&, journal: gs_mutation_constraints::Journal, pager: gs_pager::Store&, broker: gs_memory::Broker&, session: gs_catalog::Session&, cache: gs_catalog::Cache&,
     programs: gs_schema_program::Pool&, s: Scratch, physical: gs_value::Value[:], included: gs_value::Value[:], terms: gs_key::Term[:],
-    registers: gs_value::Value[:], json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Result {
+    registers: gs_value::Value[:], json: gs_json::Budget?, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Result {
     if !table.ready || !prepared.ready || prepared.table != table.object || prepared.epoch != session.schema_epoch ||
        table.db != session.db || !gs_pager::valid(pager,table.db) || !pager.databases[table.db].statement || !cache.valid ||
        kind < gs_mutation_compile::INSERT || kind > gs_mutation_compile::DELETE || s.cell.len < 1056 || s.index_cell.len < 2000 ||
@@ -145,7 +143,7 @@ fn change_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: c
     var row_id = requested_row;
     if kind == gs_mutation_compile::INSERT {
         let entered = gs_query_index::enter(pager,table.db,meter); if entered != 0 { return Result { status: entered }; }
-        let allocated = gs_catalog::allocate_row_id(pager,broker,session,cache,table.object,s.catalog); gs_query_index::leave(pager,table.db,meter);
+        let allocated = gs_catalog::allocate_row_id(pager,broker,session,cache,table.object); gs_query_index::leave(pager,table.db,meter);
         if allocated.status != 0 { return Result { status: allocated.status, object: table.object }; } row_id = allocated.id;
     }
     let touched = touch_metered(versions,table.object,row_id,expected_version,check_version,upsert,meter,context,Poll); if touched.status != 0 { return touched; }
@@ -154,7 +152,7 @@ fn change_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: c
     if loaded.status != 0 { return Result { status: loaded.status }; } var tree = loaded.tree;
     if kind != gs_mutation_compile::INSERT {
         var probe: u8[32] = [0;32]; gs_catalog::probe(row_id,probe);
-        let erased = erase(pager,broker,session,cache,tree,probe,s.catalog,meter); if erased != 0 { return Result { status: erased, object: table.object, row: row_id }; }
+        let erased = erase(pager,broker,session,cache,tree,probe,meter); if erased != 0 { return Result { status: erased, object: table.object, row: row_id }; }
     }
     if kind != gs_mutation_compile::DELETE {
         let ordinal = gs_table_schema::layout(table,prepared.layout,meter,context,Poll);
@@ -170,7 +168,7 @@ fn change_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: c
         let entered = gs_query_index::enter(pager,table.db,meter); if entered != 0 { return Result { status: entered }; }
         let length, status = gs_btree::row_cell(pager,broker,tree,row_id,prepared.layout,s.row_bytes[..size.bytes],s.cell); gs_query_index::leave(pager,table.db,meter);
         if status != 0 { return Result { status: status }; }
-        let inserted = insert(pager,broker,session,cache,tree,s.cell[..length],s.catalog,meter); if inserted != 0 { return Result { status: inserted, object: table.object, row: row_id }; }
+        let inserted = insert(pager,broker,session,cache,tree,s.cell[..length],meter); if inserted != 0 { return Result { status: inserted, object: table.object, row: row_id }; }
     }
     for i in prepared.indexes {
         if !gs_work::spend(meter,context,1,Poll) { return Result { status: meter.status }; }
@@ -180,9 +178,9 @@ fn change_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: c
         if loaded.status != 0 { return Result { status: loaded.status }; } var index_tree = loaded.tree;
         if kind != gs_mutation_compile::INSERT {
             let entry = gs_mutation_schema::entry_metered(table,index,row_id,old,programs,broker,terms,included,registers,s.defined,s.arena,s.index_cell,json,clock,meter,context,Poll);
-            if entry.status != 0 { return Result { status: entry.status, object: index.object, row: row_id }; }
+            if entry.status != 0 { return Result { status: entry.status, subcode: entry.subcode, object: index.object, row: row_id }; }
             if entry.present {
-                let erased = erase(pager,broker,session,cache,index_tree,s.index_cell[..entry.bytes],s.catalog,meter);
+                let erased = erase(pager,broker,session,cache,index_tree,s.index_cell[..entry.bytes],meter);
                 if erased != 0 { return Result { status: erased, object: index.object, row: row_id }; }
                 let recorded = journal_metered(prepared,index,row_id,false,entry,s.index_cell,journal,pager,table.db,broker,meter,context,Poll);
                 if recorded.status != 0 { return recorded; }
@@ -190,9 +188,9 @@ fn change_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: c
         }
         if kind != gs_mutation_compile::DELETE {
             let entry = gs_mutation_schema::entry_metered(table,index,row_id,new,programs,broker,terms,included,registers,s.defined,s.arena,s.index_cell,json,clock,meter,context,Poll);
-            if entry.status != 0 { return Result { status: entry.status, object: index.object, row: row_id }; }
+            if entry.status != 0 { return Result { status: entry.status, subcode: entry.subcode, object: index.object, row: row_id }; }
             if entry.present {
-                let inserted = insert(pager,broker,session,cache,index_tree,s.index_cell[..entry.bytes],s.catalog,meter);
+                let inserted = insert(pager,broker,session,cache,index_tree,s.index_cell[..entry.bytes],meter);
                 if inserted != 0 { return Result { status: inserted, object: index.object, row: row_id }; }
                 let recorded = journal_metered(prepared,index,row_id,true,entry,s.index_cell,journal,pager,table.db,broker,meter,context,Poll);
                 if recorded.status != 0 { return recorded; }
@@ -207,14 +205,14 @@ fn change_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: c
 fn conflict_metered<C,Poll>(view: const gs_catalog::View&, table: const gs_table_schema::Descriptor&,
     prepared: const gs_mutation_schema::Prepared&, index_id: u64, candidate: const gs_value::Value[:],
     pager: gs_pager::Store&, broker: gs_memory::Broker&, programs: gs_schema_program::Pool&, s: Scratch,
-    terms: gs_key::Term[:], included: gs_value::Value[:], registers: gs_value::Value[:], json: gs_json::JsonWorkspace&,
+    terms: gs_key::Term[:], included: gs_value::Value[:], registers: gs_value::Value[:], json: gs_json::Budget?,
     clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> gs_mutation_constraints::Probe {
     for i in prepared.indexes {
         if !gs_work::spend(meter,context,1,Poll) { return gs_mutation_constraints::Probe { status: meter.status }; }
         let index: const gs_mutation_schema::Index& = prepared.storage.indexes[i]; if index.object != index_id { continue; }
         if !index.unique || index.constraint == gs_catalog::MAX_ID || index.predicate.pool != 0 { return gs_mutation_constraints::Probe { status: gs_memory::MISUSE }; }
         let entry = gs_mutation_schema::entry_metered(table,index,1,candidate,programs,broker,terms,included,registers,s.defined,s.arena,s.index_cell,json,clock,meter,context,Poll);
-        if entry.status != 0 { return gs_mutation_constraints::Probe { status: entry.status }; }
+        if entry.status != 0 { return gs_mutation_constraints::Probe { status: entry.status, subcode: entry.subcode }; }
         if entry.nullable { return gs_mutation_constraints::Probe {}; }
         let loaded = gs_mutation_constraints::tree(view,table.db,index_id,meter,context,Poll);
         if loaded.status != 0 { return gs_mutation_constraints::Probe { status: loaded.status }; }

@@ -2,13 +2,9 @@ import goossql from "../../src";
 import goossql.statement_metrics;
 import goossql.work;
 
-struct Cancel {}
-fn cancelled(context: Cancel&) -> i32 { return gs_work::CANCELLED; }
-
 fn main() {
     counters_and_aggregation();
     clocks_and_reset();
-    bounded_snapshot();
     physical_handoffs();
     print("statement metrics retain bounded versioned values and validate caller clocks");
 }
@@ -101,25 +97,6 @@ fn clocks_and_reset() {
     assert(gs_statement_metrics::begin(carrier,0,gs_statement_metrics::MAX) == 0);
     assert(gs_statement_metrics::end(carrier,0,gs_statement_metrics::MAX) == 0);
     assert(carrier.value.timings_ns[0] == gs_statement_metrics::MAX);
-}
-
-fn bounded_snapshot() {
-    var carrier = gs_statement_metrics::Carrier {};
-    gs_statement_metrics::record(carrier,gs_statement_metrics::Counters { rows_scanned: 7, logical_mutation_bytes: 23 });
-    var context = gs_work::Pure {};
-    var meter = gs_work::Meter { remaining: 1 };
-    let first = gs_statement_metrics::snapshot(carrier,meter,context,gs_work::uninterrupted);
-    assert(first.status == 0 && first.value.counters.rows_scanned == 7 && meter.remaining == 0);
-    gs_statement_metrics::reset(carrier);
-    assert(first.value.counters.rows_scanned == 7 && first.value.epoch == 0);
-    assert(first.value.counters.logical_mutation_bytes == 23 && carrier.value.counters.logical_mutation_bytes == 0);
-    let exhausted = gs_statement_metrics::snapshot(carrier,meter,context,gs_work::uninterrupted);
-    assert(exhausted.status == gs_work::LIMIT);
-    var cancel = Cancel {};
-    var cancelled_meter = gs_work::Meter { remaining: 1 };
-    let stopped = gs_statement_metrics::snapshot(carrier,cancelled_meter,cancel,cancelled);
-    assert(stopped.status == gs_work::CANCELLED && cancelled_meter.remaining == 1);
-    assert(carrier.value.epoch == 1);
 }
 
 fn physical_handoffs() {

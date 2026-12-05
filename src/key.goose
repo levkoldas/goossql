@@ -6,7 +6,7 @@ struct Term { value: gs_value::Value, descending: bool = false }
 struct DecodedTerm {
     status: i32 = 0,
     value: gs_value::Value = gs_value::Value {},
-    next: i64 = 0
+    next: i64 = 0, subcode: u32 = 0
 }
 fn term_size(term: Term) -> gs_value::SizeResult {
     let status = gs_value::validate(term.value);
@@ -34,6 +34,40 @@ fn size(terms: const Term[:]) -> gs_value::SizeResult {
     }
     return gs_value::SizeResult { bytes: bytes };
 }
+// The same transform serves stored terms and bounded search prefixes. The
+// caller supplies a validated scalar; no bytes beyond the prefix are walked.
+fn encode_term_prefix(term: Term, output: u8[:]) -> i64, bool {
+    if output.len == 0 { return 0,false; }
+    let value = term.value;
+    let mask: u8 = if term.descending { 255 } else { 0 };
+    output[0] = (if value.is_null { 2 as u8 } else { 1 as u8 }) ^ mask;
+    if value.is_null { return 1,true; }
+    let tag = value.descriptor.tag;
+    var offset: i64 = 1;
+    if tag == gs_value::TEXT || tag == gs_value::BLOB {
+        for byte in value.bytes {
+            if offset == output.len { return offset,false; }
+            output[offset] = byte ^ mask; offset += 1;
+            if byte == 0 {
+                if offset == output.len { return offset,false; }
+                output[offset] = 255 ^ mask; offset += 1;
+            }
+        }
+        let tail = min(2,output.len - offset);
+        for i in tail { output[offset + i] = mask; }
+        return offset + tail,tail == 2;
+    }
+    var raw: u64 = value.integer as! u64;
+    if tag == gs_value::DOUBLE {
+        raw = binary::bits_of_f64(if value.real == 0.0 { 0.0 } else { value.real });
+        raw = if raw >> 63 != 0 { ~raw } else { raw ^ 0x8000000000000000 };
+    } else if tag != gs_value::BOOLEAN && tag != gs_value::DATE { raw ^= 0x8000000000000000; }
+    let width = gs_value::payload_size(value);
+    let count = min(width,output.len - offset);
+    for i in count { output[offset + i] = ((raw >> ((width - i - 1) * 8)) as! u8) ^ mask; }
+    return offset + count,count == width;
+}
+
 // Fixed-width ordered transforms and zero-escape framing are §15's exact
 // current codec. O(key bytes) time and O(1) scratch, no allocation.
 fn encode(terms: const Term[:], output: u8[:]) -> i32 {
@@ -42,30 +76,9 @@ fn encode(terms: const Term[:], output: u8[:]) -> i32 {
     if output.len != required.bytes { return 1016; }
     var offset: i64 = 0;
     for term in terms {
-        let start = offset;
-        let value = term.value;
-        output[offset] = if value.is_null { 2 } else { 1 };
-        offset += 1;
-        if !value.is_null {
-            let tag = value.descriptor.tag;
-            if tag == gs_value::TEXT || tag == gs_value::BLOB {
-                for byte in value.bytes {
-                    output[offset] = byte; offset += 1;
-                    if byte == 0 { output[offset] = 255; offset += 1; }
-                }
-                output[offset] = 0; output[offset + 1] = 0; offset += 2;
-            } else {
-                var raw: u64 = value.integer as! u64;
-                if tag == gs_value::DOUBLE {
-                    raw = binary::bits_of_f64(if value.real == 0.0 { 0.0 } else { value.real });
-                    raw = if raw >> 63 != 0 { ~raw } else { raw ^ 0x8000000000000000 };
-                } else if tag != gs_value::BOOLEAN && tag != gs_value::DATE { raw ^= 0x8000000000000000; }
-                let width = gs_value::payload_size(value);
-                for i in width { output[offset + i] = (raw >> ((width - i - 1) * 8)) as! u8; }
-                offset += width;
-            }
-        }
-        if term.descending { for i in start..offset { output[i] = ~output[i]; } }
+        let bytes, complete = encode_term_prefix(term,output[offset..]);
+        assert(complete);
+        offset += bytes;
     }
     return 0;
 }
@@ -128,8 +141,8 @@ fn decode_term_metered<C,Poll>(bytes: const u8[:], start: i64, descriptor: gs_va
             value.integer = raw as! i64;
         }
     }
-    let status = gs_value::validate_metered(value,meter,context,Poll);
-    if status != 0 { return DecodedTerm { status: if meter.status != 0 { meter.status } else { 1013 } }; }
+    let validation = gs_value::storage_validation_metered(value,meter,context,Poll);
+    if validation.status != 0 { return DecodedTerm { status: validation.status, subcode: validation.subcode }; }
     return DecodedTerm { value: value, next: position };
 }
 // Lexicographic bytes implement order only for the same declared key schema.

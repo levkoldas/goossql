@@ -3,6 +3,7 @@ import goossql.page;
 import goossql.value;
 import goossql.key;
 import goossql.tree_page;
+import goossql.equivalence;
 
 // Test-only export root: no alternate production storage implementation.
 export fn goose_sql_model_encode_page(bytes: u8[:], type_id: u16,
@@ -58,6 +59,37 @@ export fn goose_sql_model_encode_key(metadata: const u8[:], payload: const u8[:]
     }
     return gs_key::encode(terms[..count],output);
 }
+// Same independently constructed pair flows through ordering, all SQL NULL
+// modes and the production typed hash. Byte-key generation is a separate call.
+export fn goose_sql_model_compare_pair(a_meta: const u8[:], a_bytes: const u8[:], b_meta: const u8[:], b_bytes: const u8[:], out: u8[:]) -> i32 {
+    if a_meta.len == 0 || a_meta.len != b_meta.len || a_meta.len % 40 != 0 || a_meta.len / 40 > 32 || out.len != 24 { return 1016; }
+    let count = a_meta.len / 40;
+    let a = ModelSource { a_meta,a_bytes }; let b = ModelSource { b_meta,b_bytes };
+    var left: gs_value::Value[32] = [gs_value::Value {};32]; var right: gs_value::Value[32] = [gs_value::Value {};32];
+    var policy: gs_equivalence::SortOrder[32] = [gs_equivalence::SortOrder {};32];
+    for i in count {
+        let l = model_value(a,i); if l.status != 0 { return l.status; }
+        let r = model_value(b,i); if r.status != 0 { return r.status; }
+        left[i] = l.value; right[i] = r.value;
+        policy[i] = gs_equivalence::SortOrder { a_meta[40 * i + 9] == 1,a_meta[40 * i + 10] == 1 };
+    }
+    var meter = gs_work::unlimited(); var context = gs_work::Pure {};
+    let order = gs_equivalence::order_row_metered(left[..count],right[..count],policy[..count],meter,context,gs_work::uninterrupted);
+    if order.status != 0 { return order.status; }
+    gs_page::write_u32(out,0,order.order as! u32);
+    for mode in gs_equivalence::PREDICATE..gs_equivalence::UNIQUE + 1 {
+        let result = gs_equivalence::equal_row_metered(left[..count],right[..count],mode,meter,context,gs_work::uninterrupted);
+        if result.status != 0 { return result.status; }
+        out[3 + mode] = result.truth;
+    }
+    let first = gs_equivalence::hash_row_metered(left[..count],31,47,meter,context,gs_work::uninterrupted);
+    let second = gs_equivalence::hash_row_metered(right[..count],31,47,meter,context,gs_work::uninterrupted);
+    if first.status != 0 || second.status != 0 { return if first.status != 0 { first.status } else { second.status }; }
+    out[7] = (if first.has_null { 1 } else { 0 }) | (if second.has_null { 2 } else { 0 });
+    gs_page::write_u64(out,8,first.value); gs_page::write_u64(out,16,second.value);
+    return 0;
+}
+
 fn publish_model_value(value: gs_value::Value, is_null: u8&, integer: i64&, real: f64&, length: i64&) {
     is_null = if value.is_null { 1 } else { 0 }; integer = value.integer; real = value.real; length = value.bytes.len;
 }

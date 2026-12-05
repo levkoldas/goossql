@@ -4,7 +4,7 @@ import .work;
 import .bytes;
 namespace gs_ffi;
 
-const ABI_REVISION: u32 = 1;
+const ABI_REVISION: u32 = 2;
 const MISUSE: i32 = 1016;
 // Goose extern structs must be flat. C pointers occupy opaque u64 slots on the
 // supported 64-bit ABIs; they are NEVER dereferenced by Goose or retained beyond

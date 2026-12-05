@@ -1434,11 +1434,12 @@ cleanup:
     }
     return result;
 }
-static json *verification_json(const sample *m, const char *checksum, int limited)
+static json *verification_json(const sample *verified, const sample *measured, const char *checksum, int limited)
 {
     json *j=object();
-    field(j,"rows",number(m->rows));
-    field(j,"affected_rows",number(m->affected_rows));
+    field(j,"rows",number(verified->rows));
+    field(j,"affected_rows",number(verified->affected_rows));
+    field(j,"timed_rows",number(measured->rows));
     field(j,"checksum",limited ? NULL : string(checksum));
     return j;
 }
@@ -1532,7 +1533,7 @@ static int run_case(driver *d, const workload *w, FILE *output, int startup)
             if (!result && !(w->operation >= OPEN && w->operation <= RECOVER_COMMITTED) && w->operation != WORKLIMIT &&
                 (measured.rows != verified.rows || measured.affected_rows != verified.affected_rows))
                 result=fail(d,SH_DATA,"verification","timed drain rows/affected count differs from independently replayed result");
-            if (!result) item(verifications,verification_json(&verified,checksum,w->operation == WORKLIMIT));
+            if (!result) item(verifications,verification_json(&verified,&measured,checksum,w->operation == WORKLIMIT));
         }
     }
     sample cleanup={0};

@@ -20,6 +20,8 @@ JSON object with init/mutate/verify argv arrays; --binary NAME=HOST_FILE install
 an additional executable as /payload/NAME. {root} in argv becomes /data/db.
 The verify command is the scenario's actual recovery oracle, not fabricated SQL
 results. Custom scenarios are never automatically labeled SQL qualification.
+Use --inventory and --inventory-report together for the fixed inventory SQL
+scenario with typed pre-replay and post-replay checks in powercut.py.
 
 Examples (from repo root):
  python3 validation/native/provision_vm.py fetch --output build/tools/native-vm-assets
@@ -39,6 +41,8 @@ import shlex
 import subprocess
 import tarfile
 import urllib.request
+
+from campaign import CRASH_UUID
 
 REPO = Path(__file__).resolve().parents[2]
 BASE = "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/"
@@ -248,6 +252,8 @@ def archive_newc(root, output):
 
 
 def image(args):
+    if bool(args.inventory) != bool(args.inventory_report) or (args.inventory and args.scenario):
+        raise ValueError("--inventory and --inventory-report must be supplied together and without --scenario")
     packages, package_provenance = package_files(args.packages)
     output = owned_new(args.output)
     root = output / "root"
@@ -264,6 +270,8 @@ def image(args):
         release, module_commands = modules(archive, root)
     binaries = {"native-probe": args.probe, "interrupt.so": args.interposer,
                 "powercut-gate.so": args.gate}
+    if args.inventory:
+        binaries.update({"inventory": args.inventory, "inventory-report": args.inventory_report})
     for item in args.binary:
         name, separator, host = item.partition("=")
         if not separator or not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or name in binaries:
@@ -275,11 +283,21 @@ def image(args):
     scenario = {operation: ["/payload/native-probe", operation, "{root}"]
                 for operation in ("init", "mutate", "verify")}
     mode = "native-probe"
-    if args.scenario:
+    if args.inventory:
+        database = "{root}/inventory.gs"
+        scenario = {"init": ["/payload/inventory", "create", database],
+                    "mutate": ["/payload/inventory", "place", database, CRASH_UUID, "1", "1", "2"],
+                    "verify": ["/payload/inventory", "reconcile", database],
+                    "report": ["/payload/inventory-report"]}
+        mode = "inventory-sql"
+    elif args.scenario:
         scenario = json.loads(args.scenario.read_text())
         mode = "custom-argv"
-    if not isinstance(scenario, dict) or set(scenario) != {"init", "mutate", "verify"}:
-        raise ValueError("scenario must have exactly init/mutate/verify argv arrays")
+    required = {"init", "mutate", "verify"}
+    if mode == "inventory-sql":
+        required.add("report")
+    if not isinstance(scenario, dict) or set(scenario) != required:
+        raise ValueError(f"scenario must have these argv arrays: {', '.join(sorted(required))}")
     branches = []
     for operation, argv in scenario.items():
         if (not isinstance(argv, list) or not argv or len(argv) > 128 or
@@ -302,14 +320,23 @@ failed() {
     printf '{"guest_error":"init-or-mount-or-runner"}\\n' >&3
     while :; do $B sleep 60; done
 }
+emit_hex() {
+    key=$1 file=$2
+    bytes=$($B stat -c %s "$file")
+    [ "$bytes" -le 65536 ] || failed
+    printf '{"%s_hex":"' "$key" >&3
+    $B od -An -v -tx1 "$file" | $B tr -d ' \\n' >&3
+    printf '"}\\n' >&3
+}
 trap failed EXIT
 """ + "\n".join(module_commands) + """
-operation= cut= edge=
+operation= cut= edge= observe=
 for argument in $($B cat /proc/cmdline); do
     case "$argument" in
         gs_operation=*) operation=${argument#gs_operation=} ;;
         gs_cut=*) cut=${argument#gs_cut=} ;;
         gs_edge=*) edge=${argument#gs_edge=} ;;
+        gs_observe=*) observe=${argument#gs_observe=} ;;
     esac
 done
 $B mount -t ext4 -o rw,data=ordered /dev/vda /data
@@ -322,6 +349,15 @@ case "$operation" in
 """ + "\n".join(branches) + """
     *) failed ;;
 esac
+if [ "$operation" = report ]; then
+    export INVENTORY_DATABASE=/data/db/inventory.gs
+fi
+if [ -n "$observe" ]; then
+    [ "$observe" = journal ] && [ "$operation" = verify ] && [ -z "$cut" ] || failed
+    $B dd if=/data/db/inventory.gs of=/run/identity bs=4096 count=1 2>/dev/null
+    emit_hex identity /run/identity
+    emit_hex journal /data/db/inventory.gs.gsjournal
+fi
 if [ "$operation" = mutate ] || [ "$operation" = verify ]; then
     export GS_BOUNDARY_FD=3 GS_BOUNDARY_ROOT=/data/db
     export LD_PRELOAD=/payload/powercut-gate.so:/payload/interrupt.so
@@ -338,13 +374,8 @@ set -e
 # must not let the guest drain caches and destroy the intended cut evidence.
 [ -z "$cut" ] || failed
 unset LD_PRELOAD GS_VM_GATE GS_BOUNDARY_FD GS_BOUNDARY_ROOT GS_BOUNDARY_CUT GS_BOUNDARY_EDGE
-for stream in stdout stderr; do
-    bytes=$($B wc -c </run/$stream)
-    [ "$bytes" -le 65536 ] || failed
-    printf '{"%s_hex":"' "$stream" >&3
-    $B od -An -v -tx1 /run/$stream | $B tr -d ' \\n' >&3
-    printf '"}\\n' >&3
-done
+emit_hex stdout /run/stdout
+emit_hex stderr /run/stderr
 printf '{"result":%s}\\n' "$status" >&3
 # A cut target never returns from the preload gate, so no sync/unmount follows
 # a selected boundary. Only completed no-cut commands cleanly drain the disk.
@@ -380,6 +411,8 @@ def main():
     builder.add_argument("--gate", type=Path, required=True)
     builder.add_argument("--binary", action="append", default=[])
     builder.add_argument("--scenario", type=Path)
+    builder.add_argument("--inventory", type=Path)
+    builder.add_argument("--inventory-report", type=Path)
     args = parser.parse_args()
     if args.command == "fetch":
         fetch(args)

@@ -55,7 +55,7 @@ static _Thread_local unsigned monitor_depth;
 static int trace_fd = -1;
 static char root[PATH_MAX];
 static size_t root_length;
-static uint64_t event_count, cut_event, fail_sync_event;
+static uint64_t event_count, cut_event, fail_sync_event, short_write_event;
 static int cut_before;
 
 static _Noreturn void instrumentation_error(void)
@@ -123,7 +123,9 @@ static void initialize(void)
     const char *cut_text = getenv("GS_BOUNDARY_CUT");
     const char *edge = getenv("GS_BOUNDARY_EDGE");
     const char *fail_text = getenv("GS_BOUNDARY_FAIL_SYNC");
-    if (fd_text != NULL || root_text != NULL || cut_text != NULL || edge != NULL || fail_text != NULL) {
+    const char *short_text = getenv("GS_BOUNDARY_SHORT_WRITE");
+    if (fd_text != NULL || root_text != NULL || cut_text != NULL || edge != NULL ||
+        fail_text != NULL || short_text != NULL) {
         uint64_t fd = number(fd_text, 1);
         if (fd > INT_MAX || root_text == NULL || root_text[0] != '/')
             instrumentation_error();
@@ -149,6 +151,11 @@ static void initialize(void)
             cut_event = number(cut_text, 0);
         if (fail_text != NULL)
             fail_sync_event = number(fail_text, 0);
+        if (short_text != NULL) {
+            short_write_event = number(short_text, 0);
+            if (short_write_event == UINT64_MAX)
+                instrumentation_error();
+        }
         if (edge != NULL) {
             if (strcmp(edge, "before") == 0)
                 cut_before = 1;
@@ -345,7 +352,7 @@ static void finish(uint64_t event, const char *operation, int fd,
  * outside the guard: real application operations are never hidden by it.
  * Preserve the errno observed immediately after libc, including on success;
  * JSON errno is zero on success because errno then has no semantic meaning. */
-#define WRAP_TRANSFER(name, buffer_type, offset_type, syscall_name) \
+#define WRAP_TRANSFER(name, buffer_type, offset_type, syscall_name, write_call) \
 ssize_t name(int fd, buffer_type buffer, size_t length, offset_type offset) \
 { \
     if (monitor_depth != 0) \
@@ -354,16 +361,25 @@ ssize_t name(int fd, buffer_type buffer, size_t length, offset_type offset) \
     ensure_initialized(); \
     uint64_t event = begin(#name, fd, -1, NULL, NULL, offset, length); \
     errno = saved; \
-    ssize_t result = next_##name(fd, buffer, length, offset); \
+    ssize_t result; \
+    if (write_call && short_write_event != 0 && event == short_write_event) { \
+        if (length < 2) instrumentation_error(); \
+        result = next_##name(fd, buffer, length / 2, offset); \
+        if (result != (ssize_t)(length / 2)) instrumentation_error(); \
+    } else if (write_call && short_write_event != 0 && event == short_write_event + 1) { \
+        errno = ENOSPC; result = -1; \
+    } else { \
+        result = next_##name(fd, buffer, length, offset); \
+    } \
     saved = errno; \
     finish(event, #name, fd, offset, length, result, result < 0 ? saved : 0); \
     errno = saved; \
     return result; \
 }
-WRAP_TRANSFER(pread, void *, off_t, SYS_pread64)
-WRAP_TRANSFER(pread64, void *, off64_t, SYS_pread64)
-WRAP_TRANSFER(pwrite, const void *, off_t, SYS_pwrite64)
-WRAP_TRANSFER(pwrite64, const void *, off64_t, SYS_pwrite64)
+WRAP_TRANSFER(pread, void *, off_t, SYS_pread64, 0)
+WRAP_TRANSFER(pread64, void *, off64_t, SYS_pread64, 0)
+WRAP_TRANSFER(pwrite, const void *, off_t, SYS_pwrite64, 1)
+WRAP_TRANSFER(pwrite64, const void *, off64_t, SYS_pwrite64, 1)
 #undef WRAP_TRANSFER
 
 #define WRAP_SYNC(name, syscall_name) \

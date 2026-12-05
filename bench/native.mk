@@ -18,7 +18,15 @@ build/bench/librecovery_fixture.so: bench/recovery_fixture.c bench/recovery_fixt
 	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Wpedantic -fPIC -shared $(shell pkg-config --cflags libcrypto) bench/recovery_fixture.c -o $@ $(shell pkg-config --libs libcrypto)
 
 .PHONY: check-bench-recovery
-check-bench-recovery: build/bench/librecovery_fixture.so
-	python3 bench/test_recovery_fixture.py $<
+check-bench-recovery: build/bench/librecovery_fixture.so build/public/goossql
+	python3 bench/test_recovery_fixture.py $^
 
-check: check-bench-recovery
+.PHONY: check-bench-results
+check-bench-results:
+	python3 bench/test_results.py
+
+.PHONY: bench-cache-policy
+bench-cache-policy: build/public/.built build/tests/canonical_image
+	python3 bench/cache_policy.py --cc "$(CC)" --output "build/evidence/cache-policy-$$(date +%s%N)"
+
+check: check-bench-recovery check-bench-results

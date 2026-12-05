@@ -115,20 +115,18 @@ def result_digest(connection, sql, *, hash_results=True, duckdb=False):
     digest = hashlib.sha256(PREFIX) if hash_results else None
     rows = 0
     for statement in statements(sql):
-        cursor = connection.execute(statement)
-        # DuckDB exposes Count result columns for DML, unlike native C/SQLite.
-        is_query = cursor.description is not None
-        if duckdb and cursor.description and [item[0] for item in cursor.description] == ["Count"]:
-            is_query = False
+        # The DuckDB relation API returns None for commands without query rows.
+        # Its execute() API exposes a synthetic Count column, indistinguishable
+        # by label from a user SELECT or DML RETURNING column named "Count".
+        cursor = connection.sql(statement) if duckdb else connection.execute(statement)
+        description = None if cursor is None else cursor.description
         if digest is not None:
-            digest.update(b"S" + struct.pack("<Q", len(cursor.description) if is_query else 0))
-        if cursor.description:
+            digest.update(b"S" + struct.pack("<Q", len(description) if description is not None else 0))
+        if description is not None:
             while True:
                 batch = cursor.fetchmany(BATCH_ROWS)
                 if not batch:
                     break
-                if not is_query:
-                    continue
                 rows += len(batch)
                 if digest is not None:
                     for row in batch:
@@ -158,8 +156,9 @@ def result_digest(connection, sql, *, hash_results=True, duckdb=False):
 def oracle(connection, case):
     for statement in statements(case.setup):
         connection.execute(statement)
-    try:
-        return result_digest(connection, case.measured)
-    finally:
-        for statement in statements(case.teardown):
-            connection.execute(statement)
+    # Failed cases discard their private fixture connection; running teardown
+    # there could mask the initiating failure or exceed the same deadline.
+    result = result_digest(connection, case.measured)
+    for statement in statements(case.teardown):
+        connection.execute(statement)
+    return result

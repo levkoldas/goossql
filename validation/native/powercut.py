@@ -20,11 +20,10 @@ Default full matrix: all baseline mutation syscall edges, then all first-reopen
 verify syscall edges per mutation cut, followed by uninterrupted final verify.
 Mount-time ext4 replay itself is not instrumented by the application interposer.
 --smoke runs the baseline and one real mutation powercut/reopen (not full matrix).
-Native probe oracle checks the actual eight-byte old/new state; custom argv
-oracles are the supplied program's return/output, never fabricated SQL results.
-
-Scope is Linux/ext4 on an EMULATED flush-honoring device. Neither this campaign
-nor a pass qualifies hardware, SQL, or the native durability capability flags.
+Native probe verifies the exact eight-byte old/new state. Inventory mode checks
+the ordered typed SQL report before and after idempotent UUID replay. Custom
+argv mode checks its supplied program's return/output. No mode qualifies real
+devices or enables the SDK's durability flags.
 All images/evidence are new owned repository output; no host mounts/raw devices,
 root/sudo, destructive host actions, or input cleanup are used.
 
@@ -45,7 +44,8 @@ import subprocess
 import sys
 import time
 
-from campaign import CampaignError, compare_prefix, read_trace, require
+from campaign import CampaignError, WRITES, commit_boundary, compare_prefix, crash_images, inventory_outcome, read_trace, require
+from decoder import journal, page
 from provision_vm import digest, owned_new
 from virtualblock import NBDServer
 
@@ -58,6 +58,17 @@ def save(path, document):
     with path.open("w", encoding="utf-8") as stream:
         json.dump(document, stream, indent=2, sort_keys=True)
         stream.write("\n")
+
+
+def vm_inventory_outcomes(cut, marker_write, marker_sync):
+    at = (cut[0], cut[1] == "after")
+    if at < (marker_write, True):
+        return ("old",)
+    if at >= (marker_sync, True):
+        return ("new",)
+    # Kernel writeback can persist a complete marker before fsync returns.
+    # Unlike process-only cuts, unflushed blocks may also be lost here.
+    return ("old", "new")
 
 
 def copy_image(source, destination):
@@ -77,6 +88,8 @@ class Campaign:
         self.guest = args.guest.resolve(strict=True)
         self.metadata = json.loads((self.guest / "guest.json").read_text())
         require(self.metadata.get("version") == 1, "unsupported guest metadata version")
+        require(self.metadata["mode"] in ("native-probe", "inventory-sql", "custom-argv"), "unsupported guest scenario")
+        self.snapshots = crash_images() if self.metadata["mode"] == "inventory-sql" else None
         require(digest(self.guest / "vmlinuz") == self.metadata["kernel_sha256"], "kernel digest changed")
         require(digest(self.guest / "initramfs.cpio") == self.metadata["initramfs_sha256"], "initramfs digest changed")
         require(os.access("/dev/kvm", os.R_OK | os.W_OK), "read/write /dev/kvm access is required; no TCG fallback")
@@ -126,7 +139,7 @@ class Campaign:
             with path.open("rb") as stream:
                 os.fsync(stream.fileno())
 
-    def run_vm(self, operation, image, *, cut=None):
+    def run_vm(self, operation, image, *, cut=None, expected_inventory=(), observe_journal=False):
         require(self.count < self.args.max_cases, "VM case count limit exhausted")
         number = self.count
         self.count += 1
@@ -144,6 +157,8 @@ class Campaign:
         append = f"console=ttyS0,115200 rdinit=/init panic=-1 gs_operation={operation}"
         if cut:
             append += f" gs_cut={cut[0]} gs_edge={cut[1]}"
+        if observe_journal:
+            append += " gs_observe=journal"
         escape = lambda value: str(value).replace(",", ",,")
         command = [self.qemu, "-no-user-config", "-nodefaults", "-machine", "q35,accel=kvm",
                    "-cpu", "host", "-smp", "1", "-m", "512M", "-display", "none",
@@ -230,14 +245,22 @@ class Campaign:
                             require(cut is not None, "unexpected VM cut marker")
                             require(record["events"] and record["events"][-1]["event"] == cut[0]
                                     and record["events"][-1]["edge"] == cut[1], "cut marker has wrong syscall boundary")
-                        elif set(item) == {"stdout_hex"} or set(item) == {"stderr_hex"}:
+                        elif set(item) in ({"stdout_hex"}, {"stderr_hex"}, {"identity_hex"}, {"journal_hex"}):
                             field = next(iter(item))
-                            require(record[field] is None and isinstance(item[field], str), "duplicate/invalid target stream")
+                            name = field.removesuffix("_hex")
+                            artifact = name in ("identity", "journal")
+                            if artifact:
+                                require(observe_journal and record.get("mounted") and not record["events"]
+                                        and record["target_returncode"] is None, "unexpected or late journal observation")
+                            require(isinstance(item[field], str), "invalid target stream")
                             data = bytes.fromhex(item[field])
                             require(len(data) <= 65536, "target stream exceeds byte bound")
-                            record[field] = item[field]
-                            with (directory / field.removesuffix("_hex")).open("xb") as stream:
+                            with (directory / name).open("xb") as stream:
                                 stream.write(data)
+                            if artifact:
+                                record.setdefault("pre_recovery_artifacts", {})[name] = digest(directory / name)
+                            else:
+                                record[field] = item[field]
                         elif set(item) == {"result"}:
                             require(type(item["result"]) is int and 0 <= item["result"] <= 255
                                     and record["target_returncode"] is None, "invalid target result")
@@ -273,9 +296,22 @@ class Campaign:
                 require(record["target_returncode"] == 0, f"target failed: {record['target_returncode']}")
                 require(record["stdout_hex"] is not None and record["stderr_hex"] is not None,
                         "guest target output missing")
+            if observe_journal:
+                require(record.get("pre_recovery_artifacts", {}).keys() == {"identity", "journal"},
+                        "durable journal observation missing")
+                identity = (directory / "identity").read_bytes()
+                header = page.decode_common_page(identity, 0, 0)
+                require(header.type_id == page.IDENTITY and identity[64:72] == b"GOOSESQL",
+                        "journal observation has no database identity")
+                envelope = journal.decode((directory / "journal").read_bytes(), identity[80:96])
+                record["durable_inventory"] = "new" if envelope.committed else "old"
             trace.flush()
             events = (read_trace(directory / "trace.jsonl", self.args.trace_limit, cut=cut)
-                      if operation != "init" else [])
+                      if operation in ("mutate", "verify") else [])
+            if expected_inventory:
+                record["expected_inventory"] = expected_inventory
+                record["inventory"] = inventory_outcome(bytes.fromhex(record["stdout_hex"]),
+                                                        self.snapshots, *expected_inventory)
             record["status"] = "completed"
         except BaseException as error:
             record["status"] = "failed"
@@ -310,30 +346,51 @@ class Campaign:
         if failure is not None:
             raise failure
         return {"directory": str(directory.relative_to(self.output)), "events": events,
-                "stdout": bytes.fromhex(record["stdout_hex"]) if record["stdout_hex"] is not None else None}
+                "stdout": bytes.fromhex(record["stdout_hex"]) if record["stdout_hex"] is not None else None,
+                "inventory": record.get("inventory"), "durable_inventory": record.get("durable_inventory")}
 
     def verify(self, image, expected=None):
-        result = self.run_vm("verify", image)
-        if self.metadata["mode"] == "native-probe":
+        uncertain = self.snapshots is not None and len(expected) == 2
+        result = self.run_vm("verify", image, observe_journal=uncertain)
+        if self.snapshots is not None:
+            if uncertain:
+                expected = (result["durable_inventory"],)
+            report = self.run_vm("report", image, expected_inventory=expected)
+            result["inventory"] = report["inventory"]
+        elif self.metadata["mode"] == "native-probe":
             require(result["stdout"] in (b"old\n", b"new\n"), "native probe did not observe exact old/new eight-byte state")
             if expected is not None:
                 require(result["stdout"] == expected, "uninterrupted native probe publication disagrees")
         return result
 
+    def replay(self, image, observed):
+        for expected in (observed, "new"):
+            result = self.run_vm("mutate", image)
+            if expected == "new":
+                require(not any(event["operation"] in WRITES for event in result["events"]),
+                        "UUID replay wrote data for a committed order")
+            self.verify(image, ("new",))
+
     def run(self):
         seed = self.output / "seed.raw"
         self.allocate_image(seed)
         self.run_vm("init", seed)
-        self.verify(seed, b"old\n")
+        self.verify(seed, ("old",) if self.snapshots is not None else b"old\n")
         baseline_image = self.output / "baseline.raw"
         self.allocate_image(baseline_image, seed)
         baseline = self.run_vm("mutate", baseline_image)
-        self.verify(baseline_image, b"new\n")
+        if self.snapshots is not None:
+            marker_write, marker_sync = commit_boundary(baseline["events"])
+            self.document.update(marker_write_event=marker_write, marker_sync_event=marker_sync)
+            self.verify(baseline_image, ("new",))
+            self.replay(baseline_image, "new")
+        else:
+            self.verify(baseline_image, b"new\n")
         if self.args.smoke:
             # Select from actually observed writes, never assume a boundary
             # number or fabricate the old/new recovery result.
             writes = [event for event in baseline["events"]
-                      if event["edge"] == "after" and event["operation"] in ("pwrite", "pwrite64")]
+                      if event["edge"] == "after" and event["operation"] in WRITES]
             require(writes, "smoke scenario has no observed mutation write boundary")
             cuts = [(writes[0]["event"], "after")]
         else:
@@ -346,7 +403,10 @@ class Campaign:
             compare_prefix(mutation["events"], baseline["events"])
             reopened = self.output / f"v{index:05d}.raw"
             self.allocate_image(reopened, crashed)
-            recovery = self.verify(reopened)
+            expected = vm_inventory_outcomes(cut, marker_write, marker_sync) if self.snapshots is not None else None
+            recovery = self.verify(reopened, expected)
+            if self.snapshots is not None:
+                self.replay(reopened, recovery["inventory"])
             if self.args.smoke:
                 continue
             for recovery_index, event in enumerate(recovery["events"]):
@@ -354,12 +414,17 @@ class Campaign:
                 self.allocate_image(recovery_image, crashed)
                 interrupted = self.run_vm("verify", recovery_image, cut=(event["event"], event["edge"]))
                 compare_prefix(interrupted["events"], recovery["events"])
-                final = self.verify(recovery_image)
-                if self.metadata["mode"] == "native-probe":
+                if self.snapshots is not None:
+                    final = self.verify(recovery_image, (recovery["inventory"],))
+                    self.replay(recovery_image, final["inventory"])
+                elif self.metadata["mode"] == "native-probe":
+                    final = self.verify(recovery_image)
                     require(final["stdout"] == recovery["stdout"], "read-only interrupted reopen changed publication")
+                else:
+                    self.verify(recovery_image)
         self.document["status"] = "passed"
-        self.document["conclusion"] = ("Observed probe/custom oracle satisfied only for the recorded emulated-device cases; "
-                                       "no hardware/native SQL durability certification")
+        self.document["conclusion"] = ("Scenario oracle satisfied only for the recorded emulated-device cases; "
+                                       "no hardware or native SQL durability certification")
         save(self.output / "evidence.json", self.document)
 
 

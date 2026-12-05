@@ -11,8 +11,8 @@ const LIMIT: i32 = 1011;
 const MISUSE: i32 = 1016;
 // Physical events travel with the SAME serialized work meter through pager and
 // source handoffs. They are pending deltas, not connection/global totals.
-// Scans count successful physical table-row fetches (including real rereads)
-// and consumed provider rows, not output-buffer retries or intermediate spools.
+// Scans count successful page reads of table rows, in-range covering index
+// entries, and consumed provider rows, not output retries or intermediate spools.
 // Probes count index-root searches/edge descents. Comparisons count composite
 // search/order/equality invocations, not bytes visited within one comparison.
 // Decode counts scalar payload/key-codec bytes; spill includes framing/index/

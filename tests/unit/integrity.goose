@@ -5,7 +5,7 @@ import integrity_fixture from "../fixtures";
 struct Script { status: i32 = 0 }
 fn poll(script: Script&) -> i32 { return script.status; }
 fn check(pager: gs_pager::Store&, broker: gs_memory::Broker&, image: gs_integrity_fixture::Image,
-    programs: gs_schema_program::Pool&, accounting: gs_schema_program::Accounting&, external: gs_integrity_ownership::External,
+    programs: gs_schema_program::Pool&, accounting: gs_schema_program::Accounting&, external: gs_query_sort::Workspace,
     bitmap: bool = true, remaining: u64 = 18446744073709551615, poll_status: i32 = 0) -> gs_integrity::Result {
     var physical_lease = gs_host::Lease {}; var logical_lease = gs_host::Lease {};
     assert(gs_host::admit(broker,external.owner,gs_memory::METADATA,4194304,physical_lease).status == 0);
@@ -30,7 +30,7 @@ fn check(pager: gs_pager::Store&, broker: gs_memory::Broker&, image: gs_integrit
             arena: arena, key: key, previous_key: previous_key, key_decode: key_decode, include_bytes: include_bytes };
         var defaults: gs_value::Value[8] = [gs_value::Value {};8]; var row: gs_value::Value[8] = [gs_value::Value {};8];
         var registers: gs_value::Value[64] = [gs_value::Value {};64]; var terms: gs_key::Term[32] = [gs_key::Term { value: gs_value::Value {} };32];
-        var included: gs_value::Value[8] = [gs_value::Value {};8]; var json = gs_json::JsonWorkspace {};
+        var included: gs_value::Value[8] = [gs_value::Value {};8]; let json: gs_json::Budget? = null;
         var comparison = gs_integrity_logical::Comparison {}; var meter = gs_work::Meter { remaining: remaining }; var script = Script { status: poll_status };
         result = gs_integrity_logical::full(pager,broker,image.db,gs_format::production_contract(),physical_lease,logical_lease,cache,physical,
             scratch,defaults,row,registers,terms,included,programs,accounting,json,external,comparison,meter,script,poll);
@@ -42,7 +42,7 @@ fn check(pager: gs_pager::Store&, broker: gs_memory::Broker&, image: gs_integrit
     return result;
 }
 fn scenarios(pager: gs_pager::Store&, broker: gs_memory::Broker&, image: gs_integrity_fixture::Image,
-    programs: gs_schema_program::Pool&, accounting: gs_schema_program::Accounting&, external: gs_integrity_ownership::External) {
+    programs: gs_schema_program::Pool&, accounting: gs_schema_program::Accounting&, external: gs_query_sort::Workspace) {
     let clean = check(pager,broker,image,programs,accounting,external);
     assert(clean.status == 0 && clean.rows_checked == 160 && clean.index_entries == 80);
     let sorted = check(pager,broker,image,programs,accounting,external,false);
@@ -71,7 +71,10 @@ fn scenarios(pager: gs_pager::Store&, broker: gs_memory::Broker&, image: gs_inte
     let alias = check(pager,broker,image,programs,accounting,external); assert(alias.status == gs_page::CORRUPT && alias.finding.code == gs_integrity::OWNERSHIP);
     pager.frames[frame].bytes[..].move_from(saved[..]);
     let overflow_frame = gs_integrity_fixture::frame(pager,image.db,overflow); var overflow_saved: u8[4096] = [0;4096]; overflow_saved[..].move_from(pager.frames[overflow_frame].bytes[..]);
-    gs_page::write_u16(pager.frames[overflow_frame].bytes,44,1); gs_page::seal_page(pager.frames[overflow_frame].bytes);
+    // Extend a short payload by one already-zero byte: valid padding, invalid
+    // length for the row. This must reach the chain-level diagnostic.
+    let used = gs_page::read_u16(overflow_saved,44); assert(used < 4032);
+    gs_page::write_u16(pager.frames[overflow_frame].bytes,44,used + 1); gs_page::seal_page(pager.frames[overflow_frame].bytes);
     let overflow_bad = check(pager,broker,image,programs,accounting,external); assert(overflow_bad.status == gs_page::CORRUPT && overflow_bad.finding.code == gs_integrity::OVERFLOW);
     pager.frames[overflow_frame].bytes[..].move_from(overflow_saved[..]);
     gs_page::write_u64(pager.frames[overflow_frame].bytes,48,leaf); gs_page::seal_page(pager.frames[overflow_frame].bytes);
@@ -139,7 +142,7 @@ fn main() {
         let run: gs_temporary::Run& = temporary_pool.runs[temporary_lease.handle.index];
         var tracker = gs_native_budget::Tracker {}; var quota = gs_temporary::Quota {}; assert(gs_temporary::init_quota(broker,owner,quota,3605,0) == 0);
         var io = gs_native::IOBudget {};
-        let external = gs_integrity_ownership::External { slab: slab, tracker: tracker, run: run, quota: quota, rows: rows, sorter: sorter,
+        let external = gs_query_sort::Workspace { slab: slab, tracker: tracker, run: run, quota: quota, rows: rows, sorter: sorter,
             io: io, owner: owner, runtime: 3606, invocation: 1, options: gs_query_sort::Options { memory_bytes: 262144, hard_row_bytes: 4096 } };
         let image = gs_integrity_fixture::create(pager,broker,owner,160); scenarios(pager,broker,image,programs,program_accounting,external);
         assert(!run.active && quota.used == 0); assert(gs_temporary::release_run(temporary_pool,broker,temporary_lease.handle) == 0);

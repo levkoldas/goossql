@@ -52,7 +52,7 @@ fn vm_kernel() {
     var registers: gs_value::Value[3] = [gs_value::Value {};3];
     var defined: bool[3] = [false;3];
     var arena: u8[0] = [];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     let clock = gs_builtin::StatementClock {};
     let statuses: i32[2] = [1010,1012];
     for status in statuses {
@@ -82,7 +82,7 @@ fn vm_json() {
     var registers: gs_value::Value[2] = [gs_value::Value {};2];
     var defined: bool[2] = [false;2];
     var arena: u8[0] = [];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     let clock = gs_builtin::StatementClock {};
     var meter = gs_work::Meter { remaining: 1000000 };
     var context = Script { stop_at: 12 };
@@ -100,7 +100,7 @@ fn vm_backedge() {
     var registers: gs_value::Value[1] = [gs_value::Value {}];
     var defined: bool[1] = [false];
     var arena: u8[0] = [];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     let clock = gs_builtin::StatementClock {};
     var meter = gs_work::Meter { remaining: 10000, interval: 16 };
     var context = Script { stop_at: 3 };

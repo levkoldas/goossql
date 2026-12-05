@@ -1,5 +1,6 @@
 import .pager;
 import .tree_page;
+import .host;
 namespace gs_btree;
 
 const OK: i32 = 0;
@@ -10,7 +11,7 @@ const CORRUPT: i32 = 1013;
 const MISUSE: i32 = 1016;
 const MAX_HEIGHT = 64;
 struct Tree { db: i64 = -1, root: u64 = gs_page::NULL_PAGE, owner: u64 = 16, kind: u32 = gs_page::TREE_TABLE }
-struct TreeResult { status: i32 = OK, tree: Tree = Tree {} }
+struct TreeResult { status: i32 = OK, tree: Tree = Tree {}, cleanup_status: i32 = OK }
 struct Cursor { leaf: u64 = gs_page::NULL_PAGE, position: i64 = 0, epoch: u64 = 0 }
 struct Found { status: i32 = OK, cursor: Cursor = Cursor {}, length: i64 = 0 }
 struct Change { status: i32 = OK, right: u64 = gs_page::NULL_PAGE, separator: u8[1032] = [0;1032], length: i64 = 0 }
@@ -40,16 +41,29 @@ fn load(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, id: u64, byt
     let status = gs_pager::with_tree_page(s,b,t.db,id,false,read,t.kind,t.owner,inspect_load);
     return gs_page::DecodedHeader { status: status, header: read.header };
 }
+fn copy_cell(bytes: const u8[:], position: i64, output: u8[:]) -> i64, i32 {
+    let slot = gs_tree_page::slot_at(bytes,position);
+    if output.len < slot.length { return slot.length,LIMIT; }
+    output[..slot.length].move_from(bytes[slot.offset..slot.offset + slot.length]);
+    return slot.length,OK;
+}
 struct SearchRead {
-    kind: u32, probe: const u8[:],
+    kind: u32, probe: const u8[:], expected_level: i64,
     work: gs_work::Meter&, polling: gs_pager::Loader,
-    header: gs_page::Header = gs_page::Header {}, search: gs_tree_page::Search = gs_tree_page::Search {}
+    output: u8[:], copy_match: bool,
+    header: gs_page::Header = gs_page::Header {}, search: gs_tree_page::Search = gs_tree_page::Search {}, length: i64 = 0
 }
 fn inspect_search(read: SearchRead&, bytes: const u8[:], h: gs_page::Header) -> i32 {
     read.header = h;
+    if read.expected_level >= 0 && h.level != read.expected_level { return CORRUPT; }
     let probe = gs_page::Header { type_id: gs_page::LEAF, flags: read.kind };
     read.search = gs_tree_page::lower_bound_validated_metered(bytes,h,read.probe,probe,read.work,read.polling,gs_pager::poll_loader);
-    return read.search.status;
+    if read.search.status != OK { return read.search.status; }
+    if read.copy_match && h.type_id == gs_page::LEAF && read.search.equal {
+        let length,status = copy_cell(bytes,read.search.position,read.output);
+        read.length = length; return status;
+    }
+    return OK;
 }
 // load() supplied this exact validated copy; child recursion never mutates its
 // caller's local page. Reuse its header until a local mutation begins.
@@ -60,13 +74,24 @@ fn search_loaded(s: gs_pager::Store&, db: i64, page: const u8[:], h: const gs_pa
         native_status: d.native_status, native_error: d.native_error };
     return gs_tree_page::lower_bound_validated_metered(page,h,probe,probe_header,d.work,loader,gs_pager::poll_loader);
 }
-struct CurrentRead { position: i64, output: u8[:], length: i64 = 0 }
-fn inspect_current(read: CurrentRead&, bytes: const u8[:], h: gs_page::Header) -> i32 {
+struct CursorPosition {
+    position: i64, delta: i64, prior: u64 = gs_page::NULL_PAGE, neighbor: u64 = gs_page::NULL_PAGE
+}
+fn position_on_leaf(read: CursorPosition&, h: gs_page::Header) -> i32 {
     if h.type_id != gs_page::LEAF { return CORRUPT; }
-    if read.position < 0 || read.position >= h.item_count { return NOT_FOUND; }
-    let slot = gs_tree_page::slot_at(bytes,read.position); read.length = slot.length;
-    if read.output.len < slot.length { return LIMIT; }
-    read.output[..slot.length].move_from(bytes[slot.offset..slot.offset + slot.length]); return OK;
+    if read.prior != gs_page::NULL_PAGE {
+        if h.item_count == 0 || (if read.delta < 0 { h.auxiliary_one } else { h.auxiliary_zero }) != read.prior {
+            return CORRUPT;
+        }
+        read.position = if read.delta < 0 { h.item_count as i64 - 1 } else { 0 };
+    } else {
+        read.position += read.delta;
+        if read.position < 0 || read.position >= h.item_count {
+            if read.delta != 0 { read.neighbor = if read.delta < 0 { h.auxiliary_zero } else { h.auxiliary_one }; }
+            return NOT_FOUND;
+        }
+    }
+    return OK;
 }
 struct EdgeRead {
     reverse: bool, header: gs_page::Header = gs_page::Header {},
@@ -95,7 +120,7 @@ fn inspect_minimum(read: MinimumRead&, bytes: const u8[:], h: gs_page::Header) -
 }
 fn create(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, owner: u64, kind: u32) -> TreeResult {
     if (kind != gs_page::TREE_TABLE && kind != gs_page::TREE_INDEX && kind != gs_page::TREE_CATALOG) ||
-        (kind == gs_page::TREE_CATALOG && owner != 1) || (kind != gs_page::TREE_CATALOG && (owner < 16 || owner == gs_page::NULL_PAGE)) {
+        (if kind == gs_page::TREE_CATALOG { owner != gs_page::SYSTEM_OWNER } else { !gs_page::valid_object_id(owner) }) {
         return TreeResult { status: MISUSE };
     }
     let allocated = gs_pager::allocate(s,b,db); if allocated.status != OK { return TreeResult { status: allocated.status }; }
@@ -110,38 +135,80 @@ fn create(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, owner: u64, kind:
 fn probe_header(t: const Tree&) -> gs_page::Header {
     return gs_page::Header { type_id: gs_page::LEAF, flags: t.kind };
 }
-fn seek(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, probe: const u8[:]) -> Found {
+fn point(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, probe: const u8[:],
+    output: u8[:], copy_match: bool) -> Found {
     if !gs_pager::valid(s,t.db) { return Found { status: MISUSE }; }
     if s.databases[t.db].view_generation == gs_pager::MAX_U64 { return Found { status: LIMIT }; }
     if t.kind == gs_page::TREE_INDEX { gs_work::count(s.databases[t.db].work.physical.index_probes); }
     var id = t.root; var expected: i64 = -1;
     for depth in MAX_HEIGHT {
         let d .= s.databases[t.db];
-        var read = SearchRead { kind: t.kind, probe: probe, work: d.work,
+        var read = SearchRead { kind: t.kind, probe: probe, expected_level: expected, work: d.work,
             polling: gs_pager::Loader { file: d.file, budget: d.budget, polling: d.polling,
-                native_status: d.native_status, native_error: d.native_error } };
+                native_status: d.native_status, native_error: d.native_error },
+            output: output, copy_match: copy_match };
         let status = gs_pager::with_tree_page(s,b,t.db,id,false,read,t.kind,t.owner,inspect_search);
         gs_work::count(s.databases[t.db].work.physical.key_comparisons,read.search.comparisons);
-        if status != OK { return Found { status: status }; }
         let h = read.header; let search = read.search;
-        if expected >= 0 && h.level != expected { return Found { status: CORRUPT }; }
-        if h.type_id == gs_page::LEAF {
-            return Found { status: if search.equal { OK } else { NOT_FOUND },
-                cursor: Cursor { id, search.position, s.databases[t.db].view_generation } };
+        if read.length != 0 || (status == OK && h.type_id == gs_page::LEAF) {
+            if status == OK && copy_match && search.equal && t.kind == gs_page::TREE_TABLE {
+                gs_work::count(d.work.physical.rows_scanned);
+            }
+            return Found { status: if status == OK && !search.equal { NOT_FOUND } else { status },
+                cursor: Cursor { id, search.position, d.view_generation }, length: read.length };
         }
+        if status != OK { return Found { status: status }; }
         id = search.child; expected = h.level - 1;
     }
     return Found { status: CORRUPT };
 }
+fn seek(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, probe: const u8[:]) -> Found {
+    var absent: u8[0] = [];
+    return point(s,b,t,probe,absent,false);
+}
+// Visit an authenticated leaf at the exact cursor position (or its adjacent
+// cell). Only a request past the leaf may read the sibling. A visitor can
+// consume a bounded suffix of this leaf, but cannot retain its borrowed bytes.
+fn cursor_visit<C,Visit>(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, c: const Cursor&,
+    delta: i64, view: gs_pager::LeafView&, context: C&) -> Found {
+    if !gs_pager::valid(s,t.db) || c.epoch == gs_pager::MAX_U64 || c.epoch != s.databases[t.db].view_generation {
+        return Found { status: MISUSE };
+    }
+    var leaf = c.leaf; var read = CursorPosition { position: c.position, delta: delta };
+    fn inspect(position: CursorPosition&, bytes: const u8[:], h: gs_page::Header) -> i32 {
+        let status = position_on_leaf(position,h);
+        return if status != OK { status } else { Visit(context,bytes,h,position.position) };
+    }
+    var status = gs_pager::with_tree_page_view(s,b,t.db,leaf,true,read,t.kind,t.owner,view,inspect);
+    if status == NOT_FOUND && read.neighbor != gs_page::NULL_PAGE {
+        read.prior = leaf; leaf = read.neighbor;
+        status = gs_pager::with_tree_page_view(s,b,t.db,leaf,true,read,t.kind,t.owner,view,inspect);
+    }
+    return Found { status: status, cursor: if status == OK { Cursor { leaf,read.position,c.epoch } } else { c } };
+}
+struct CursorCopy { output: u8[:], copy: bool, length: i64 = 0 }
+fn inspect_copy(read: CursorCopy&, bytes: const u8[:], header: gs_page::Header, position: i64) -> i32 {
+    if !read.copy { return OK; }
+    let length,status = copy_cell(bytes,position,read.output);
+    read.length = length; return status;
+}
+fn cursor_read(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, c: const Cursor&,
+    output: u8[:], delta: i64, copy_cell: bool, view: gs_pager::LeafView&) -> Found {
+    var read = CursorCopy { output: output, copy: copy_cell };
+    var found = cursor_visit(s,b,t,c,delta,view,read,inspect_copy);
+    if found.status == OK && copy_cell && t.kind == gs_page::TREE_TABLE { gs_work::count(s.databases[t.db].work.physical.rows_scanned); }
+    found.length = read.length; return found;
+}
 fn current(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, c: const Cursor&, output: u8[:]) -> Found {
-    if !gs_pager::valid(s, t.db) || c.epoch == gs_pager::MAX_U64 || c.epoch != s.databases[t.db].view_generation { return Found { status: MISUSE }; }
-    var read = CurrentRead { position: c.position, output: output };
-    let status = gs_pager::with_tree_page(s,b,t.db,c.leaf,true,read,t.kind,t.owner,inspect_current);
-    if status == OK && t.kind == gs_page::TREE_TABLE { gs_work::count(s.databases[t.db].work.physical.rows_scanned); }
-    return Found { status: status, cursor: c, length: read.length };
+    var view = gs_pager::LeafView {};
+    return cursor_read(s,b,t,c,output,0,true,view);
+}
+fn advance_current(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, c: const Cursor&, reverse: bool, output: u8[:]) -> Found {
+    var view = gs_pager::LeafView {};
+    return cursor_read(s,b,t,c,output,if reverse { -1 } else { 1 },true,view);
 }
 fn lookup(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, probe: const u8[:], output: u8[:]) -> Found {
-    let found = seek(s,b,t, probe); if found.status != OK { return found; } return current(s,b,t, found.cursor, output);
+    return point(s,b,t,probe,output,true);
 }
 fn edge(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, reverse: bool) -> Found {
     if !gs_pager::valid(s,t.db) { return Found { status: MISUSE }; }
@@ -163,18 +230,10 @@ fn edge(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, reverse: boo
     return Found { status: CORRUPT };
 }
 fn advance(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, c: Cursor&, reverse: bool) -> i32 {
-    if !gs_pager::valid(s, t.db) || c.epoch == gs_pager::MAX_U64 || c.epoch != s.databases[t.db].view_generation { return MISUSE; }
-    let decoded = node(s,b,t,c.leaf,true);
-    if decoded.status != OK { return decoded.status; }
-    let h = decoded.header; if h.type_id != gs_page::LEAF { return CORRUPT; }
-    let position = c.position + (if reverse { -1 } else { 1 });
-    if position >= 0 && position < h.item_count { c.position = position; return OK; }
-    let next = if reverse { h.auxiliary_zero } else { h.auxiliary_one };
-    if next == gs_page::NULL_PAGE { return NOT_FOUND; }
-    let neighbor = node(s,b,t,next,true); if neighbor.status != OK { return neighbor.status; }
-    if neighbor.header.type_id != gs_page::LEAF || neighbor.header.item_count == 0 ||
-        (if reverse { neighbor.header.auxiliary_one } else { neighbor.header.auxiliary_zero }) != c.leaf { return CORRUPT; }
-    c.leaf = next; c.position = if reverse { neighbor.header.item_count as i64 - 1 } else { 0 }; return OK;
+    var none: u8[0] = []; var view = gs_pager::LeafView {};
+    let next = cursor_read(s,b,t,c,none,if reverse { -1 } else { 1 },false,view);
+    if next.status == OK { c = next.cursor; }
+    return next.status;
 }
 fn neighbor_previous(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, id: u64, previous: u64) -> i32 {
     if id == gs_page::NULL_PAGE { return OK; }
@@ -524,58 +583,173 @@ fn read_row(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, bytes: c
     }
     return cell.logical_length, if next == gs_page::NULL_PAGE { OK } else { CORRUPT };
 }
-// Sorted packed leaf cells and terminal offsets are supplied by the executor's
-// sorter. Builds a fresh tree bottom-up at ~85% occupancy in O(cells + pages).
-fn bulk_build(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, owner: u64, kind: u32, cells: const u8[:], offsets: const i64[:]) -> TreeResult {
-    if offsets.len == 0 || offsets[0] != 0 || offsets[offsets.len - 1] != cells.len { return TreeResult { status: MISUSE }; }
-    if !gs_pager::valid(s, db) { return TreeResult { status: MISUSE }; }
-    let budget = s.databases[db].dirty_limit - s.databases[db].dirty_retained;
-    if offsets.len as u64 > (budget / 16) { return TreeResult { status: LIMIT }; }
-    let workspace = offsets.len as u64 * 16;
-    s.databases[db].dirty_retained += workspace;
-    defer s.databases[db].dirty_retained -= workspace;
-    var frontier: u64[>..] = [];
-    frontier.resize(offsets.len, 0);
-    let created = create(s,b,db, owner, kind); if created.status != OK { return created; }
-    let t = created.tree; var page: u8[4096] = [0;4096]; var previous: u8[2048] = [0;2048]; var previous_length: i64 = 0;
-    let decoded = load(s,b,t, t.root, page); if decoded.status != OK { return TreeResult { status: decoded.status }; }
-    // Preflight canonical envelopes, boundaries and strict full-key ordering.
-    for i in offsets.len - 1 {
-        if offsets[i] < 0 || offsets[i + 1] <= offsets[i] || offsets[i + 1] > cells.len { return TreeResult { status: MISUSE }; }
-        let bytes = cells[offsets[i]..offsets[i + 1]];
-        let cell = gs_tree_page::decode_cell(bytes, decoded.header); if cell.status != OK { return TreeResult { status: cell.status }; }
-        if bytes.len > previous.len { return TreeResult { status: LIMIT }; }
-        if i > 0 {
-            gs_work::count(s.databases[db].work.physical.key_comparisons);
-            if gs_tree_page::compare_cells(previous[..previous_length], decoded.header, bytes, decoded.header) >= 0 { return TreeResult { status: CONSTRAINT }; }
-        }
-        previous[..bytes.len].move_from(bytes); previous_length = bytes.len;
+
+struct OverflowPatchPage {
+    owner: u64, row: u64, size: i64, output: u8[:], next: u64 = gs_page::NULL_PAGE
+}
+fn inspect_patch_page(read: OverflowPatchPage&, bytes: const u8[:], h: gs_page::Header) -> i32 {
+    if h.type_id != gs_page::OVERFLOW || h.owner_id != read.owner ||
+        h.auxiliary_one != read.row || h.item_count != read.size { return CORRUPT; }
+    if read.output.len != 0 { read.output.move_from(bytes); }
+    read.next = h.auxiliary_zero; return OK;
+}
+fn patch_fragment(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, id: u64, page: u8[:],
+    offset: i64, previous: const u8[:], replacement: const u8[:]) -> i32 {
+    let lane = page[offset..offset + previous.len];
+    for i in previous.len {
+        if !gs_pager::spend(s,db,1) { return s.databases[db].work.status; }
+        if lane[i] != previous[i] { return CORRUPT; }
     }
-    // A statement-local frontier is budgeted before allocation and cannot
-    // escape the function. Upper levels overwrite already consumed IDs.
-    var frontier_count: i64 = 1; frontier[0] = t.root;
-    var h = decoded.header; var id = t.root;
-    for i in offsets.len - 1 {
-        let bytes = cells[offsets[i]..offsets[i + 1]];
-        if h.item_count > 0 && (bytes.len + 4 > (h.upper - h.lower) || (4096 - h.upper + 4 * h.item_count) >= 3428) {
+    lane.move_from(replacement);
+    let sealed = gs_page::seal_page(page);
+    return if sealed != OK { sealed } else { gs_pager::write(s,b,db,id,page) };
+}
+// The key, row header, length, links and packing do not move. Like SQLite's
+// fixed-size btree payload overwrite, use the same pager undo as any write:
+// https://sqlite.org/src/doc/trunk/src/btree.c
+// O(tree height + overflow pages up to the field), one page of scratch.
+// The caller must undo the statement on error, including a split field whose
+// first page was already changed. Only a validated catalog may supply offsets.
+fn patch_catalog_u64(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, probe: const u8[:],
+    object: u64, kind: u16, length: i64, offset: i64, previous: u64, replacement: u64) -> i32 {
+    if t.kind != gs_page::TREE_CATALOG || offset < 0 || length < 8 || offset > length - 8 { return MISUSE; }
+    let found = seek(s,b,t,probe);
+    if found.status != OK { return if found.status == NOT_FOUND { CORRUPT } else { found.status }; }
+    var page: u8[4096] = [0;4096];
+    let loaded = load(s,b,t,found.cursor.leaf,page);
+    if loaded.status != OK { return loaded.status; }
+    let slot = gs_tree_page::slot_at(page,found.cursor.position);
+    let cell = gs_tree_page::decode_cell(page[slot.offset..slot.offset + slot.length],loaded.header);
+    if cell.status != OK || cell.numeric_key != object || cell.layout_version != kind || cell.logical_length != length { return CORRUPT; }
+    var old: u8[8] = [0;8]; var new: u8[8] = [0;8];
+    gs_page::write_u64(old,0,previous); gs_page::write_u64(new,0,replacement);
+    var copied: i64 = 0;
+    if offset < cell.payload_length {
+        copied = min(8,cell.payload_length - offset);
+        let patched = patch_fragment(s,b,t.db,found.cursor.leaf,page,slot.offset + cell.payload_offset + offset,old[..copied],new[..copied]);
+        if patched != OK { return patched; }
+    }
+    var position = cell.payload_length; var next = cell.first_overflow;
+    while copied < 8 {
+        if next == gs_page::NULL_PAGE || position >= length { return CORRUPT; }
+        let size = min(4032,length - position);
+        let at = max(0,offset - position);
+        var read = OverflowPatchPage { owner: t.owner, row: object, size: size, output: if at < size { page } else { page[..0] } };
+        let status = gs_pager::with_page(s,b,t.db,next,true,read,inspect_patch_page);
+        if status != OK { return status; }
+        if at < size {
+            let count = min(8 - copied,size - at);
+            let patched = patch_fragment(s,b,t.db,next,page,64 + at,old[copied..copied + count],new[copied..copied + count]);
+            if patched != OK { return patched; }
+            copied += count;
+        }
+        position += size; next = read.next;
+    }
+    return OK;
+}
+fn bulk_leaf_full(used: i64, bytes: i64) -> bool {
+    return used != 0 && (used >= 3428 || bytes + 4 > 4032 - used);
+}
+struct BulkItem { status: i32 = OK, end: bool = false, bytes: const u8[:] = "" }
+// Sequential sorted loading (~85% leaf fill); the child minima form parent
+// levels. Next lends one cell until called again. It may form that cell's
+// overflow chain in the same statement but must not touch the destination
+// tree or the transaction lifecycle. No pager frame is borrowed across Next.
+// A supplied empty root is reused as the first leaf. All failures require
+// the caller to roll back the statement, including failures from Next.
+fn bulk_build_stream<C,Next>(s: gs_pager::Store&, b: gs_memory::Broker&, seed: Tree, input: C&) -> TreeResult {
+    let db = seed.db;
+    if !gs_pager::valid(s,db) { return TreeResult { status: MISUSE }; }
+    var t = seed;
+    if t.root == gs_page::NULL_PAGE {
+        let created = create(s,b,db,seed.owner,seed.kind); if created.status != OK { return created; }
+        t = created.tree;
+    }
+    var page: u8[4096] = [0;4096];
+    let decoded = load(s,b,t,t.root,page); if decoded.status != OK { return TreeResult { status: decoded.status }; }
+    if decoded.header.type_id != gs_page::LEAF || decoded.header.item_count != 0 ||
+       decoded.header.auxiliary_zero != gs_page::NULL_PAGE || decoded.header.auxiliary_one != gs_page::NULL_PAGE {
+        return TreeResult { status: MISUSE };
+    }
+    var h = decoded.header; var id = t.root; var leaves: i64 = 1; var previous: i64 = 0;
+    let d .= s.databases[db];
+    var loader = gs_pager::Loader { file: d.file, budget: d.budget, polling: d.polling,
+        native_status: d.native_status, native_error: d.native_error };
+    loop {
+        let item = Next(input);
+        if item.status != OK { return TreeResult { status: item.status }; }
+        if item.end { break; }
+        let bytes = item.bytes;
+        if !gs_work::spend(d.work,loader,1,gs_pager::poll_loader) { return TreeResult { status: d.work.status }; }
+        let cell = gs_tree_page::decode_cell(bytes,h); if cell.status != OK { return TreeResult { status: cell.status }; }
+        if previous != 0 {
+            gs_work::count(d.work.physical.key_comparisons);
+            let order,status = gs_tree_page::compare_cells_metered(page[h.upper..h.upper + previous],h,bytes,h,
+                d.work,loader,gs_pager::poll_loader);
+            if status != OK || order >= 0 { return TreeResult { status: if status != OK { status } else { CONSTRAINT } }; }
+        }
+        if !gs_work::spend(d.work,loader,min(1024,bytes.len) as u64,gs_pager::poll_loader) ||
+           (bytes.len > 1024 && !gs_work::spend(d.work,loader,(bytes.len - 1024) as u64,gs_pager::poll_loader)) {
+            return TreeResult { status: d.work.status };
+        }
+        if bulk_leaf_full(h.lower - 64 + 4096 - h.upper,bytes.len) {
             let allocated = gs_pager::allocate(s,b,db); if allocated.status != OK { return TreeResult { status: allocated.status }; }
             h.auxiliary_one = allocated.page_id; gs_page::encode_common_header(page, h);
             let written = gs_pager::write(s,b,db, id, page); if written != OK { return TreeResult { status: written }; }
             h = gs_tree_page::empty_header(h); h.page_id = allocated.page_id; h.auxiliary_zero = id; h.auxiliary_one = gs_page::NULL_PAGE;
             id = allocated.page_id; for &byte in page { byte = 0; }
-            frontier[frontier_count] = id; frontier_count += 1;
+            leaves += 1;
         }
         gs_tree_page::append_cell(page, h, bytes);
+        previous = bytes.len;
     }
+    if previous == 0 { return TreeResult { tree: t }; }
     gs_page::encode_common_header(page, h); let written = gs_pager::write(s,b,db, id, page); if written != OK { return TreeResult { status: written }; }
+    if leaves == 1 { return TreeResult { tree: t }; }
+    // Dirty pages are still retained by the transaction. Charge the exact
+    // leaf frontier separately as transient query workspace.
+    var lease = gs_host::Lease {};
+    let admitted = gs_host::admit(b,d.owner,gs_memory::QUERY,leaves as u64 * 16,lease);
+    if admitted.status != OK {
+        if admitted.status == LIMIT {
+            d.admission = gs_pager::AdmissionFailure { subcode: gs_error::QUERY_MEMORY,
+                required: admitted.required_bytes, available: admitted.available };
+        }
+        return TreeResult { status: admitted.status, cleanup_status: admitted.cleanup_status };
+    }
+    var result = TreeResult {};
+    {
+        var frontier: u64[>..] = [];
+        frontier.resize(leaves,0);
+        result = bulk_parents(s,b,t,page,frontier);
+    }
+    let released = gs_host::release(b,lease);
+    if result.status == OK { result.status = released; } else { result.cleanup_status = released; }
+    return result;
+}
+
+fn bulk_parents(s: gs_pager::Store&, b: gs_memory::Broker&, t: Tree, page: u8[:], frontier: u64[:]) -> TreeResult {
+    let db = t.db; let owner = t.owner; let kind = t.kind;
+    var id = t.root; var previous = gs_page::NULL_PAGE;
+    for i in frontier.len {
+        let visited = gs_pager::page_header(s,b,db,id,true);
+        if visited.status != OK { return TreeResult { status: visited.status }; }
+        let h = visited.header;
+        if h.type_id != gs_page::LEAF || h.flags != kind || h.owner_id != owner ||
+           h.item_count == 0 || h.auxiliary_zero != previous { return TreeResult { status: CORRUPT }; }
+        frontier[i] = id; previous = id; id = h.auxiliary_one;
+    }
+    if id != gs_page::NULL_PAGE { return TreeResult { status: CORRUPT }; }
+    let state = gs_pager::state(s,b,db); if state.status != OK { return TreeResult { status: state.status }; }
+    var frontier_count = frontier.len;
     var separator: u8[1032] = [0;1032]; var entry: u8[1044] = [0;1044]; var level: u16 = 1;
     while frontier_count > 1 {
         var next_count: i64 = 0; var position: i64 = 0;
         while position < frontier_count {
             let allocated = gs_pager::allocate(s,b,db); if allocated.status != OK { return TreeResult { status: allocated.status }; }
             for &byte in page { byte = 0; }
-            h = gs_page::Header { type_id: gs_page::INTERNAL, page_id: allocated.page_id, owner_id: owner,
-                sequence: gs_pager::state(s,b,db).state.sequence, flags: kind, lower: 64, upper: 4096, level: level, auxiliary_zero: frontier[position] };
+            var h = gs_page::Header { type_id: gs_page::INTERNAL, page_id: allocated.page_id, owner_id: owner,
+                sequence: state.state.sequence, flags: kind, lower: 64, upper: 4096, level: level, auxiliary_zero: frontier[position] };
             position += 1;
             while position < frontier_count {
                 let length, status = minimum(s,b,t, frontier[position], separator); if status != OK { return TreeResult { status: status }; }

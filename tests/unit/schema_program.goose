@@ -36,7 +36,7 @@ fn install(p: gs_schema_program::Pool&, a: gs_schema_program::Accounting&, b: gs
 fn check(p: gs_schema_program::Pool&, b: gs_memory::Broker&, h: gs_schema_program::Handle, input: gs_value::Value, expected: const u8[:]) {
     let i = gs_schema_program::index(p,b,h); assert(i >= 0);
     var registers: gs_value::Value[16] = [gs_value::Value {};16]; var defined: bool[16] = [false;16]; var arena: u8[32] = [0;32];
-    var json = gs_json::JsonWorkspace {}; let clock = gs_builtin::StatementClock { initialized: true };
+    let json: gs_json::Budget? = null; let clock = gs_builtin::StatementClock { initialized: true };
     var meter = gs_work::unlimited(); var context = gs_work::Pure {}; let inputs = [input];
     let program = p.contexts[i].program; assert(program.register_types.len <= registers.len);
     let result = gs_expression::execute_metered(program,inputs,EMPTY,registers[..program.register_types.len],defined[..program.register_types.len],

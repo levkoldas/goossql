@@ -11,6 +11,7 @@ const SYNTAX: i32 = 1001;
 const UNSUPPORTED: i32 = 1002;
 const LIMIT: i32 = 1011;
 const MISUSE: i32 = 1016;
+const MAX_JOIN_INPUTS: i64 = 64;
 const NAME: i32 = 1;
 const LITERAL: i32 = 2;
 const PARAMETER: i32 = 3;
@@ -164,7 +165,7 @@ fn affordable_tokens(ast: const Ast&, byte_limit: u64) -> i64 {
     let token = [gs_lexer::Token { 0,0,0,0 }];
     return min(262144 as u64,(available - 16) / bytes_of(token).len as u64) as i64;
 }
-struct ParseResult { status: i32 = 0, start: i64 = 0, end: i64 = 0, statement: i64 = -1 }
+struct ParseResult { status: i32 = 0, start: i64 = 0, end: i64 = 0, statement: i64 = -1, subcode: u32 = 0 }
 struct Cursor {
     source: const u8[:],
     ast: Ast&,
@@ -641,17 +642,23 @@ recursive fn select_items<C,Poll>(p: Cursor&, k: i32, token: i64, meter: gs_work
     }
     return finish(p,id,meter,context,Poll);
 }
-recursive fn table_atom<C,Poll>(p: Cursor&, meter: gs_work::Meter&, context: C&) -> i64 {
+fn take_join_input<C,Poll>(p: Cursor&, inputs: i64&, meter: gs_work::Meter&, context: C&) -> bool {
+    if inputs == MAX_JOIN_INPUTS { fail(p,LIMIT,meter,context,Poll); return false; }
+    inputs += 1; return true;
+}
+recursive fn table_atom<C,Poll>(p: Cursor&, inputs: i64&, meter: gs_work::Meter&, context: C&) -> i64 {
     if !enter(p,meter,context,Poll) { return -1; }
     let id = begin_node(p,TABLE,meter,context,Poll);
     if word(p,"lateral",meter,context,Poll) { fail(p,UNSUPPORTED,meter,context,Poll); }
     if symbol(p,'(',meter,context,Poll) {
         let subquery = query_ahead(p,meter,context,Poll);
-        if subquery { attach(p,id,query(p,meter,context,Poll),meter,context,Poll); }
-        else { attach(p,id,table_expr(p,meter,context,Poll),meter,context,Poll); }
+        if subquery {
+            if take_join_input(p,inputs,meter,context,Poll) { attach(p,id,query(p,meter,context,Poll),meter,context,Poll); }
+        } else { attach(p,id,table_expr(p,inputs,meter,context,Poll),meter,context,Poll); }
         punctuation(p,')',meter,context,Poll);
         if subquery { alias(p,id,true,meter,context,Poll); }
     } else {
+        if !take_join_input(p,inputs,meter,context,Poll) { p.depth -= 1; return id; }
         attach(p,id,object_name(p,meter,context,Poll),meter,context,Poll);
         if symbol(p,'(',meter,context,Poll) {
             let args = begin_node(p,LIST,meter,context,Poll);
@@ -666,8 +673,8 @@ recursive fn table_atom<C,Poll>(p: Cursor&, meter: gs_work::Meter&, context: C&)
     p.depth -= 1;
     return finish(p,id,meter,context,Poll);
 }
-recursive fn table_expr<C,Poll>(p: Cursor&, meter: gs_work::Meter&, context: C&) -> i64 {
-    var left = table_atom(p,meter,context,Poll);
+recursive fn table_expr<C,Poll>(p: Cursor&, inputs: i64&, meter: gs_work::Meter&, context: C&) -> i64 {
+    var left = table_atom(p,inputs,meter,context,Poll);
     while p.status == 0 {
         if word(p,"natural",meter,context,Poll) || word(p,"lateral",meter,context,Poll) || kind(p,meter,context,Poll) == ',' { fail(p,UNSUPPORTED,meter,context,Poll); break; }
         if !(word(p,"join",meter,context,Poll) || word(p,"inner",meter,context,Poll) || word(p,"left",meter,context,Poll) ||
@@ -680,7 +687,7 @@ recursive fn table_expr<C,Poll>(p: Cursor&, meter: gs_work::Meter&, context: C&)
             if take(p,"left",meter,context,Poll) || take(p,"right",meter,context,Poll) || take(p,"full",meter,context,Poll) { take(p,"outer",meter,context,Poll); }
             else { take(p,"inner",meter,context,Poll); }
         }
-        expect(p,"join",meter,context,Poll); attach(p,join,table_atom(p,meter,context,Poll),meter,context,Poll);
+        expect(p,"join",meter,context,Poll); attach(p,join,table_atom(p,inputs,meter,context,Poll),meter,context,Poll);
         if cross {
             if word(p,"on",meter,context,Poll) || word(p,"using",meter,context,Poll) { fail(p,SYNTAX,meter,context,Poll); }
         } else if take(p,"on",meter,context,Poll) {
@@ -702,7 +709,8 @@ recursive fn select_core<C,Poll>(p: Cursor&, meter: gs_work::Meter&, context: C&
     if word(p,"into",meter,context,Poll) { fail(p,UNSUPPORTED,meter,context,Poll); }
     if take(p,"from",meter,context,Poll) {
         let clause = make(p,FROM,p.position-1,meter,context,Poll);
-        attach(p,clause,table_expr(p,meter,context,Poll),meter,context,Poll); attach(p,id,finish(p,clause,meter,context,Poll),meter,context,Poll);
+        var inputs: i64 = 0;
+        attach(p,clause,table_expr(p,inputs,meter,context,Poll),meter,context,Poll); attach(p,id,finish(p,clause,meter,context,Poll),meter,context,Poll);
     }
     if take(p,"where",meter,context,Poll) {
         let clause = make(p,WHERE,p.position-1,meter,context,Poll);
@@ -1084,7 +1092,7 @@ fn parse_metered<C,Poll>(source: const u8[:], ast: Ast&, limits: ParseLimits, me
         sql_bytes: limits.sql_bytes, identifier_bytes: limits.identifier_bytes, tokens: token_limit
     },meter,context,Poll);
     sync_storage(ast);
-    if lexical.status != 0 { return ParseResult { status: lexical.status, start: lexical.start, end: lexical.end }; }
+    if lexical.status != 0 { return ParseResult { status: lexical.status, start: lexical.start, end: lexical.end, subcode: lexical.subcode }; }
     var p = Cursor { source: source, ast: ast, limits: limits };
     classify_queries(p,meter,context,Poll);
     if p.status != 0 { return ParseResult { status: p.status, start: p.error_start, end: p.error_end }; }

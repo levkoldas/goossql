@@ -30,17 +30,9 @@ static const gs_type types[8] = {
     {GS_TYPE_DECIMAL,18,2,0}, {GS_TYPE_TEXT,0,0,GS_COLLATION_BINARY},
     {GS_TYPE_BLOB,0,0,0}, {GS_TYPE_DATE,0,0,0}, {GS_TYPE_TIMESTAMP,0,0,0}
 };
-extern int32_t goose_sql_host_fixture_ordinary(void);
-int32_t gs_host_fixture_guarded_export(void)
-{
-    int32_t status = gs_host_api_guard();
-    if (status != GS_OK) return status;
-    return goose_sql_host_fixture_ordinary();
-}
 static void reentry(void)
 {
     REQUIRE(gs_host_api_guard() == GS_MISUSE);
-    REQUIRE(gs_host_fixture_guarded_export() == GS_MISUSE);
 }
 static int32_t callback_error(gs_result_builder *builder, int end)
 {

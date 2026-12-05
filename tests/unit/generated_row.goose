@@ -48,9 +48,9 @@ fn main() {
         let raw = [integer(5)]; var encoded: u8[64] = [0;64]; let size = gs_value::row_size(raw);
         assert(size.status == 0 && gs_value::encode_row(raw,encoded[..size.bytes]) == 0);
         var row: gs_value::Value[3] = [gs_value::Value {};3];
-        assert(gs_row_layout::decode_metered(view,encoded[..size.bytes],row,meter,context,gs_work::uninterrupted) == 0);
+        assert(gs_row_layout::decode_metered(view,encoded[..size.bytes],row,meter,context,gs_work::uninterrupted).status == 0);
         var registers: gs_value::Value[16] = [gs_value::Value {};16]; var defined: bool[16] = [false;16]; var arena: u8[64] = [0;64];
-        var json = gs_json::JsonWorkspace {}; let clock = gs_builtin::StatementClock { initialized: true };
+        let json: gs_json::Budget? = null; let clock = gs_builtin::StatementClock { initialized: true };
         let result = gs_generated_row::evaluate_metered(pool,broker,targets,order,row,registers,defined,arena,json,clock,meter,context,gs_work::uninterrupted);
         assert(result.status == 0 && row[0].integer == 5 && !row[1].is_null && row[1].integer == 6 && !row[2].is_null && row[2].integer == 12);
         var a = install(pool,accounting,broker,owner,3,gs_expression::ADD,1);

@@ -56,13 +56,26 @@ def check_plan(plan, generation, warnings):
         memory = op["memory"]
         assert memory["configured_run_memory_bytes"] == 8192
         assert memory["conservative_estimated_operator_bytes"] > 0
-        assert memory["spill_capable"] == (op["operator"] in spillable)
+        assert memory["spill_capable"] == (op["operator"] in spillable and op["access_path"] != "index_order")
+        if op["access_path"] == "index_order":
+            assert op["operator"] == "SORT" and op["ordering"]
+            assert memory["estimated_materialization_data_bytes"] == memory["estimated_spill_data_bytes"] == 0
         assert memory["spill_authorized"] is False
+        if "index_projection_field_ids" in op:
+            assert op["operator"] == "PROJECT"
+            cached = op["index_projection_field_ids"]
+            assert len(cached) == len(op["projection_expression_ids"])
+            assert all(field == -1 or field in operators[op["left"]]["required_fields"] and
+                       fields[field]["column_id"] == 0 for field in cached)
         if op["operator"] == "SCAN":
             assert op["object_id"] == 16 and op["object_name"] == "t"
             if op["index_id"]:
+                assert type(op["index_reverse"]) is bool
                 assert op["index_name"] in {"ix", "uq_a", "fk_p"}
-                assert op["access_path"] == "index_interval" and op["index_bounds"]
+                if op["access_path"] == "covering_index_scan":
+                    assert not op["index_bounds"] and not op["argument_expression_ids"]
+                else:
+                    assert op["access_path"] in {"index_interval", "covering_index_interval"} and op["index_bounds"]
     for expr in expressions.values():
         assert all(operand in operands for operand in expr["input_operand_ids"])
         for pc, instruction in enumerate(expr["instructions"]):
@@ -84,7 +97,8 @@ def main():
     records = decode_records(sys.argv[1])
     assert records["ADMIN_ESCAPING"] == 'café"\\\n\t'
     absent = check_plan(records["ADMIN_EXPLAIN_ABSENT"], 76, ["statistics_absent"])
-    assert any(op["operator"] == "SCAN" and op["index_id"] == 21 and op["estimated_rows"] == 1 for op in absent.values())
+    assert any(op["operator"] == "SCAN" and op["index_id"] == 21 and op["estimated_rows"] == 1
+               and op["access_path"] == "covering_index_interval" for op in absent.values())
     check_plan(records["ADMIN_EXPLAIN_STALE"], 77, ["statistics_stale"])
     graph = check_plan(records["ADMIN_EXPLAIN_GRAPH"], 77, ["statistics_stale"])
     assert {"JOIN", "GROUP", "CTE_READ"}.issubset({op["operator"] for op in graph.values()})

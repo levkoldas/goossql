@@ -76,14 +76,25 @@ static int64_t scalar(gs_connection c, const char *sql)
     finish(&s);
     return n;
 }
-static gs_connection open_database(const char *path, int create, int memory)
+static void close_database(gs_connection *c)
+{
+    int32_t status = gs_close(c);
+    if (status != GS_OK) { error(*c, (gs_statement){0}, status); exit(1); }
+    REQUIRE(!c->runtime_id && !c->object_id);
+}
+static gs_connection open_database(const char *path, int create, uint64_t flags)
 {
     gs_connection c = {0};
     gs_open_options options = defaults;
-    if (memory) options.flags = GS_OPEN_MEMORY;
+    options.flags = flags;
     int32_t status = create ? gs_create((const uint8_t *)path, strlen(path), &options, &c)
         : gs_open((const uint8_t *)path, strlen(path), &options, &c);
-    if (status != GS_OK) { error(c, (gs_statement){0}, status); exit(1); }
+    if (status != GS_OK) {
+        fprintf(stderr, "%s: %s\n", create ? "create" : "open", path);
+        error(c, (gs_statement){0}, status);
+        if (c.runtime_id || c.object_id) close_database(&c);
+        exit(1);
+    }
     return c;
 }
 static void schema(gs_connection c)
@@ -407,18 +418,39 @@ static void provider_and_arrow(gs_connection *c)
     pthread_t thread; REQUIRE(pthread_create(&thread, NULL, release_arrow, &held) == 0);
     REQUIRE(pthread_join(thread, NULL) == 0);
 }
-static void integrity(gs_connection c)
+static void complete_administration(gs_connection c, int32_t status, gs_backup_job *cleanup)
+{
+    if (status != GS_OK) error(c, (gs_statement){0}, status);
+    if (cleanup->runtime_id || cleanup->object_id) {
+        fprintf(stderr, "administration retained a cleanup job; retrying cleanup before source close\n");
+        int32_t retry = gs_retry_job_cleanup(cleanup);
+        if (retry != GS_OK) error(c, (gs_statement){0}, retry);
+        REQUIRE(!cleanup->runtime_id && !cleanup->object_id);
+    } else if (status == GS_OK) {
+        return;
+    }
+    close_database(&c);
+    exit(1);
+}
+static gs_integrity_result integrity(gs_connection c)
 {
     gs_administration_options options = HEADER(gs_administration_options);
     OK(gs_administration_options_default(&options)); options.integrity = GS_INTEGRITY_FULL;
     gs_integrity_result result = HEADER(gs_integrity_result); gs_backup_job cleanup = {0};
-    OK(gs_integrity_check(c, &options, &result, &cleanup));
-    REQUIRE(result.category == GS_OK && result.finding_code == 0 && !cleanup.object_id);
+    int32_t status = gs_integrity_check(c, &options, &result, &cleanup);
+    complete_administration(c, status, &cleanup);
+    REQUIRE(result.category == GS_OK && result.cleanup_status == GS_OK && result.finding_code == 0);
+    return result;
 }
-static gs_backup_progress_info backup_progress(gs_backup_job job)
+static gs_backup_progress_info backup_progress_record(void)
 {
     gs_backup_progress_info progress = HEADER(gs_backup_progress_info);
     progress.manifest = (gs_backup_manifest)HEADER(gs_backup_manifest);
+    return progress;
+}
+static gs_backup_progress_info backup_progress(gs_backup_job job)
+{
+    gs_backup_progress_info progress = backup_progress_record();
     OK(gs_backup_progress(job, &progress)); return progress;
 }
 static void administration(gs_connection c, const char *backup, const char *restored, const char *compacted)
@@ -439,19 +471,87 @@ static void administration(gs_connection c, const char *backup, const char *rest
     OK(gs_backup_finish(&job)); REQUIRE(!job.object_id);
     gs_connection source = open_database(backup, 0, 0);
     integrity(source); reconcile(source);
-    gs_backup_progress_info restored_progress = HEADER(gs_backup_progress_info);
-    restored_progress.manifest = (gs_backup_manifest)HEADER(gs_backup_manifest);
+    gs_backup_progress_info restored_progress = backup_progress_record();
     OK(gs_restore(source, (const uint8_t *)restored, strlen(restored), NULL, &options, &restored_progress, &job));
     REQUIRE(restored_progress.state == GS_BACKUP_PUBLISHED && restored_progress.has_manifest && !job.object_id);
     OK(gs_close(&source));
     gs_connection copy = open_database(restored, 0, 0);
     integrity(copy); reconcile(copy);
-    gs_backup_progress_info compact_progress = HEADER(gs_backup_progress_info);
-    compact_progress.manifest = (gs_backup_manifest)HEADER(gs_backup_manifest);
+    gs_backup_progress_info compact_progress = backup_progress_record();
     OK(gs_compact_to(copy, (const uint8_t *)compacted, strlen(compacted), &options, &compact_progress, &job));
     REQUIRE(compact_progress.state == GS_BACKUP_PUBLISHED && compact_progress.has_manifest && !job.object_id);
     OK(gs_close(&copy)); copy = open_database(compacted, 0, 0);
     integrity(copy); reconcile(copy); OK(gs_close(&copy));
+}
+static uint64_t little_endian_u64(const uint8_t bytes[8])
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; ++i) value |= (uint64_t)bytes[i] << (8 * i);
+    return value;
+}
+static int inspect_empty(gs_connection c, const char *path)
+{
+    gs_integrity_result result = integrity(c);
+    if (result.rows_checked || result.index_entries) {
+        fprintf(stderr, "%s: expected no rows or index entries\n", path);
+        return 1;
+    }
+
+    /* FULL validates the format, checksums and length, but even a valid
+     * database with zero rows need not be freshly created. While the SDK
+     * read lock is held, check the Format 1 initial state and catalog (§15/19). */
+    enum { page_bytes = 4096, state_fields = 64, slot_count = 44 };
+    uint8_t state[64], leaf[64];
+    FILE *file = fopen(path, "rb");
+    if (!file) { perror(path); return 1; }
+    int read_headers = fseek(file, page_bytes + state_fields, SEEK_SET) == 0
+        && fread(state, sizeof state, 1, file) == 1
+        && fseek(file, 2 * page_bytes, SEEK_SET) == 0
+        && fread(leaf, sizeof leaf, 1, file) == 1;
+    if (fclose(file) != 0) { perror(path); return 1; }
+    if (!read_headers) {
+        fprintf(stderr, "%s: could not read initial state and catalog headers\n", path);
+        return 1;
+    }
+    const uint64_t expected[] = { 0, 2, UINT64_MAX, 3, 16, 0, 0, 0 };
+    for (size_t i = 0; i < sizeof expected / sizeof *expected; ++i) {
+        if (little_endian_u64(state + 8 * i) != expected[i]) {
+            fprintf(stderr, "%s: expected initial database state (field %zu)\n", path, i);
+            return 1;
+        }
+    }
+    /* FULL has already validated page two as the catalog tree root. */
+    if (leaf[slot_count] || leaf[slot_count + 1]) {
+        fprintf(stderr, "%s: expected an empty user catalog\n", path);
+        return 1;
+    }
+    return 0;
+}
+static void publish_database(const char *action, const char *source, const char *destination)
+{
+    gs_connection c = open_database(source, 0, GS_OPEN_READ_ONLY);
+    gs_administration_options options = HEADER(gs_administration_options);
+    OK(gs_administration_options_default(&options));
+    gs_backup_progress_info progress = backup_progress_record();
+    gs_backup_job cleanup = {0};
+    const uint8_t *path = (const uint8_t *)destination;
+    size_t length = strlen(destination);
+    int32_t status;
+    if (strcmp(action, "backup") == 0)
+        status = gs_backup(c, path, length, &options, &progress, &cleanup);
+    else if (strcmp(action, "restore") == 0)
+        status = gs_restore(c, path, length, NULL, &options, &progress, &cleanup);
+    else
+        status = gs_compact_to(c, path, length, &options, &progress, &cleanup);
+    if (status != GS_OK) {
+        fprintf(stderr, "%s: %s -> %s: state=%" PRId32 " phase=%" PRId32
+            " effect=%" PRId32 " cleanup=%" PRId32 "\n",
+            action, source, destination, progress.state, progress.phase, progress.effect, progress.cleanup_status);
+    }
+    complete_administration(c, status, &cleanup);
+    close_database(&c);
+    REQUIRE(progress.category == GS_OK && progress.state == GS_BACKUP_PUBLISHED &&
+        progress.has_manifest && !progress.cleanup_pending && progress.cleanup_status == GS_OK);
 }
 static void scenario(gs_connection c)
 {
@@ -474,21 +574,40 @@ static int64_t positive_id(const char *text)
     errno = 0; char *end = NULL; int64_t value = strtoll(text, &end, 10);
     REQUIRE(!errno && end && !*end && value > 0); return value;
 }
+static int usage(void)
+{
+    fputs("usage: inventory memory | native DB BACKUP RESTORE COMPACT | create DB\n"
+          "       inventory place DB UUID ORDER_ID PRODUCT_ID QUANTITY | reconcile DB | reject-format DB\n"
+          "       inventory create-empty DB | inspect-empty DB\n"
+          "       inventory backup SOURCE DEST | restore SOURCE DEST | compact SOURCE DEST\n", stderr);
+    return 2;
+}
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        fprintf(stderr, "usage: inventory memory | native DB BACKUP RESTORE COMPACT | create DB | place DB UUID ORDER_ID PRODUCT_ID QUANTITY | reconcile DB | reject-format DB\n");
-        return 2;
-    }
+    if (argc < 2) return usage();
     gs_runtime_options runtime = HEADER(gs_runtime_options);
     OK(gs_runtime_options_default(&runtime)); OK(gs_init(&runtime));
     defaults = (gs_open_options)HEADER(gs_open_options); OK(gs_open_options_default(&defaults));
     if (argc == 2 && strcmp(argv[1], "memory") == 0) {
-        gs_connection c = open_database("", 0, 1); scenario(c); provider_and_arrow(&c);
+        gs_connection c = open_database("", 0, GS_OPEN_MEMORY); scenario(c); provider_and_arrow(&c);
     } else if (argc == 3 && strcmp(argv[1], "reject-format") == 0) {
+        gs_open_options readonly = defaults; readonly.flags = GS_OPEN_READ_ONLY;
         gs_connection c = {0};
-        REQUIRE(gs_open((const uint8_t *)argv[2], strlen(argv[2]), &defaults, &c) == GS_FORMAT_UNSUPPORTED);
+        REQUIRE(gs_open((const uint8_t *)argv[2], strlen(argv[2]), &readonly, &c) == GS_FORMAT_UNSUPPORTED);
         if (c.object_id) OK(gs_close(&c));
+    } else if (strcmp(argv[1], "create-empty") == 0 || strcmp(argv[1], "inspect-empty") == 0) {
+        if (argc != 3) return usage();
+        int create = strcmp(argv[1], "create-empty") == 0;
+        if (create) qualified();
+        gs_connection c = open_database(argv[2], create, create ? 0 : GS_OPEN_READ_ONLY);
+        int result = create ? 0 : inspect_empty(c, argv[2]);
+        close_database(&c);
+        OK(gs_shutdown());
+        return result;
+    } else if (strcmp(argv[1], "backup") == 0 || strcmp(argv[1], "restore") == 0 || strcmp(argv[1], "compact") == 0) {
+        if (argc != 4) return usage();
+        qualified();
+        publish_database(argv[1], argv[2], argv[3]);
     } else {
         qualified();
         if (argc == 6 && strcmp(argv[1], "native") == 0) {

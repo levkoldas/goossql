@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 : "${CFLAGS:=-O2}"
 mkdir -p build/public
 : > build/public/build-commands.jsonl
+python3 validation/decoder/registry.py --check
 record() {
     python3 bench/build_metadata.py --command-log build/public/build-commands.jsonl -- "$@"
 }
@@ -21,6 +22,9 @@ case "$(uname -s)" in
         ;;
     *) printf '%s\n' 'Build this native target with its platform toolchain; this recipe supports Linux/macOS.' >&2; exit 1 ;;
 esac
+record python3 tools/sdk_version.py --goose "$GOOSE" --cc "$CC" --ar "$AR" --cflags="$CFLAGS" \
+    --generated-c build/public/goossql_generated.c --generated-header build/public/goossql_generated.h \
+    --platform "$platform" --output build/public/goossql_sdk_version.h
 for source in build/public/goossql_generated.c platform/public.c platform/public_records.c platform/native.c platform/ffi.c platform/host.c platform/arrow.c platform/trace.c "platform/$platform/io.c"; do
     object="build/public/$(basename "$source" .c).o"
     record "$CC" -std=c11 $CFLAGS -fPIC -fvisibility=hidden -DGOOSSQL_BUILDING_LIBRARY -fno-fast-math -ffp-contract=off -Ibuild/public -c "$source" -o "$object" -pthread
@@ -33,4 +37,6 @@ for fixture in public_consumer public_host_batch public_cancel public_administra
     record "$CC" -std=c11 $CFLAGS -Wall -Wextra -Werror -Iinclude "tests/abi/$fixture.c" build/public/libgoossql.a -o "build/public/$fixture-static" $libraries
     record "$CC" -std=c11 $CFLAGS -Wall -Wextra -Werror -Iinclude "tests/abi/$fixture.c" -Lbuild/public -lgoossql "-Wl,-rpath,$rpath" -o "build/public/$fixture-shared" $libraries
 done
-python3 bench/build_metadata.py --collect build/public/build-commands.jsonl --compiler "$CC" --cflags="$CFLAGS" --engine build/public/libgoossql.a --goose "$GOOSE" --output build/public/build-metadata.json
+python3 bench/build_metadata.py --collect build/public/build-commands.jsonl --compiler "$CC" --cflags="$CFLAGS" \
+    --engine build/public/libgoossql.a --goose "$GOOSE" --sdk-version build/public/goossql_sdk_version.json \
+    --sdk-shared "build/public/$shared" --output build/public/build-metadata.json

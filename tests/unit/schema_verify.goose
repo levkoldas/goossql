@@ -36,7 +36,7 @@ fn ddl(sql: const u8[:], pager: gs_pager::Store&, broker: gs_memory::Broker&, ow
     {
         var records: u8[131072] = [0;131072]; var offsets: i64[65] = [0;65]; var result = gs_schema_ddl::Result {};
         {
-            var ast = gs_parser::Ast {}; var json = gs_json::JsonWorkspace {}; var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
+            var ast = gs_parser::Ast {}; let json: gs_json::Budget? = null; var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
             assert(gs_parser::parse_metered(sql,ast,gs_parser::ParseLimits {},meter,pure,gs_work::uninterrupted).status == 0);
             var pool: u8[131072] = [0;131072]; var columns: gs_schema_ddl::Column[16] = [gs_schema_ddl::Column {};16];
             var constraints: gs_schema_ddl::Constraint[16] = [gs_schema_ddl::Constraint {};16]; var indexes: gs_schema_ddl::Index[16] = [gs_schema_ddl::Index {};16];
@@ -124,10 +124,10 @@ fn adversarial(schema: const gs_catalog::View&, broker: gs_memory::Broker&, owne
     altered[..when.len].move_from(when); let when_tree = gs_schema_expression::decode(altered[..when.len],nodes,edges); assert(when_tree.status == 0);
     gs_page::write_u16(altered,nodes[when_tree.nodes - 1].atom,gs_expression::LESS); let different_when = replace_field(trigger_bytes,142,altered[..when.len],changed);
     check(changed[..different_when],schema,broker,owner,config,gs_catalog::CORRUPT);
-    var meter = gs_work::Meter {}; var pure = gs_work::Pure {}; var hosts = gs_query_catalog::Hosts {};
-    assert(gs_schema_verify::verify_metered(table,schema,hosts,config,broker,owner,meter,pure,gs_work::uninterrupted).status == gs_work::LIMIT);
+    var meter = gs_work::Meter {}; var pure = gs_work::Pure {};
+    assert(gs_schema_verify::verify_persisted_metered(table,schema,config,broker,owner,meter,pure,gs_work::uninterrupted).status == gs_work::LIMIT);
     meter = gs_work::Meter { remaining: 1000000, status: gs_work::CANCELLED };
-    assert(gs_schema_verify::verify_metered(table,schema,hosts,config,broker,owner,meter,pure,gs_work::uninterrupted).status == gs_work::CANCELLED);
+    assert(gs_schema_verify::verify_persisted_metered(table,schema,config,broker,owner,meter,pure,gs_work::uninterrupted).status == gs_work::CANCELLED);
     var small = config; small.options.parse.metadata_bytes = 1; check(table,schema,broker,owner,small,gs_catalog::LIMIT);
 }
 fn stable_binding_order(broker: gs_memory::Broker&, owner: gs_memory::Handle) {

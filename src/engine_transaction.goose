@@ -71,7 +71,7 @@ fn restore<C,Verify: fn(C&,gs_pager::Store&,gs_memory::Broker&,i64,const gs_cata
     let status = gs_catalog::restore_visibility(s,b,c.session,c.cache,context,Verify);
     result.restore_status = status;
     if status != 0 {
-        c.cache.valid = false; p.slots[h.index].state.visibility_pending = true; p.slots[h.index].state.rollback_only = true;
+        c.cache.valid = false; p.slots[h.index].state.visibility_pending = true;
         if result.cleanup_status == 0 { result.cleanup_status = status; }
         if status == gs_memory::MISUSE || status == gs_pager::CORRUPT { retire(p,h,c,s); }
     } else { p.slots[h.index].state.visibility_pending = false; }
@@ -79,7 +79,7 @@ fn restore<C,Verify: fn(C&,gs_pager::Store&,gs_memory::Broker&,i64,const gs_cata
 fn end_transaction(p: gs_transaction_pool::Pool&, h: gs_transaction_pool::Handle) {
     gs_transaction_pool::remove_marks(p,h.index,-1);
     let state .= p.slots[h.index].state; state.active = false; state.explicit = false; state.statement = false;
-    if !state.visibility_pending { state.rollback_only = false; }
+    state.rollback_only = false;
 }
 fn begin(p: gs_transaction_pool::Pool&, b: gs_memory::Broker&, h: gs_transaction_pool::Handle,
     c: gs_connection_pool::Context&, s: gs_pager::Store&, work: gs_work::Meter&, polling: gs_polling::Native&, io: gs_native::IOBudget&) -> Result {
@@ -156,7 +156,6 @@ fn rollback<C,Verify: fn(C&,gs_pager::Store&,gs_memory::Broker&,i64,const gs_cat
     else {
         end_transaction(p,h); result.effect = gs_recovery::TRANSACTION_ROLLED_BACK;
         restore(p,b,h,c,s,context,result,Verify); result.status = result.restore_status;
-        if result.restore_status == 0 { state.rollback_only = false; }
     }
     return observed(p,h,c,s,work,polling,io,result);
 }
@@ -366,11 +365,10 @@ fn retry_visibility<C,Verify: fn(C&,gs_pager::Store&,gs_memory::Broker&,i64,cons
     let checked = preflight(p,b,h,c,s,false,true); if checked != 0 { return Result { status: checked }; }
     let state .= p.slots[h.index].state;
     if !state.visibility_pending || state.statement { return Result { status: gs_memory::MISUSE }; }
-    let ready = install(s,c.database,work,polling,io);
-    if ready != 0 { return observed(p,h,c,s,work,polling,io,Result { status: ready }); }
     var result = Result { effect: if state.active { gs_recovery::TRANSACTION_OPEN } else { gs_recovery::TRANSACTION_ROLLED_BACK } };
+    let ready = install(s,c.database,work,polling,io);
+    if ready != 0 { result.status = ready; return observed(p,h,c,s,work,polling,io,result); }
     restore(p,b,h,c,s,context,result,Verify); result.status = result.restore_status;
-    if result.status == 0 { state.rollback_only = false; }
     return observed(p,h,c,s,work,polling,io,result);
 }
 

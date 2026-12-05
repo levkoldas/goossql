@@ -100,7 +100,7 @@ fn check(store: const gs_plan_store::Store&, broker: const gs_memory::Broker&,
     var registers: gs_value::Value[3] = [gs_value::Value { bytes: plan.bytes[..0] };3];
     var defined: bool[3] = [false;3]; var arena: u8[0] = [];
     var meter = gs_work::Meter { remaining: 10000 }; var context = gs_work::Pure {};
-    var workspace = gs_json::JsonWorkspace {}; let clock = gs_builtin::StatementClock {};
+    let workspace: gs_json::Budget? = null; let clock = gs_builtin::StatementClock {};
     let result = gs_expression::execute_metered(program,constants[..0],constants[..0],registers,defined,arena,
         meter,context,workspace,clock,gs_work::uninterrupted);
     assert(result.status == 0 && !result.value.is_null && result.value.integer == base * 2 + 1);

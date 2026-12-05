@@ -27,6 +27,7 @@ struct Body {
 struct Execution {
     statement: gs_statement_pool::Handle, schema: gs_catalog::View,
     tables: gs_table_schema::Descriptor[:], physical: gs_mutation_schema::Prepared[:], bodies: const Body[:],
+    statistics_changes: u64[:],
     versions: gs_mutation_apply::Versions, journal: gs_query_rows::Handle = gs_query_rows::Handle {}, stack: gs_mutation_actions::Stack,
     proposed: gs_query_rows::Handle[:], invocation: u64, options: Options
 }
@@ -454,6 +455,40 @@ fn push(x: Execution&, at: i64, kind: u16, row: u64, new: const gs_value::Value[
         gs_engine_runtime::runs.runs[ri],c.quota,gs_engine_runtime::rows,x.proposed[depth],s.work,s.polling,s.io,gs_polling::poll); }
     return temporary(h,result),false;
 }
+
+// Apply at most one fixed-counter replacement per affected analyzed table
+// before the caller commits. The already-owned catalog snapshot stays
+// immutable for the statement's compiled trigger and constraint metadata.
+fn persist_statistics_changes(x: Execution&) -> i32 {
+    let h = x.statement; let s .= gs_engine_runtime::statements.contexts[h.index];
+    let c .= gs_engine_runtime::connections.contexts[s.connection.index];
+    var advance = true;
+    for entry in x.schema.entries {
+        if !gs_work::spend(s.work,s.polling,1,gs_polling::poll) { return s.work.status; }
+        if entry.kind != gs_catalog::STATISTICS { continue; }
+        let bytes = x.schema.bytes[entry.offset..entry.offset + entry.length];
+        let record = gs_query_catalog::record_view(bytes,s.work,s.polling,gs_polling::poll);
+        if record.status != 0 { return record.status; }
+        let object = gs_page::read_u64(gs_catalog::data(bytes,record,150),0);
+        let table = table_index(x,object);
+        if table < 0 { return if s.work.status != 0 { s.work.status } else { gs_catalog::CORRUPT }; }
+        let count = x.statistics_changes[table]; if count == 0 { continue; }
+        let slot = gs_catalog::field(record,153); let payload = bytes[slot.offset..slot.offset + slot.length];
+        let counter,status = gs_statistics::change_counter_offset(payload,s.work,s.polling,gs_polling::poll);
+        if status != 0 { return status; }
+        let previous = gs_page::read_u64(payload,counter);
+        let value = gs_statistics::saturating_changes(previous,count);
+        if value == previous { continue; }
+        let entered = storage_enter(x); if entered != 0 { return entered; }
+        let written = gs_catalog::patch_storage_u64(gs_engine_runtime::pager,gs_engine_runtime::broker,
+            c.session,c.cache,record.id,slot.offset + counter,value,advance);
+        s.work = gs_pager::operation(gs_engine_runtime::pager,c.database).work;
+        storage_leave(x);
+        if written != 0 { return remember(h,written,0,0,object); }
+        advance = false;
+    }
+    return 0;
+}
 recursive fn change(x: Execution&, at: i64, kind: u16, row: u64, old_span: gs_relational::Span, new_span: gs_relational::Span,
     expected: u64, check: bool, upsert: bool, direct: bool, returned_span: gs_relational::Span, snapshot: gs_mutation_rows::Snapshot&,
     entries: gs_mutation_apply::Version[>..]&, version_lease: gs_host::Lease&,
@@ -464,12 +499,13 @@ recursive fn change(x: Execution&, at: i64, kind: u16, row: u64, old_span: gs_re
     let returned = gs_mutation_workspace::row_values(w,returned_span);
     let table = x.tables[at]; let prepared = x.physical[at];
     let registers_count = registers(prepared,table);
+    var json = gs_json::Budget { gs_engine_runtime::broker,h.owner };
     if registers_count < 0 { return remember(h,gs_memory::MISUSE); }
     let old_size = gs_value::row_size_metered(old,s.work,s.polling,gs_polling::poll);
     let new_size = gs_value::row_size_metered(new,s.work,s.polling,gs_polling::poll);
     if old_size.status != 0 || new_size.status != 0 { return remember(h,if old_size.status != 0 { old_size.status } else { new_size.status }); }
     let row_bytes = max(4096,max(old_size.bytes,new_size.bytes));
-    let byte_counts: i64[11] = [row_bytes,x.options.query.expression_bytes,0,0,2048,2048,32768,0,0,0,1024];
+    let byte_counts: i64[10] = [row_bytes,x.options.query.expression_bytes,0,0,2048,2048,0,0,0,1024];
     let value_counts: i64[10] = [table.storage.bindings.len,table.storage.bindings.len * 2,registers_count,32,0,0,0,0,0,0];
     let frame,allocated = gs_mutation_workspace::enter(w,accounting,gs_engine_runtime::broker,byte_counts,value_counts,registers_count,s.work,s.polling);
     if allocated != 0 {
@@ -482,10 +518,10 @@ recursive fn change(x: Execution&, at: i64, kind: u16, row: u64, old_span: gs_re
         let defined = gs_mutation_workspace::defined(w,frame); let registers = gs_mutation_workspace::values(w,frame,2);
         let physical = gs_mutation_workspace::values(w,frame,0); let transition = gs_mutation_workspace::values(w,frame,1);
         let cell = gs_mutation_workspace::bytes(w,frame,4); let index_cell = gs_mutation_workspace::bytes(w,frame,5);
-        let catalog = gs_mutation_workspace::bytes(w,frame,6); let prefix = gs_mutation_workspace::bytes(w,frame,10);
+        let prefix = gs_mutation_workspace::bytes(w,frame,9);
         let included = gs_mutation_workspace::values(w,frame,3); let terms = gs_mutation_workspace::terms(w,frame);
         let scratch = gs_mutation_apply::Scratch { defined: defined, arena: arena, row_bytes: row_buffer,
-            cell: cell, index_cell: index_cell, catalog: catalog };
+            cell: cell, index_cell: index_cell };
         var anticipated = row;
         if kind == gs_mutation_compile::INSERT {
             let live = gs_catalog::view(c.cache); let bytes = gs_catalog::lookup_id(live,table.object);
@@ -508,7 +544,7 @@ recursive fn change(x: Execution&, at: i64, kind: u16, row: u64, old_span: gs_re
                 rows: gs_engine_runtime::rows, parent: x.options.query.temp_parent };
             let applied = gs_mutation_apply::change_metered(table,prepared,kind,row,old,new,expected,check,upsert,x.versions,journal,
                 gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,gs_engine_runtime::programs,scratch,
-                physical,included,terms,registers,gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll);
+                physical,included,terms,registers,json,s.clock,s.work,s.polling,gs_polling::poll);
             storage_leave(x);
             // Reuse the validated canonical image size, after the authoritative
             // pager meter returns. Applied work remains visible after rollback;
@@ -516,6 +552,7 @@ recursive fn change(x: Execution&, at: i64, kind: u16, row: u64, old_span: gs_re
             if applied.status == 0 && applied.affected != 0 {
                 gs_work::count(s.work.physical.logical_mutation_bytes,
                     (if kind == gs_mutation_compile::DELETE { old_size.bytes } else { new_size.bytes }) as u64);
+                if x.statistics_changes.len != 0 { gs_work::count(x.statistics_changes[at],applied.affected); }
             }
             if applied.temporary.status != 0 { temporary(h,applied.temporary); }
             status = remember(h,applied.status,applied.cleanup_status,applied.subcode,applied.object,applied.constraint,applied.row);
@@ -546,8 +583,10 @@ recursive fn change(x: Execution&, at: i64, kind: u16, row: u64, old_span: gs_re
         var trigger_cursor: i64 = 0;
         while status == 0 && !identical {
             let next = gs_mutation_actions::next_trigger_metered(prepared,table,kind,old,new,transition,trigger_cursor,
-                gs_engine_runtime::programs,gs_engine_runtime::broker,registers,defined,arena,gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll);
-            status = next.status; if status != 0 || next.index < 0 { break; }
+                gs_engine_runtime::programs,gs_engine_runtime::broker,registers,defined,arena,json,s.clock,s.work,s.polling,gs_polling::poll);
+            status = next.status;
+            if status != 0 { remember(h,status,0,next.subcode,table.object,0,row); break; }
+            if next.index < 0 { break; }
             let trigger = prepared.storage.triggers[next.index];
             for body in x.bodies {
                 if body.trigger != trigger.object { continue; }
@@ -573,11 +612,8 @@ fn capacity(x: Execution&, at: i64, row: u64) -> i64, i32 {
     let live = gs_catalog::view(c.cache); let loaded = gs_mutation_constraints::tree(live,c.database,x.tables[at].object,s.work,s.polling,gs_polling::poll);
     if loaded.status != 0 { return 0,loaded.status; }
     var probe: u8[32] = [0;32]; var cell: u8[2048] = [0;2048]; gs_catalog::probe(row,probe);
-    var status = storage_enter(x); if status != 0 { return 0,status; }
-    let found = gs_btree::seek(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,probe);
-    gs_query_index::leave(gs_engine_runtime::pager,c.database,s.work); storage_leave(x); if found.status != 0 { return 0,found.status; }
-    status = storage_enter(x); if status != 0 { return 0,status; }
-    let current = gs_btree::current(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,found.cursor,cell);
+    let status = storage_enter(x); if status != 0 { return 0,status; }
+    let current = gs_btree::lookup(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,probe,cell);
     gs_query_index::leave(gs_engine_runtime::pager,c.database,s.work); storage_leave(x); if current.status != 0 { return 0,current.status; }
     let header = gs_btree::probe_header(loaded.tree);
     let decoded = gs_tree_page::decode_cell(cell[..current.length],header);
@@ -595,6 +631,7 @@ recursive fn cascade(x: Execution&, action: gs_mutation_actions::Action, parent_
     let parent_new = gs_mutation_workspace::row_values(w,parent_new_span);
     let at = table_index(x,action.child_table); if at < 0 { return remember(h,if s.work.status != 0 { s.work.status } else { gs_catalog::CORRUPT }); }
     let table = x.tables[at]; let prepared = x.physical[at];
+    var json = gs_json::Budget { gs_engine_runtime::broker,h.owner };
     let types = [gs_value::Type {},gs_value::Type {}]; let keys = [gs_query_order::Key { column: 0 }];
     loop {
         let selected = gs_query_sort::next(gs_engine_runtime::broker,gs_engine_runtime::slab,gs_engine_runtime::runs.runs[ri],
@@ -611,7 +648,7 @@ recursive fn cascade(x: Execution&, action: gs_mutation_actions::Action, parent_
         let bytes,measured = capacity(x,at,row); if measured != 0 { return remember(h,measured); }
         let registers_count = registers(prepared,table);
         if registers_count < 0 { return remember(h,gs_memory::MISUSE); }
-        let byte_counts: i64[11] = [bytes,x.options.query.expression_bytes,x.options.query.expression_bytes,0,2048,2048,32768,0,0,0,0];
+        let byte_counts: i64[10] = [bytes,x.options.query.expression_bytes,x.options.query.expression_bytes,0,2048,2048,0,0,0,0];
         let value_counts: i64[10] = [table.storage.bindings.len,table.storage.bindings.len,registers_count,0,0,0,0,0,0,0];
         let frame,allocated = gs_mutation_workspace::enter(w,accounting,gs_engine_runtime::broker,byte_counts,value_counts,registers_count,s.work,s.polling);
         if allocated != 0 {
@@ -625,14 +662,14 @@ recursive fn cascade(x: Execution&, action: gs_mutation_actions::Action, parent_
             let registers = gs_mutation_workspace::values(w,frame,2); let defined = gs_mutation_workspace::defined(w,frame);
             let old_arena = gs_mutation_workspace::bytes(w,frame,1); let arena = gs_mutation_workspace::bytes(w,frame,2);
             let row_buffer = gs_mutation_workspace::bytes(w,frame,0); let cell = gs_mutation_workspace::bytes(w,frame,4);
-            let index_cell = gs_mutation_workspace::bytes(w,frame,5); let catalog = gs_mutation_workspace::bytes(w,frame,6);
-            let scratch = gs_mutation_apply::Scratch { defined: defined, arena: old_arena, row_bytes: row_buffer, cell: cell, index_cell: index_cell, catalog: catalog };
+            let index_cell = gs_mutation_workspace::bytes(w,frame,5);
+            let scratch = gs_mutation_apply::Scratch { defined: defined, arena: old_arena, row_bytes: row_buffer, cell: cell, index_cell: index_cell };
             if s.work.status != 0 { status = s.work.status; }
             if status == 0 { status = storage_enter(x); }
             if status == 0 {
                 let live = gs_catalog::view(c.cache);
                 let read = gs_mutation_apply::read_metered(live,table,row,gs_engine_runtime::pager,gs_engine_runtime::broker,
-                    gs_engine_runtime::programs,scratch,old,registers,gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll);
+                    gs_engine_runtime::programs,scratch,old,registers,json,s.clock,s.work,s.polling,gs_polling::poll);
                 status = remember(h,read.status,read.cleanup_status,read.subcode,read.object,read.constraint,read.row);
                 storage_leave(x);
             }
@@ -643,7 +680,7 @@ recursive fn cascade(x: Execution&, action: gs_mutation_actions::Action, parent_
                 status = remember(h,constructed.status,constructed.cleanup_status,constructed.subcode,constructed.object,constructed.constraint,constructed.row);
                 if status == 0 {
                     let candidate = gs_mutation_schema::candidate_metered(table,prepared,gs_engine_runtime::programs,gs_engine_runtime::broker,new,
-                        registers,defined,arena,gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll);
+                        registers,defined,arena,json,s.clock,s.work,s.polling,gs_polling::poll);
                     status = remember(h,candidate.status,candidate.cleanup_status,candidate.subcode,candidate.object,candidate.constraint,candidate.row);
                 }
             }
@@ -664,7 +701,7 @@ recursive fn trigger_body(x: Execution&, body: Body, parent: i64, kind: u16, old
     var status = gs_plan_store::view(gs_engine_runtime::plans,gs_engine_runtime::broker,body.plan,gs_engine_runtime::current_plan);
     if status != 0 { return remember(h,status); }
     let plan = gs_engine_runtime::current_plan;
-    let byte_counts: i64[11] = [0;11]; let value_counts: i64[10] = [body.outer.count,0,0,0,0,0,0,0,0,0];
+    let byte_counts: i64[10] = [0;10]; let value_counts: i64[10] = [body.outer.count,0,0,0,0,0,0,0,0,0];
     let frame,allocated = gs_mutation_workspace::enter(w,accounting,gs_engine_runtime::broker,byte_counts,value_counts,0,s.work,s.polling);
     if allocated != 0 {
         if frame >= 0 { remember(h,allocated,gs_mutation_workspace::leave(w,gs_engine_runtime::broker,frame)); }
@@ -700,23 +737,29 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
     status = begin_scalar(x,handle); if status != 0 { return status; }
     if x.invocation == 0 { x.invocation = s.cursor.generation; }
     let plan = gs_engine_runtime::current_plan;
-    let defaults = gs_value::row_size_metered(table.storage.defaults,s.work,s.polling,gs_polling::poll);
-    if defaults.status != 0 { return remember(h,defaults.status); }
     let live = gs_catalog::view(c.cache);
-    var measured = gs_engine_ddl::Shape {};
-    if compiled.kind != gs_mutation_compile::INSERT || compiled.conflict_index != 0 {
+    var json = gs_json::Budget { gs_engine_runtime::broker,h.owner };
+    let scanning = compiled.kind != gs_mutation_compile::INSERT;
+    let probing = compiled.conflict_index != 0;
+    var row_bytes: i64 = 0;
+    if scanning {
+        let defaults = gs_value::row_size_metered(table.storage.defaults,s.work,s.polling,gs_polling::poll);
+        if defaults.status != 0 { return remember(h,defaults.status); }
         status = storage_enter(x); if status != 0 { return remember(h,status); }
-        measured = gs_engine_ddl::shape(live,c.database,table.object,gs_engine_runtime::pager,gs_engine_runtime::broker,s.work,s.polling,gs_polling::poll);
+        let measured = gs_engine_ddl::shape(live,c.database,table.object,gs_engine_runtime::pager,gs_engine_runtime::broker,s.work,s.polling,gs_polling::poll);
         storage_leave(x);
         if measured.status != 0 { return remember(h,measured.status); }
+        row_bytes = min(x.options.query.hard_row_bytes,max(4096,measured.bytes + defaults.bytes + x.options.query.expression_bytes));
     }
-    let row_bytes = min(x.options.query.hard_row_bytes,max(4096,measured.bytes + defaults.bytes + x.options.query.expression_bytes));
     let register_count = registers(physical_schema,table);
     if register_count < 0 { return remember(h,gs_memory::MISUSE); }
-    let byte_counts: i64[11] = [row_bytes,x.options.query.expression_bytes,x.options.query.expression_bytes,
-        x.options.query.expression_bytes,2048,2048,32768,0,0,0,0];
-    let value_counts: i64[10] = [columns,columns,columns,compiled.inputs.count,compiled.requests,compiled.outputs,
-        compiled.insert_columns,register_count,32,0];
+    // INSERT reads old bytes only for a real DO UPDATE conflict; size that
+    // buffer from the conflicting row below, not a pass over the target table.
+    let byte_counts: i64[10] = [row_bytes,if scanning || probing { x.options.query.expression_bytes } else { 0 },
+        x.options.query.expression_bytes,x.options.query.expression_bytes,if scanning || (probing && !compiled.do_nothing) { 2048 } else { 0 },
+        if probing { 2048 } else { 0 },0,0,0,0];
+    let value_counts: i64[10] = [columns,columns,if probing && !compiled.do_nothing { columns } else { 0 },
+        compiled.inputs.count,compiled.requests,compiled.outputs,compiled.insert_columns,register_count,if probing { 32 } else { 0 },0];
     let frame,allocated = gs_mutation_workspace::enter(w,accounting,gs_engine_runtime::broker,byte_counts,value_counts,register_count,s.work,s.polling);
     if allocated != 0 {
         if frame >= 0 { remember(h,allocated,gs_mutation_workspace::leave(w,gs_engine_runtime::broker,frame)); }
@@ -735,10 +778,10 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
         var row_buffer = gs_mutation_workspace::bytes(w,frame,0);
         let old_arena = gs_mutation_workspace::bytes(w,frame,1); let new_arena = gs_mutation_workspace::bytes(w,frame,2);
         let eval_arena = gs_mutation_workspace::bytes(w,frame,3); let cell = gs_mutation_workspace::bytes(w,frame,4);
-        let index_cell = gs_mutation_workspace::bytes(w,frame,5); let catalog = gs_mutation_workspace::bytes(w,frame,6);
+        let index_cell = gs_mutation_workspace::bytes(w,frame,5);
         let terms = gs_mutation_workspace::terms(w,frame);
         var scratch = gs_mutation_apply::Scratch { defined: defined, arena: old_arena, row_bytes: row_buffer,
-            cell: cell, index_cell: index_cell, catalog: catalog };
+            cell: cell, index_cell: index_cell };
         if s.work.status != 0 { status = s.work.status; }
         if status == 0 { status = gs_mutation_rows::open(gs_engine_runtime::broker,gs_engine_runtime::rows,h.owner,
             gs_engine_runtime::control.identity,x.invocation,compiled.kind,compiled.table,x.options.query.memory_bytes,
@@ -777,7 +820,7 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
                 status = decoded.status; if status != 0 { break; } row = decoded.row_id;
                 status = storage_enter(x); if status != 0 { break; }
                 let read = gs_mutation_apply::read_metered(live,table,row,gs_engine_runtime::pager,gs_engine_runtime::broker,
-                    gs_engine_runtime::programs,scratch,old,registers,gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll);
+                    gs_engine_runtime::programs,scratch,old,registers,json,s.clock,s.work,s.polling,gs_polling::poll);
                 storage_leave(x);
                 status = remember(h,read.status,read.cleanup_status,read.subcode,read.object,read.constraint,read.row); if status != 0 { break; }
             }
@@ -795,7 +838,7 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
                 }
                 if status == 0 {
                     let checked = gs_mutation_schema::candidate_metered(table,physical_schema,gs_engine_runtime::programs,gs_engine_runtime::broker,
-                        new,registers,defined,new_arena,gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll);
+                        new,registers,defined,new_arena,json,s.clock,s.work,s.polling,gs_polling::poll);
                     status = remember(h,checked.status,checked.cleanup_status,checked.subcode,checked.object,checked.constraint,checked.row);
                 }
             }
@@ -826,15 +869,16 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
         // No source cursor or executor survives the eager barrier.
         if status == 0 && s.cursor.pool != 0 { status = remember(h,gs_memory::BUSY); }
         if status == 0 {
-            let old_bytes_count = max(row_bytes,gs_query_rows::max_row_bytes(gs_engine_runtime::rows,snapshot.old));
-            let new_bytes_count = max(row_bytes,gs_query_rows::max_row_bytes(gs_engine_runtime::rows,snapshot.new));
-            status = gs_mutation_workspace::grow_bytes(w,accounting,gs_engine_runtime::broker,frame,7,old_bytes_count,s.work,s.polling);
-            if status == 0 { status = gs_mutation_workspace::grow_bytes(w,accounting,gs_engine_runtime::broker,frame,8,new_bytes_count,s.work,s.polling); }
-            if status == 0 { status = gs_mutation_workspace::grow_bytes(w,accounting,gs_engine_runtime::broker,frame,9,new_bytes_count,s.work,s.polling); }
+            // Sealed stores already know the largest encoded row in each
+            // stream. Absent streams and untaken UPSERT arms need no buffer.
+            let old_bytes_count = gs_query_rows::max_row_bytes(gs_engine_runtime::rows,snapshot.old);
+            let new_bytes_count = gs_query_rows::max_row_bytes(gs_engine_runtime::rows,snapshot.new);
+            status = gs_mutation_workspace::grow_bytes(w,accounting,gs_engine_runtime::broker,frame,6,old_bytes_count,s.work,s.polling);
+            if status == 0 { status = gs_mutation_workspace::grow_bytes(w,accounting,gs_engine_runtime::broker,frame,7,new_bytes_count,s.work,s.polling); }
             if status == 0 {
                 {
-                    let old_bytes = gs_mutation_workspace::bytes(w,frame,7); let new_bytes = gs_mutation_workspace::bytes(w,frame,8);
-                    var upsert_bytes = gs_mutation_workspace::bytes(w,frame,9);
+                    let old_bytes = gs_mutation_workspace::bytes(w,frame,6); let new_bytes = gs_mutation_workspace::bytes(w,frame,7);
+                    var upsert_bytes = gs_mutation_workspace::bytes(w,frame,8);
                     while status == 0 {
                         let selected = gs_mutation_rows::read_metered(snapshot,table.storage.bindings,old,new,old_bytes,new_bytes,
                             gs_engine_runtime::broker,gs_engine_runtime::slab,gs_engine_runtime::runs.runs[ri],gs_engine_runtime::rows,
@@ -846,8 +890,9 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
                             status = storage_enter(x); if status != 0 { break; }
                             let conflict = gs_mutation_apply::conflict_metered(current_schema,table,physical_schema,compiled.conflict_index,new,
                                 gs_engine_runtime::pager,gs_engine_runtime::broker,gs_engine_runtime::programs,scratch,terms,included,registers,
-                                gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll); status = conflict.status;
+                                json,s.clock,s.work,s.polling,gs_polling::poll); status = conflict.status;
                             storage_leave(x);
+                            if status != 0 { remember(h,status,0,conflict.subcode,compiled.conflict_index,compiled.conflict_constraint); }
                             if status == 0 && conflict.found {
                                 if compiled.do_nothing { affected = false; }
                                 else {
@@ -860,7 +905,7 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
                                     if status != 0 { break; }
                                     status = storage_enter(x); if status != 0 { break; }
                                     let read = gs_mutation_apply::read_metered(current_schema,table,row,gs_engine_runtime::pager,gs_engine_runtime::broker,
-                                        gs_engine_runtime::programs,scratch,old,registers,gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll);
+                                        gs_engine_runtime::programs,scratch,old,registers,json,s.clock,s.work,s.polling,gs_polling::poll);
                                     storage_leave(x);
                                     status = remember(h,read.status,read.cleanup_status,read.subcode,read.object,read.constraint,read.row);
                                 }
@@ -880,15 +925,15 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
                             }
                             if status == 0 && affected {
                                 let checked = gs_mutation_schema::candidate_metered(table,physical_schema,gs_engine_runtime::programs,gs_engine_runtime::broker,
-                                    candidate,registers,defined,new_arena,gs_engine_runtime::json,s.clock,s.work,s.polling,gs_polling::poll);
+                                    candidate,registers,defined,new_arena,json,s.clock,s.work,s.polling,gs_polling::poll);
                                 status = remember(h,checked.status,checked.cleanup_status,checked.subcode,checked.object,checked.constraint,checked.row);
                             }
                             if status == 0 && affected {
                                 let size = gs_value::row_size_metered(candidate,s.work,s.polling,gs_polling::poll);
                                 status = size.status;
                                 if status == 0 && size.bytes > upsert_bytes.len {
-                                    status = gs_mutation_workspace::grow_bytes(w,accounting,gs_engine_runtime::broker,frame,9,size.bytes,s.work,s.polling);
-                                    if status == 0 { upsert_bytes = gs_mutation_workspace::bytes(w,frame,9); }
+                                    status = gs_mutation_workspace::grow_bytes(w,accounting,gs_engine_runtime::broker,frame,8,size.bytes,s.work,s.polling);
+                                    if status == 0 { upsert_bytes = gs_mutation_workspace::bytes(w,frame,8); }
                                 }
                                 if status == 0 { status = gs_value::encode_row_metered(candidate,upsert_bytes[..size.bytes],s.work,s.polling,gs_polling::poll); }
                                 if status == 0 { status = gs_mutation_rows::decode_metered(upsert_bytes[..size.bytes],table.storage.bindings,new,s.work,s.polling,gs_polling::poll); }
@@ -942,6 +987,7 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
     if status != 0 { remember(h,status); s.state = gs_statement_pool::ERROR; return close(h); }
     s.state = gs_statement_pool::READY;
     let original = gs_catalog::view(c.cache); var counts: i64[10] = [0;10]; var charge = 262144 as u64 + original.bytes.len as u64 * 130;
+    var has_statistics = false;
     for entry in original.entries {
         if !gs_work::spend(s.work,s.polling,1,gs_polling::poll) { status = s.work.status; break; }
         if entry.kind == gs_catalog::TABLE {
@@ -958,7 +1004,8 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
                 if decoded.status != 0 { status = decoded.status; break; }
                 if !decoded.dropped && decoded.generated != 0 { counts[5] += 1; }
             }
-        } else if entry.kind == gs_catalog::INDEX { counts[6] += 1; charge += 8192; }
+        } else if entry.kind == gs_catalog::STATISTICS { has_statistics = true; }
+        else if entry.kind == gs_catalog::INDEX { counts[6] += 1; charge += 8192; }
         else if entry.kind == gs_catalog::CONSTRAINT_OBJECT {
             counts[7] += 1; charge += 512;
             let bytes = original.bytes[entry.offset..entry.offset + entry.length];
@@ -982,6 +1029,8 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
     }
     charge += gs_parser::array_storage(original.entries.len,gs_catalog::Entry {}) +
         (options.depth_limit as u64 * 512) + counts[0] as u64 * 2048;
+    let change_count = if has_statistics { counts[0] } else { 0 };
+    if change_count > 0 { charge += gs_parser::array_storage(change_count,0 as u64); }
     let body_bytes = gs_parser::array_storage(counts[9],Body {});
     if body_bytes > gs_memory::MAX_LIMIT - charge { status = gs_memory::LIMIT; }
     else { charge += body_bytes; }
@@ -1009,6 +1058,7 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
             var transition_bindings = gs_schema_verify::filled_metered(counts[1] * 2,gs_schema_compile::Binding {},s.work,s.polling,gs_polling::poll);
             var frames = gs_schema_verify::filled_metered(options.depth_limit,gs_mutation_actions::Frame {},s.work,s.polling,gs_polling::poll);
             var proposed = gs_schema_verify::filled_metered(options.depth_limit,gs_query_rows::Handle {},s.work,s.polling,gs_polling::poll);
+            var statistics_changes = gs_schema_verify::filled_metered(change_count,0 as u64,s.work,s.polling,gs_polling::poll);
             var tables: gs_table_schema::Descriptor[>..] = []; var physical: gs_mutation_schema::Prepared[>..] = [];
             var bodies: Body[..] = [..counts[9]];
             var positions: i64[8] = [0;8];
@@ -1055,6 +1105,7 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
                 // Recursive holder read-back is bounded by Execution itself.
                 // Keep that metadata lifetime outside every workspace chunk.
                 var x = Execution { statement: h, schema: schema, tables: tables, physical: physical, bodies: bodies,
+                    statistics_changes: statistics_changes,
                     versions: gs_mutation_apply::Versions { entries: version_entries },
                     stack: gs_mutation_actions::Stack { frames: frames, action_limit: options.action_limit, depth_limit: options.depth_limit },
                     proposed: proposed, invocation: 0, options: options };
@@ -1081,6 +1132,7 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
                             status = remember(h,validated.status,validated.cleanup_status,validated.subcode,validated.object,validated.constraint,validated.row);
                         }
                     }
+                    if status == 0 && x.statistics_changes.len != 0 { status = persist_statistics_changes(x); }
                     if x.journal.runtime != 0 {
                         let closed = gs_query_rows::close(gs_engine_runtime::broker,gs_engine_runtime::slab,gs_engine_runtime::tracker,
                             gs_engine_runtime::runs.runs[s.spill.index],c.quota,gs_engine_runtime::rows,x.journal,

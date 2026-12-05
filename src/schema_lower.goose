@@ -204,7 +204,7 @@ recursive fn inner<C,Poll>(s: State&, id: i64, meter: gs_work::Meter&, context: 
     if node.kind == gs_parser::NAME && bound.column >= 0 {
         if bound.column >= s.bindings.len { fail(s,gs_binder::MISUSE,id); return -1; }
         let binding = s.bindings[bound.column];
-        if !gs_cast::identical(descriptor,binding.descriptor) || binding.object_id < 16 || binding.object_id == gs_page::NULL_PAGE ||
+        if !gs_cast::identical(descriptor,binding.descriptor) || !gs_page::valid_object_id(binding.object_id) ||
            binding.column_id == 0 || binding.column_id == gs_page::NULL_PAGE || binding.scope > 2 { fail(s,gs_binder::MISUSE,id); return -1; }
         let start = atom(s,id,24,meter,context,Poll); if start < 0 { return -1; }
         gs_page::write_u64(s.scratch.atoms,start,binding.object_id); gs_page::write_u64(s.scratch.atoms,start + 8,binding.column_id);

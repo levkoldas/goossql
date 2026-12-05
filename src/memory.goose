@@ -1,3 +1,5 @@
+import std;
+import .error;
 namespace gs_memory;
 
 const OK: i32 = 0;
@@ -76,7 +78,7 @@ root struct Broker {
     accounts: Account[>..] = [], reservations: Reservation[>..] = [],
     operators: Operator[>..] = []
 }
-struct Result { status: i32 = OK, handle: Handle = Handle {}, required: u64 = 0, available: u64 = 0 }
+struct Result { status: i32 = OK, handle: Handle = Handle {}, required: u64 = 0, available: u64 = 0, subcode: u32 = 0 }
 
 fn same(a: Handle, b: Handle) -> bool {
     return a.broker == b.broker && a.index == b.index && a.generation == b.generation && a.domain == b.domain;
@@ -247,6 +249,10 @@ fn operator_index(b: const Broker&, h: Handle) -> i64 {
     let op = b.operators[h.index];
     return if op.active && op.generation == h.generation { h.index } else { -1 };
 }
+fn limit_subcode(category: i32) -> u32 {
+    return if category == QUERY { gs_error::QUERY_MEMORY } else if category == DIRTY { gs_error::TRANSACTION_MEMORY }
+        else if category == METADATA { gs_error::METADATA } else { 0 };
+}
 // Checks every boundary before growing even bookkeeping. credit is an existing
 // operator grant converted to a reservation, never a new independent allowance.
 fn reserve_checked(b: Broker&, owner: Handle, category: i32, capacity: u64, live: u64, op_handle: Handle) -> Result {
@@ -254,7 +260,10 @@ fn reserve_checked(b: Broker&, owner: Handle, category: i32, capacity: u64, live
     if connection_index(b,owner) < 0 && !exported { return Result { status: MISUSE }; }
     if !category_matches(category,exported) { return Result { status: MISUSE }; }
     let a .= account(b,owner);
-    if a.reservations < 0 && b.reservations.len as u64 >= (MAX_LIMIT / RESERVATION_CHARGE) { return Result { status: LIMIT }; }
+    let overhead_category = if exported { EXPORT } else { METADATA };
+    if a.reservations < 0 && b.reservations.len as u64 >= (MAX_LIMIT / RESERVATION_CHARGE) {
+        return Result { status: LIMIT, subcode: limit_subcode(overhead_category) };
+    }
     let op_index = operator_index(b,op_handle);
     if op_handle.broker != 0 && (op_index < 0 || category != QUERY) { return Result { status: MISUSE }; }
     var credit: u64 = 0;
@@ -262,31 +271,31 @@ fn reserve_checked(b: Broker&, owner: Handle, category: i32, capacity: u64, live
         let op = b.operators[op_index];
         if !same(op.owner,owner) { return Result { status: MISUSE }; }
         let held = op.minimum + op.optional - op.used - op.pending - op.retained_credit;
-        if capacity > held { return Result { status: LIMIT, required: capacity, available: held }; }
+        if capacity > held { return Result { status: LIMIT, required: capacity, available: held, subcode: gs_error::QUERY_MEMORY }; }
         credit = capacity;
     }
     if capacity > MAX_LIMIT || live > MAX_LIMIT { return Result { status: LIMIT }; }
     let overhead = if a.reservations < 0 { RESERVATION_CHARGE } else { 0 };
-    let overhead_category = if exported { EXPORT } else { METADATA };
     let category_max = if exported { b.export_limit } else { category_limit(a.limits,category) };
     let occupied_category = occupied(a.counters[category]) - credit;
     let category_extra = capacity + (if category == overhead_category { overhead } else { 0 });
     if occupied_category > category_max || category_extra > (category_max - occupied_category) {
-        return Result { status: LIMIT, required: category_extra, available: if occupied_category < category_max { category_max - occupied_category } else { 0 } };
+        return Result { status: LIMIT, required: category_extra, subcode: limit_subcode(category),
+            available: if occupied_category < category_max { category_max - occupied_category } else { 0 } };
     }
     if category != overhead_category && overhead > available(b,owner,overhead_category) {
-        return Result { status: LIMIT, required: overhead, available: available(b,owner,overhead_category) };
+        return Result { status: LIMIT, required: overhead, available: available(b,owner,overhead_category), subcode: limit_subcode(overhead_category) };
     }
     let total_limit = if exported { b.export_limit } else { a.limits.total };
     let used = total(a) - credit;
     let runtime_left = runtime_available(b) + credit;
     let left = if (total_limit - used) < runtime_left { total_limit - used } else { runtime_left };
     if capacity + overhead > left {
-        return Result { status: LIMIT, required: capacity + overhead, available: left };
+        return Result { status: LIMIT, required: capacity + overhead, available: left, subcode: limit_subcode(category) };
     }
     let c .= a.counters[category];
     let free_live = c.retained + c.pending + capacity - c.live - c.pending_live - c.retained_grants - structural_floor(a,category,exported);
-    if live > free_live { return Result { status: LIMIT, required: live, available: free_live }; }
+    if live > free_live { return Result { status: LIMIT, required: live, available: free_live, subcode: limit_subcode(category) }; }
     var index = a.reservations;
     var generation: u64 = 1;
     if index < 0 {
@@ -381,16 +390,21 @@ fn discard_retained_owner(b: Broker&, owner: RetainedOwner, category: i32, bytes
 // Move an already retained, entirely unused slab. Runtime charge never drops,
 // including while its previous connection is closed. Target checks are atomic.
 fn transfer_retained(b: Broker&, from: RetainedOwner, old_category: i32, to: Handle, category: i32, bytes: u64, live: u64 = 0) -> i32 {
-    if retained_index(b,from) < 0 || connection_index(b,to) < 0 || old_category < 0 || old_category >= EXPORT || category < 0 || category >= EXPORT || live > bytes { return MISUSE; }
+    return transfer_retained_checked(b,from,old_category,to,category,bytes,live).status;
+}
+fn transfer_retained_checked(b: Broker&, from: RetainedOwner, old_category: i32, to: Handle, category: i32,
+    bytes: u64, live: u64 = 0) -> Result {
+    if retained_index(b,from) < 0 || connection_index(b,to) < 0 || old_category < 0 || old_category >= EXPORT ||
+       category < 0 || category >= EXPORT || live > bytes { return Result { status: MISUSE }; }
     let old .= b.accounts[from.index].counters[old_category];
-    if bytes > unused_payload(b.accounts[from.index],old_category,false) { return MISUSE; }
-    if from.index == to.index && old_category == category { old.live += live; return OK; }
+    if bytes > unused_payload(b.accounts[from.index],old_category,false) { return Result { status: MISUSE }; }
+    if from.index == to.index && old_category == category { old.live += live; return Result {}; }
     let target .= b.accounts[to.index];
-    let category_max = category_limit(target.limits,category);
-    if bytes > (category_max - occupied(target.counters[category])) { return LIMIT; }
-    if from.index != to.index && bytes > (target.limits.total - total(target)) { return LIMIT; }
+    let category_left = category_limit(target.limits,category) - occupied(target.counters[category]);
+    let left = if from.index == to.index { category_left } else { min(category_left,target.limits.total - total(target)) };
+    if bytes > left { return Result { status: LIMIT, required: bytes, available: left, subcode: limit_subcode(category) }; }
     old.retained -= bytes; target.counters[category].retained += bytes;
-    target.counters[category].live += live; return OK;
+    target.counters[category].live += live; return Result {};
 }
 // A retained claim replaces an equal grant in one transaction. Checking target
 // limits before removing that grant would charge the same allocation twice.

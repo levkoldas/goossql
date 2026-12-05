@@ -2,14 +2,14 @@ GOOSE := ./build/tools/goose-v2026.5/goose
 CC ?= cc
 CFLAGS ?= -O2
 UNIT_NAMES := runtime scalars lexer parser literals calendar pages page_cache sha256 siphash values decimal casts builtins expression expression_resolved json json_value formats registry keys tree_page equivalence hash_table memory vector_pool bindings testfs recovery storage binder schema_expression schema_compile schema_program schema_lower row_layout generated_row catalog statistics cancellation preparation_cancellation arrow batch aggregate window spill query_order plan_store query_sql query_expression query_cursors budget_io
-UNIT_NAMES += statement_metrics statement_observation
+UNIT_NAMES += statement_metrics statement_observation pager_frame_budget query_join_search
 SQL_KERNEL_NAMES := schema_binding schema_ddl schema_verify ddl_store mutation_store statement_pool table_schema_pool engine_ddl administrative_analyze administrative_explain mutations compaction
 ENGINE_STATEMENT_NAMES := engine_mutation engine_schema_prepare engine_administration engine_statement
 EXTRA_UNIT_NAMES := $(SQL_KERNEL_NAMES) schema_ddl_readonly engine_connection engine_query engine_transaction $(ENGINE_STATEMENT_NAMES) database_create database_create_native compaction_native
 EXTRA_PROGRAMS := $(addprefix build/tests/,$(EXTRA_UNIT_NAMES))
 NATIVE_SOURCES := platform/native.c platform/native.h platform/internal.h platform/posix_io.h platform/linux/io.c
 NATIVE_PACKAGE := src/goossql.build platform/ffi.c platform/ffi.h platform/host.c platform/host.h platform/arrow.c platform/arrow.h platform/trace.c platform/public_records.c platform/public_records.h include/goossql.h include/goossql_host.h include/goossql_arrow.h include/goossql_types.h $(NATIVE_SOURCES)
-SCALAR_SOURCES := src/goossql.goose src/runtime.goose src/value.goose src/integer.goose src/unicode.goose src/work.goose src/bytes.goose src/calendar.goose src/wide.goose src/decimal.goose src/cast.goose src/builtins.goose src/page.goose
+SCALAR_SOURCES := src/goossql.goose src/runtime.goose src/value.goose src/error.goose src/integer.goose src/unicode.goose src/work.goose src/bytes.goose src/calendar.goose src/wide.goose src/decimal.goose src/cast.goose src/builtins.goose src/page.goose
 QUERY_PROGRAMS := build/tests/query_rows build/tests/query_join build/tests/query_sort build/tests/query_execute
 QUERY_COMMON := $(SCALAR_SOURCES) src/memory.goose src/vector_pool.goose src/slab.goose src/native.goose src/native_budget.goose src/spill_format.goose src/temporary_native.goose src/temporary.goose src/spool.goose src/query_rows.goose src/equivalence.goose src/siphash.goose $(NATIVE_PACKAGE)
 
@@ -18,6 +18,7 @@ QUERY_COMMON := $(SCALAR_SOURCES) src/memory.goose src/vector_pool.goose src/sla
 all: shell examples
 
 check: check-debug check-release check-abi check-model check-native check-goose-native check-query check-prepare check-source check-engine check-integrity check-pager check-connection check-backup check-registry check-arrow-consumers check-sql-kernels check-create check-compaction-native
+check: check-ddl-spill
 
 check-debug: $(GOOSE)
 	@set -eu; for name in $(UNIT_NAMES); do $(GOOSE) run tests/unit/$$name.goose --debug; done
@@ -48,7 +49,7 @@ check-abi: build/abi/consumer-static build/abi/consumer-shared
 	build/abi/consumer-static
 	build/abi/consumer-shared
 
-build/model/codec.c build/model/codec.h &: tests/model/codec.goose $(SCALAR_SOURCES) src/key.goose src/tree_page.goose $(GOOSE)
+build/model/codec.c build/model/codec.h &: tests/model/codec.goose $(SCALAR_SOURCES) src/key.goose src/tree_page.goose src/equivalence.goose src/siphash.goose $(GOOSE)
 	@mkdir -p build/model
 	$(GOOSE) -o build/model/codec.c --header build/model/codec.h --standalone tests/model/codec.goose
 
@@ -57,6 +58,22 @@ build/model/libcodec.so: build/model/codec.c
 
 check-model: build/abi/libfoundation.so build/model/libcodec.so
 	python3 tests/model/foundation.py
+
+build/model/schema_codec.c build/model/schema_codec.h &: tests/model/schema_codec.goose $(wildcard src/*.goose) $(GOOSE)
+	@mkdir -p build/model
+	$(GOOSE) -o build/model/schema_codec.c --header build/model/schema_codec.h --standalone $<
+
+build/model/libschema_codec.so: build/model/schema_codec.c
+	$(CC) $(CFLAGS) -fPIC -shared $< -o $@ -lm -pthread
+
+.PHONY: check-schema-format
+check-schema-format: build/model/libschema_codec.so
+	python3 tests/model/test_schema_expression_codec.py
+	python3 tests/model/test_catalog_codec.py
+	python3 tests/model/schema_format.py
+	python3 tests/model/test_image.py
+
+check-model: check-schema-format
 
 build/abi/native: platform/native.h platform/internal.h platform/native.c platform/posix_io.h platform/linux/io.c tests/abi/native.c
 	@mkdir -p build/abi
@@ -175,7 +192,8 @@ check-engine: build/tests/engine_runtime_debug build/tests/engine_runtime build/
 	build/tests/engine_transaction_debug
 	build/tests/engine_transaction
 	python3 tests/abi/query_fixtures.py build/tests/engine_transaction_debug build/tests/engine_transaction
-	@set -eu; for name in $(ENGINE_STATEMENT_NAMES); do build/tests/$${name}_debug; build/tests/$$name; done
+	@set -eu; for name in $(filter-out engine_statement,$(ENGINE_STATEMENT_NAMES)); do build/tests/$${name}_debug; build/tests/$$name; done
+	python3 tests/abi/query_fixtures.py build/tests/engine_statement_debug build/tests/engine_statement
 
 build/tests/query_source build/tests/query_source_debug: tests/unit/query_source.goose tests/unit/query_source_host.c tests/unit/query_source.build $(wildcard src/*.goose) src/contract.registry $(NATIVE_PACKAGE) $(GOOSE)
 	@mkdir -p build/tests
@@ -231,7 +249,7 @@ check-arrow-consumers: build/abi/libarrow_exports.so build/tools/python/.arrow-c
 clean:
 	rm -rf build
 
-build/tools/goose-v2026.5/goose: tools/bootstrap_goose.sh tools/compiler_components.goose
+build/tools/goose-v2026.5/goose: tools/bootstrap_goose.sh tools/goose-component-roots.patch tools/goose-native-dependencies.patch tools/goose-binary64-alignment.patch tools/compiler_components.goose tools/compiler_native_dependencies.py
 	sh tools/bootstrap_goose.sh
 
 $(EXTRA_PROGRAMS): build/tests/%: tests/unit/%.goose $(wildcard src/*.goose) $(wildcard tests/fixtures/*.goose) validation/model/testfs.goose src/contract.registry $(NATIVE_PACKAGE) $(GOOSE)
@@ -257,22 +275,37 @@ check-create: build/tests/database_create_debug build/tests/database_create buil
 check-compaction-native: build/tests/compaction_native_debug build/tests/compaction_native
 	python3 tests/abi/query_fixtures.py build/tests/compaction_native_debug build/tests/compaction_native
 
-build/public/.built: $(GOOSE) tools/build_public.sh tests/abi/public_exports.py bench/build_metadata.py $(wildcard src/*.goose) src/contract.registry $(wildcard include/*.h) $(wildcard platform/*.c platform/*.h platform/*/*.c) $(wildcard tests/abi/public_*.c)
+build/public/.built: $(GOOSE) tools/build_public.sh tools/sdk_version.py validation/decoder/registry.py tests/abi/public_exports.py bench/build_metadata.py $(wildcard src/*.goose) src/contract.registry $(wildcard include/*.h) $(wildcard platform/*.c platform/*.h platform/*/*.c) $(wildcard tests/abi/public_*.c)
 	GOOSE="$(GOOSE)" CC="$(CC)" CFLAGS="$(CFLAGS)" sh tools/build_public.sh
 	@touch $@
 
 public: build/public/.built
 
-build/public/goossql: build/public/.built tools/shell/main.c tools/shell/split.c tools/shell/csv.c tools/shell/support.c tools/shell/shell.h
-	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Iinclude tools/shell/main.c tools/shell/split.c tools/shell/csv.c tools/shell/support.c build/public/libgoossql.a -o $@ -lm -pthread
+SHELL_COMMON := tools/shell/support.c tools/shell/split.c tools/shell/csv.c
+SHELL_MIGRATION := tools/shell/migrate.c
+build/public/goossql: build/public/.built tools/shell/main.c $(SHELL_COMMON) $(SHELL_MIGRATION) tools/shell/shell.h
+	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Iinclude tools/shell/main.c $(SHELL_COMMON) $(SHELL_MIGRATION) build/public/libgoossql.a -o $@ -lm -pthread
 
 shell: build/public/goossql
 
 check-public: public
 	@set -eu; for fixture in public_consumer public_host_batch public_cancel public_administration public_many public_trace; do build/public/$$fixture-static; build/public/$$fixture-shared; done
 
-shell-test: shell check-shell-csv
+shell-test: shell check-shell-csv check-shell-migration
 	python3 tests/shell/behavior.py build/public/goossql
+
+.PHONY: check-shell-memory
+check-shell-memory: shell check-shell-csv
+	python3 tests/shell/behavior.py build/public/goossql --memory-only
+
+.PHONY: check-version-info
+check-version-info: shell
+	python3 tests/shell/behavior.py build/public/goossql --build-only
+
+.PHONY: check-cross-sdk
+check-cross-sdk: $(GOOSE)
+	@mkdir -p build/evidence
+	python3 tools/cross_sdk.py --goose "$(GOOSE)" --output "build/evidence/cross-sdk-$$(date +%s%N)"
 
 build/tests/shell_import_transactions: build/public/.built tests/shell/import_transactions.c tools/shell/support.c tools/shell/csv.c tools/shell/shell.h
 	@mkdir -p build/tests build/tools/tmp
@@ -282,10 +315,33 @@ build/tests/shell_import_transactions: build/public/.built tests/shell/import_tr
 check-shell-csv: build/tests/shell_import_transactions
 	build/tests/shell_import_transactions
 
+build/tests/shell_migration: build/public/.built tests/shell/migration.c $(SHELL_COMMON) $(SHELL_MIGRATION) tools/shell/shell.h
+	@mkdir -p build/tests
+	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Wpedantic -Iinclude -Itools/shell tests/shell/migration.c $(SHELL_COMMON) $(SHELL_MIGRATION) build/public/libgoossql.a -o $@ -lm -pthread
+
+.PHONY: check-shell-migration
+check-shell-migration: build/tests/shell_migration build/tests/canonical_image shell
+	@set -eu; d=$$(mktemp -d "$(CURDIR)/build/tests/migration.XXXXXXXX"); trap 'rm -r -- "$$d"' EXIT; \
+		build/tests/canonical_image > "$$d/source.gs"; build/tests/shell_migration "$$d/source.gs"
+	python3 tests/shell/behavior.py build/public/goossql --migration-only
+
+build/tests/ddl_spill: build/public/.built tests/abi/ddl_spill.c include/goossql.h
+	@mkdir -p build/tests
+	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Wpedantic -Iinclude tests/abi/ddl_spill.c build/public/libgoossql.a -o $@ -lm -pthread
+
+.PHONY: check-ddl-spill
+check-ddl-spill: build/tests/ddl_spill
+	@set -eu; d=$$(mktemp -d "$(CURDIR)/build/tests/ddl-spill.XXXXXXXX"); trap 'rm -r -- "$$d"' EXIT; build/tests/ddl_spill "$$d"
+
 examples: public
 	$(MAKE) -C examples/inventory all goose-report GOOSE="$(abspath $(GOOSE))" CC="$(CC)"
 
-check-inventory-memory: shell examples
+build/tests/goose_facade: tests/integration/goose_facade.goose tests/integration/goose_facade.build tests/integration/goose_facade_native.c tests/unit/query_source_host.c $(wildcard src/*.goose) src/contract.registry $(NATIVE_PACKAGE) $(GOOSE)
+	@mkdir -p build/tests
+	$(GOOSE) build --debug $< -o $@
+
+check-inventory-memory: shell examples build/tests/goose_facade
+	python3 tests/abi/query_fixtures.py build/tests/goose_facade
 	@mkdir -p build/evidence
 	python3 tests/integration/inventory.py --mode memory --output "build/evidence/inventory-memory-$$(date +%s%N)"
 
@@ -293,17 +349,126 @@ check-inventory-native: shell examples
 	@mkdir -p build/evidence
 	python3 tests/integration/inventory.py --mode native --output "build/evidence/inventory-native-$$(date +%s%N)"
 
+.PHONY: check-inventory-format
+check-inventory-format: public
+	$(MAKE) -C examples/inventory inventory CC="$(CC)"
+	@mkdir -p build/evidence
+	python3 tests/integration/inventory.py --mode readonly-format --output "build/evidence/inventory-format-$$(date +%s%N)"
+
+.PHONY: check-compaction-image
+check-compaction-image: build/tests/compaction_debug
+	python3 tests/abi/compaction_image.py build/tests/compaction_debug
+
+build/tests/canonical_image: tests/integration/canonical_image.goose $(wildcard src/*.goose) src/contract.registry $(NATIVE_PACKAGE) $(GOOSE)
+	@mkdir -p build/tests
+	$(GOOSE) build --debug $< -o $@
+
+.PHONY: check-canonical-image
+check-canonical-image: build/tests/canonical_image shell
+	@mkdir -p build/evidence
+	python3 tests/abi/canonical_image.py build/tests/canonical_image build/public/goossql "build/evidence/canonical-image-$$(date +%s%N)"
+
+check: check-compaction-image check-canonical-image
+
 include validation/native/native.mk
 
 .PHONY: check-native-interrupt
 check-native-interrupt: native-interrupt-tools
 	@mkdir -p build/evidence
+	python3 validation/native/test_campaign.py
+	python3 validation/native/test_publication.py
 	python3 validation/native/campaign.py --mode probe --interposer $(BOUNDARY_BUILD)/interrupt.so --probe $(BOUNDARY_BUILD)/native-probe --output "build/evidence/native-probe-$$(date +%s%N)"
 
-.PHONY: check-sql-differential check-dataset
-check-sql-differential: shell
+.PHONY: check-native-short-write
+build/abi/goose-io-short: tests/abi/io_short.goose src/native.goose src/budget_io.goose $(NATIVE_PACKAGE) $(GOOSE)
+	$(GOOSE) build $< -o $@
+check-native-short-write: $(BOUNDARY_BUILD)/interrupt.so build/abi/goose-io-short
+	@mkdir -p build/evidence
+	python3 validation/native/short_write.py --interposer $(BOUNDARY_BUILD)/interrupt.so --runner build/abi/goose-io-short --output "build/evidence/native-short-write-$$(date +%s%N)"
+check-native-interrupt: check-native-short-write
+
+build/tests/differential_c: tests/integration/differential_c.c build/public/.built
+	@mkdir -p build/tests
+	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Iinclude $< build/public/libgoossql.a -o $@ -lm -pthread
+
+build/tests/differential_goose: tests/integration/differential_goose.goose $(wildcard src/*.goose) src/contract.registry $(NATIVE_PACKAGE) $(GOOSE)
+	@mkdir -p build/tests
+	$(GOOSE) build --debug $< -o $@
+
+.PHONY: check-sql-differential check-sql-peer-differential check-dataset
+check-sql-differential: shell build/tests/differential_c build/tests/differential_goose
 	@mkdir -p build/evidence
 	python3 validation/model/sql_differential.py --output "build/evidence/sql-differential-$$(date +%s%N)"
+
+check-sql-peer-differential: shell build/tests/differential_c build/tests/differential_goose
+	@mkdir -p build/evidence
+	python3 validation/model/sql_differential.py --peer-tools build/tools/benchmark-peers --output "build/evidence/sql-peer-differential-$$(date +%s%N)"
+
+build/tests/malformed_sql: tests/integration/malformed_sql.c build/public/.built
+	@mkdir -p build/tests
+	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Iinclude $< build/public/libgoossql.a -o $@ -lm -pthread
+
+.PHONY: check-sql-malformed
+check-sql-malformed: build/tests/malformed_sql
+	build/tests/malformed_sql
+
+FUZZ_FLAGS := -std=c11 -O0 -gline-tables-only -fno-omit-frame-pointer -fno-fast-math -ffp-contract=off -fno-sanitize-recover=all -Werror=align-mismatch
+FUZZ_PUBLIC_SOURCES := build/public/goossql_generated.c platform/public.c platform/public_records.c platform/native.c platform/ffi.c platform/host.c platform/arrow.c platform/trace.c platform/linux/io.c
+
+build/tests/fuzz/libgoossql.a: build/public/.built Makefile
+	@mkdir -p $(@D)
+	@set -eu; for source in $(FUZZ_PUBLIC_SOURCES); do \
+		object="$(@D)/$$(basename "$$source" .c).o"; \
+		set -x; clang $(FUZZ_FLAGS) -DGOOSSQL_BUILDING_LIBRARY -Ibuild/public -pthread \
+			-fsanitize=fuzzer-no-link,address,undefined -c "$$source" -o "$$object"; set +x; \
+	done
+	$(AR) rcs $@ $(foreach source,$(FUZZ_PUBLIC_SOURCES),$(@D)/$(notdir $(source:.c=.o)))
+
+build/tests/fuzz/sql-prepare build/tests/fuzz/sql-lifecycle: tests/fuzz/public_sql.c build/tests/fuzz/libgoossql.a
+	clang $(FUZZ_FLAGS) -Wall -Wextra -Werror -Iinclude $(if $(filter %prepare,$@),-DGOOSSQL_FUZZ_PREPARE_ONLY) \
+		-fsanitize=fuzzer,address,undefined $^ -o $@ -lm -pthread
+
+build/tests/fuzz/json-pointer: tests/fuzz/public_json.c build/tests/fuzz/libgoossql.a
+	clang $(FUZZ_FLAGS) -Wall -Wextra -Werror -Iinclude \
+		-fsanitize=fuzzer,address,undefined $^ -o $@ -lm -pthread
+
+.PHONY: check-fuzz-public-sql
+check-fuzz-public-sql: build/tests/fuzz/sql-prepare build/tests/fuzz/sql-lifecycle build/tests/fuzz/json-pointer
+	@mkdir -p build/evidence
+	python3 tests/fuzz/campaign.py --output "build/evidence/fuzz-public-sql-$$(date +%s%N)" $^
+
+build/tests/fuzz/provider-batch build/tests/fuzz/arrow-ownership: tests/fuzz/public_batch.c build/tests/fuzz/libgoossql.a
+	clang $(FUZZ_FLAGS) -Wall -Wextra -Werror -Iinclude $(if $(filter %provider-batch,$@),-DGOOSSQL_FUZZ_PROVIDER) \
+		-fsanitize=fuzzer,address,undefined $^ -o $@ -lm -pthread
+
+.PHONY: check-fuzz-embedding
+check-fuzz-embedding: build/tests/fuzz/provider-batch build/tests/fuzz/arrow-ownership
+	@mkdir -p build/evidence
+	python3 tests/fuzz/campaign.py --output "build/evidence/fuzz-embedding-$$(date +%s%N)" $^
+
+FUZZ_FORMAT_TARGETS := row-format page-format journal-format journal-recovery schema-expression spill-format
+FUZZ_FORMAT_ENTRY_row-format := goossql_fuzz_row
+FUZZ_FORMAT_ENTRY_page-format := goossql_fuzz_page
+FUZZ_FORMAT_ENTRY_journal-format := goossql_fuzz_journal
+FUZZ_FORMAT_ENTRY_journal-recovery := goossql_fuzz_recovery
+FUZZ_FORMAT_ENTRY_schema-expression := goossql_fuzz_expression
+FUZZ_FORMAT_ENTRY_spill-format := goossql_fuzz_spill
+
+build/tests/fuzz/formats.c build/tests/fuzz/formats.h &: tests/fuzz/formats.goose $(wildcard src/*.goose) src/contract.registry $(GOOSE)
+	@mkdir -p $(@D)
+	$(GOOSE) -o build/tests/fuzz/formats.c --header build/tests/fuzz/formats.h --standalone $<
+
+build/tests/fuzz/formats.o: build/tests/fuzz/formats.c Makefile
+	clang $(FUZZ_FLAGS) -fsanitize=fuzzer-no-link,address,undefined -c $< -o $@
+
+$(addprefix build/tests/fuzz/,$(FUZZ_FORMAT_TARGETS)): tests/fuzz/formats.c build/tests/fuzz/formats.h build/tests/fuzz/formats.o
+	clang $(FUZZ_FLAGS) -Wall -Wextra -Werror -I$(@D) -DGOOSSQL_FORMAT_ENTRY=$(FUZZ_FORMAT_ENTRY_$(@F)) \
+		-fsanitize=fuzzer,address,undefined $< $(word 3,$^) -o $@ -lm -pthread
+
+.PHONY: check-fuzz-formats
+check-fuzz-formats: $(addprefix build/tests/fuzz/,$(FUZZ_FORMAT_TARGETS))
+	@mkdir -p build/evidence
+	python3 tests/fuzz/campaign.py --output "build/evidence/fuzz-formats-$$(date +%s%N)" $^
 
 check-dataset:
 	@mkdir -p build/evidence
@@ -313,6 +478,6 @@ check-dataset:
 		python3 bench/dataset.py verify --output "$$output"; \
 	done
 
-check: check-native-interrupt check-public shell-test check-inventory-memory check-sql-differential check-dataset
+check: check-native-interrupt check-public shell-test check-inventory-memory check-inventory-format check-sql-differential check-sql-malformed check-dataset
 
 include bench/native.mk

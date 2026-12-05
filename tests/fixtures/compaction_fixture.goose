@@ -8,11 +8,12 @@ import .integrity_fixture;
 namespace gs_compaction_fixture;
 
 const BIGINT: gs_value::Type = gs_value::Type {};
+const TABLE_SQL = "CREATE TABLE \"t\" (\"a\" BIGINT CONSTRAINT \"nn\" NOT NULL, \"b\" TEXT, \"c\" DOUBLE, \"d\" BOOLEAN, \"e\" BLOB, \"g\" BIGINT GENERATED ALWAYS AS ((-\"a\")) STORED)";
 fn table_record(output: u8[:], root: u64, count: u64) -> i64 {
     var fields: gs_catalog::Field[11] = [gs_catalog::Field {};11]; var pool: u8[8192] = [0;8192]; var used: i64 = 0;
     gs_integrity_fixture::put(fields,0,pool,used,1,"t"); gs_integrity_fixture::number(fields,1,pool,used,2,1);
     gs_integrity_fixture::number(fields,2,pool,used,3,1,4);
-    gs_integrity_fixture::put(fields,3,pool,used,4,"CREATE TABLE t(a BIGINT NOT NULL, b TEXT, c DOUBLE, d BOOLEAN, e BLOB, g BIGINT GENERATED ALWAYS AS(-a) STORED)");
+    gs_integrity_fixture::put(fields,3,pool,used,4,TABLE_SQL);
     let empty: u8[4] = [0;4]; gs_integrity_fixture::put(fields,4,pool,used,5,empty);
     gs_integrity_fixture::number(fields,5,pool,used,100,root); gs_integrity_fixture::number(fields,6,pool,used,101,count * 3 + 11);
     gs_integrity_fixture::number(fields,7,pool,used,102,2,4);
@@ -40,10 +41,11 @@ fn table_record(output: u8[:], root: u64, count: u64) -> i64 {
 fn constraint_record(output: u8[:]) -> i64 {
     var fields: gs_catalog::Field[9] = [gs_catalog::Field {};9]; var pool: u8[1024] = [0;1024]; var used: i64 = 0;
     gs_integrity_fixture::put(fields,0,pool,used,1,"nn"); gs_integrity_fixture::number(fields,1,pool,used,2,3);
-    gs_integrity_fixture::number(fields,2,pool,used,3,1,4); gs_integrity_fixture::put(fields,3,pool,used,4,"NOT NULL(a)");
+    gs_integrity_fixture::number(fields,2,pool,used,3,1,4); gs_integrity_fixture::put(fields,3,pool,used,4,TABLE_SQL);
     var deps: u8[60] = [0;60]; gs_page::write_u32(deps,0,2);
     for i in 2 { let at = 4 + 28 * i; gs_page::write_u32(deps,at,24); gs_page::write_u64(deps,at + 4,16);
-        gs_page::write_u64(deps,at + 12,if i == 0 { gs_page::NULL_PAGE } else { 1 }); gs_page::write_u32(deps,at + 20,gs_catalog::STRUCTURAL); }
+        gs_page::write_u64(deps,at + 12,if i == 0 { gs_page::NULL_PAGE } else { 1 });
+        gs_page::write_u32(deps,at + 20,if i == 0 { gs_catalog::STRUCTURAL } else { gs_catalog::READ | gs_catalog::STRUCTURAL }); }
     gs_integrity_fixture::put(fields,4,pool,used,5,deps); gs_integrity_fixture::number(fields,5,pool,used,120,1,2);
     gs_integrity_fixture::number(fields,6,pool,used,121,16);
     var columns: u8[12] = [0;12]; gs_page::write_u32(columns,0,1); gs_page::write_u64(columns,4,1);
@@ -176,7 +178,7 @@ fn full_image<A,C,Poll>(adapter: A&, file: u64, manifest: const gs_backup::Manif
         if !native_attachment { db = import_image(adapter,file,manifest,pager,full_broker,full_owner); }
         var allocated = gs_temporary::allocate_run(full_runs,full_run_accounting,full_broker,full_owner); assert(allocated.status == 0);
         let run: gs_temporary::Run& = full_runs.runs[allocated.handle.index];
-        let external = gs_integrity_ownership::External { slab: full_slab, tracker: full_tracker, run: run, quota: full_quota, rows: full_rows, sorter: full_sorter,
+        let external = gs_query_sort::Workspace { slab: full_slab, tracker: full_tracker, run: run, quota: full_quota, rows: full_rows, sorter: full_sorter,
             io: io, owner: full_owner, runtime: 8806, invocation: 1, options: gs_query_sort::Options { memory_bytes: 262144, hard_row_bytes: 4096 } };
         var page: u8[4096] = [0;4096]; var other: u8[4096] = [0;4096]; var previous: u8[2048] = [0;2048];
         var stack: gs_integrity::Frame[64] = [gs_integrity::Frame {};64]; var marks: u8[512] = [0;512];
@@ -192,7 +194,7 @@ fn full_image<A,C,Poll>(adapter: A&, file: u64, manifest: const gs_backup::Manif
             previous_key: previous_key, key_decode: key_decode, include_bytes: include_bytes };
         var defaults: gs_value::Value[8] = [gs_value::Value {};8]; var row: gs_value::Value[8] = [gs_value::Value {};8]; var registers: gs_value::Value[64] = [gs_value::Value {};64];
         var terms: gs_key::Term[32] = [gs_key::Term { value: gs_value::Value {} };32]; var included: gs_value::Value[8] = [gs_value::Value {};8];
-        var json = gs_json::JsonWorkspace {}; var comparison = gs_integrity_logical::Comparison {};
+        let json: gs_json::Budget? = null; var comparison = gs_integrity_logical::Comparison {};
         if native_attachment {
             var polling = gs_polling::Native {}; var attachment = gs_integrity_backup::Attachment {};
             result = gs_integrity_backup::verify(pager,full_broker,full_owner,adapter,file,manifest,

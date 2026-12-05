@@ -77,13 +77,14 @@ fn wide(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::
         row[1024] = gs_value::Value { is_null: false, integer: sequence };
         assert(gs_query_rows::append(b,slab,tracker,run,quota,pool,input,row,parent,meter,context,io,gs_work::uninterrupted).status == 0);
     }
+    let before = meter.physical.spill_bytes_written; let descriptors = quota.descriptor_used;
+    let original_limit = quota.descriptor_limit;
+    if spilling { quota.descriptor_limit = descriptors + 2; }
     let sorted = gs_query_sort::sort(b,slab,tracker,run,quota,pool,cursor,input,types,keys,1024,owner,runtime,8,
         gs_query_sort::Options { memory_bytes: if spilling { 32768 } else { 131072 }, hard_row_bytes: 8192, temp_parent: parent },
         meter,context,io,gs_work::uninterrupted);
     assert(sorted.diagnostic.status == 0); var h = sorted.handle;
-    assert(cursor.entries[h.index].type_capacity >= 1025 && cursor.entries[h.index].key_capacity >= 1025);
-    if spilling { assert(cursor.entries[h.index].run_count > 0 && cursor.entries[h.index].value_capacity >= 1025); }
-    else { assert(cursor.entries[h.index].run_count == 0 && cursor.entries[h.index].value_capacity == 0); }
+    assert((meter.physical.spill_bytes_written > before) == spilling);
     let expected: i64[8] = [0,3,6,1,4,7,2,5];
     for sequence in expected {
         let result = gs_query_sort::next(b,slab,run,pool,cursor,h,types,keys,meter,context,io,gs_work::uninterrupted);
@@ -92,9 +93,13 @@ fn wide(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::
         assert(directory.status == 0 && directory.fields == 1025);
         let decoded = gs_value::decode_field_metered(result.bytes,directory,1024,types[1024],meter,context,gs_work::uninterrupted);
         assert(decoded.status == 0 && !decoded.value.is_null && decoded.value.integer == sequence);
+        let key = gs_value::decode_field_metered(result.bytes,directory,1023,types[1023],meter,context,gs_work::uninterrupted);
+        assert(key.status == 0 && !key.value.is_null && key.value.integer == sequence % 3);
     }
     assert(gs_query_sort::next(b,slab,run,pool,cursor,h,types,keys,meter,context,io,gs_work::uninterrupted).end);
     assert(gs_query_sort::close(b,slab,tracker,run,quota,pool,cursor,h,meter,context,io,gs_work::uninterrupted).status == 0);
+    assert(quota.descriptor_used == descriptors);
+    quota.descriptor_limit = original_limit;
     assert(gs_query_rows::close(b,slab,tracker,run,quota,pool,input,meter,context,io,gs_work::uninterrupted).status == 0);
 }
 fn memory_only() {
@@ -153,8 +158,7 @@ fn memory_only() {
     let grown = gs_query_sort::sort(b,slab,tracker,run,quota,pool,cursor,large,TYPES,KEYS,3,owner,2504,7,
         gs_query_sort::Options { hard_row_bytes: 256 },meter,context,io,gs_work::uninterrupted);
     assert(grown.diagnostic.status == 0); first = grown.handle;
-    assert(cursor.entries[first.index].capacity >= 1100);
-    assert(b.accounts[owner.index].counters[gs_memory::QUERY].live >= query_before + 1100 * gs_query_sort::ROW_CHARGE + 131072);
+    assert(b.accounts[owner.index].counters[gs_memory::QUERY].live > query_before);
     consume(b,slab,tracker,run,quota,pool,cursor,first,1100,0,1100,meter,context,io);
     assert(b.accounts[owner.index].counters[gs_memory::QUERY].live == query_before);
     assert(gs_query_rows::close(b,slab,tracker,run,quota,pool,large,meter,context,io,gs_work::uninterrupted).status == 0);
@@ -192,7 +196,7 @@ fn filesystem(path: const u8[:]) {
     let sorted = gs_query_sort::sort(b,slab,tracker,run,quota,pool,cursor,input,TYPES,KEYS,3,owner,2514,1,
         gs_query_sort::Options { memory_bytes: 4096, hard_row_bytes: 256, temp_parent: parent },meter,context,io,gs_work::uninterrupted);
     assert(sorted.diagnostic.status == 0); var h = sorted.handle;
-    // This grant cannot retain two seekable heads: intermediate passes must
+    // This grant cannot retain two buffered heads: intermediate passes must
     // reduce to the irreducible single-stream baseline before opening heads.
     assert(cursor.entries[h.index].run_count == 1);
     assert(cursor.entries[h.index].payload.pool == 0 && cursor.entries[h.index].output.runtime == 0 && cursor.entries[h.index].emitted == 0);

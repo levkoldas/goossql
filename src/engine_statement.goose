@@ -71,7 +71,8 @@ fn allocate(connection: gs_runtime::Handle, operation: gs_operation::Options = g
     return Result { handle: handle };
 }
 fn inactive(s: const gs_statement_pool::Context&) -> bool {
-    return s.state != gs_statement_pool::ROW && !s.write_pending && !gs_statement_pool::mutation_children(s) && !s.read_counted && s.cursor.pool == 0 && s.spill.pool == 0 && s.schemas.pool == 0;
+    return s.state != gs_statement_pool::ROW && !s.write_pending && !gs_statement_pool::mutation_children(s) &&
+        !s.read_counted && s.cursor.pool == 0 && s.spill.pool == 0 && s.ddl_spill.run.pool == 0 && s.schemas.pool == 0;
 }
 fn readiness(index: i64) {
     let s .= gs_engine_runtime::statements.contexts[index];
@@ -81,21 +82,53 @@ fn readiness(index: i64) {
         } else { gs_statement_pool::PREPARED };
     }
 }
+struct BindingTarget { index: i64 = 0, named: bool = false, name: const u8[:] = "" }
 fn bind(handle: gs_runtime::Handle, parameter: i64, value: gs_value::Value) -> i32 {
+    return bind_target(handle,BindingTarget { index: parameter },value);
+}
+fn bind_name(handle: gs_runtime::Handle, name: const u8[:], value: gs_value::Value) -> i32 {
+    return bind_target(handle,BindingTarget { named: true, name: name },value);
+}
+fn named_parameter(s: gs_statement_pool::Context&, name: const u8[:]) -> i64, i32 {
+    if name.len == 0 { return 0,gs_catalog::NAME; }
+    var plan = gs_plan_store::empty(gs_engine_runtime::plans);
+    let status = gs_plan_store::view(gs_engine_runtime::plans,gs_engine_runtime::broker,s.plan,plan);
+    if status != 0 { return 0,status; }
+    for i in plan.parameters.len {
+        if !gs_work::spend(s.work,s.polling,1,gs_polling::poll) { return 0,s.work.status; }
+        let span = plan.parameters[i].name;
+        if gs_catalog::equal_metered(plan.bytes[span.start..span.start + span.count],name,s.work,s.polling,gs_polling::poll) {
+            return i + 1,0;
+        }
+        if s.work.status != 0 { return 0,s.work.status; }
+    }
+    return 0,gs_catalog::NAME;
+}
+fn bind_target(handle: gs_runtime::Handle, target: BindingTarget, value: gs_value::Value) -> i32 {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return guarded; }
     let i = context_index(handle); if i < 0 { return gs_memory::MISUSE; }
     let s .= gs_engine_runtime::statements.contexts[i];
     if !inactive(s) { return diagnostic_status(handle,gs_memory::BUSY,gs_error::BIND); }
-    if s.bindings.pool == 0 { return diagnostic_status(handle,gs_memory::MISUSE,gs_error::BIND); }
+    if s.bindings.pool == 0 {
+        return diagnostic_status(handle,if target.named { gs_catalog::NAME } else { gs_memory::MISUSE },gs_error::BIND);
+    }
     let started = begin_budget(i); if started != 0 { return diagnostic_status(handle,started,gs_error::BIND); }
     let observed = gs_engine_observation::begin(pool_handle(i),gs_statement_metrics::EXECUTION);
     if observed.info.status != 0 { return diagnostic_status(handle,observed.info.status,gs_error::BIND,observed.info.cleanup_status); }
-    let result = gs_bindings::bind_metered(gs_engine_runtime::bindings,gs_engine_runtime::binding_accounting,
-        gs_engine_runtime::broker,s.bindings,parameter,value,s.work,s.polling,gs_polling::poll);
-    var info = gs_engine_observation::retain(gs_error::Info { status: result.status, phase: gs_error::BIND, cleanup_status: result.cleanup_status },
-        gs_engine_observation::finish(pool_handle(i),observed)); info.phase = gs_error::BIND;
+    // A reset clears the execution meter. Named lookup must start after
+    // admission just like positional binding and report errors in BIND.
+    var parameter = target.index; var result = gs_bindings::Result {};
+    if target.named { parameter,result.status = named_parameter(s,target.name); }
+    if result.status == 0 {
+        result = gs_bindings::bind_metered(gs_engine_runtime::bindings,gs_engine_runtime::binding_accounting,
+            gs_engine_runtime::broker,s.bindings,parameter,value,s.work,s.polling,gs_polling::poll);
+    }
+    if result.status == gs_work::LIMIT && s.work.status == gs_work::LIMIT { result.subcode = gs_error::WORK; }
+    var info = gs_engine_observation::retain(gs_error::Info { status: result.status, subcode: result.subcode,
+        phase: gs_error::BIND, cleanup_status: result.cleanup_status },gs_engine_observation::finish(pool_handle(i),observed));
+    info.phase = gs_error::BIND;
     if info.status == 0 { s.diagnostic = gs_statement_pool::Diagnostic {}; readiness(i); }
-    else { s.diagnostic.query = gs_query_execute::Diagnostic { status: info.status, secondary: info.cleanup_status }; }
+    else { s.diagnostic.query = gs_query_execute::Diagnostic { status: info.status, subcode: info.subcode, secondary: info.cleanup_status }; }
     let remembered = gs_runtime::remember(gs_engine_runtime::runtime,handle,gs_runtime::STATEMENT,info);
     return if remembered != 0 { remembered } else { info.status };
 }
@@ -117,13 +150,15 @@ fn reset_resources(handle: gs_runtime::Handle, snapshot: CleanupSnapshot&) -> gs
     let s .= gs_engine_runtime::statements.contexts[i];
     s.diagnostic.query = gs_query_execute::Diagnostic {};
     let ended = gs_engine_execution::close_execution(pool_handle(i));
-    let info = gs_engine_execution::query(ended,gs_error::CLEANUP); if info.status != 0 { return info; }
+    var info = gs_engine_execution::query(ended,gs_error::CLEANUP);
+    if info.status != 0 { info.effect = s.write_effect; return info; }
     let aborted = gs_engine_execution::abort_pending(pool_handle(i),gs_error::Info {});
     if aborted.status != 0 || aborted.cleanup_status != 0 { return aborted; }
     capture_cleanup(i,snapshot);
+    let effect = if aborted.effect != gs_recovery::UNCHANGED { aborted.effect } else { s.write_effect };
     let cleared = gs_statement_pool::reset(gs_engine_runtime::statements,gs_engine_runtime::broker,pool_handle(i));
     if cleared == 0 { readiness(i); }
-    return gs_error::Info { status: cleared, phase: gs_error::CLEANUP, effect: aborted.effect };
+    return gs_error::Info { status: cleared, phase: gs_error::CLEANUP, effect: effect };
 }
 fn finalize_resources(handle: gs_runtime::Handle&, snapshot: CleanupSnapshot&) -> Result {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return Result { status: guarded }; }
@@ -233,14 +268,15 @@ fn error_info(handle: gs_runtime::Handle) -> gs_error::Info {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return gs_error::Info { status: guarded }; }
     return gs_runtime::diagnostic(gs_engine_runtime::runtime,handle,gs_runtime::STATEMENT);
 }
-fn error_message_copy(handle: gs_runtime::Handle, output: u8[:]) -> gs_value::SizeResult {
-    let guarded = gs_engine_connection::check_access(); if guarded != 0 { return gs_value::SizeResult { status: guarded }; }
-    let ti = gs_runtime::statement_index(gs_engine_runtime::runtime,handle); if ti < 0 { return gs_value::SizeResult { status: gs_memory::MISUSE }; }
+fn error_message_copy(handle: gs_runtime::Handle, output: u8[:]) -> gs_error::CopyResult {
+    let guarded = gs_engine_connection::check_access(); if guarded != 0 { return gs_error::CopyResult { status: guarded }; }
+    let ti = gs_runtime::statement_index(gs_engine_runtime::runtime,handle); if ti < 0 { return gs_error::CopyResult { status: gs_memory::MISUSE }; }
     let i = context_index(handle,true);
     if i >= 0 && gs_engine_runtime::statements.contexts[i].message.len != 0 {
         return gs_error::copy(gs_vector_pool::items(gs_engine_runtime::statements.contexts[i].message),output);
     }
-    return gs_error::copy(gs_error::message(gs_engine_runtime::runtime.slots[ti].diagnostic.status),output);
+    let info = gs_engine_runtime::runtime.slots[ti].diagnostic;
+    return gs_error::copy(gs_error::message(info.status,info.subcode),output);
 }
 fn packet(i: i64, value: gs_error::Info) -> gs_error::Info {
     let s .= gs_engine_runtime::statements.contexts[i]; var info = value;
@@ -295,13 +331,13 @@ fn prepare(connection: gs_runtime::Handle, sql: const u8[:]) -> Result {
     let i = gs_engine_connection::context_index(connection); if i < 0 { return Result { status: gs_memory::MISUSE }; }
     return prepare_with_options(connection,sql,gs_engine_runtime::connections.contexts[i].statement_options);
 }
-fn advance(handle: gs_runtime::Handle, mode: u8) -> i32 {
+fn advance(handle: gs_runtime::Handle, mode: u8, batch_rows: u64 = 0) -> i32 {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return guarded; }
     let i = context_index(handle,true); if i < 0 { return gs_memory::MISUSE; }
     let s .= gs_engine_runtime::statements.contexts[i]; let c .= gs_engine_runtime::connections.contexts[s.connection.index];
     let before = gs_engine_observation::trace(pool_handle(i),gs_c_trace::BEFORE_STEP,0);
     if before != 0 { return diagnostic_status(handle,before,gs_error::EXECUTE); }
-    var info = gs_error::Info { phase: gs_error::EXECUTE };
+    var info = gs_error::Info { phase: gs_error::EXECUTE, effect: s.write_effect };
     if s.retiring || c.retiring || gs_engine_runtime::pager.databases[c.database].retired || c.native.recovery.retired {
         info.status = gs_recovery::RECOVERY_REQUIRED;
     } else if s.iteration != 0 && s.iteration != mode { info.status = gs_memory::MISUSE; }
@@ -314,7 +350,7 @@ fn advance(handle: gs_runtime::Handle, mode: u8) -> i32 {
             let observed = gs_engine_observation::begin(pool_handle(i),gs_statement_metrics::EXECUTION);
             if observed.info.status != 0 { info = gs_engine_execution::failed(pool_handle(i),observed.info).info; }
             else {
-                let output = gs_engine_execution::run(pool_handle(i)); info = packet(i,output.info);
+                let output = gs_engine_execution::run(pool_handle(i),batch_rows); info = packet(i,output.info);
                 let sampled = gs_engine_observation::finish(pool_handle(i),observed,if mode == 1 && info.status == 0 && !output.done { 1 } else { 0 });
                 let successful = info.status == 0; info = gs_engine_observation::retain(info,sampled);
                 if successful && info.status != 0 { info = gs_engine_execution::failed(pool_handle(i),info).info; }
@@ -328,11 +364,13 @@ fn advance(handle: gs_runtime::Handle, mode: u8) -> i32 {
     return if remembered != 0 { remembered } else { traced_step(i,info.status) };
 }
 fn step(handle: gs_runtime::Handle) -> i32 { return advance(handle,1); }
-fn step_for_batch(handle: gs_runtime::Handle) -> i32 { return advance(handle,2); }
+fn step_for_batch(handle: gs_runtime::Handle, demand: u64) -> i32 { return advance(handle,2,demand); }
 
 fn diagnostic_status(handle: gs_runtime::Handle, status: i32, phase: u32, cleanup: i32 = 0) -> i32 {
+    let i = context_index(handle,true);
+    let effect = if i < 0 { gs_recovery::UNCHANGED } else { gs_engine_runtime::statements.contexts[i].write_effect };
     let remembered = gs_runtime::remember(gs_engine_runtime::runtime,handle,gs_runtime::STATEMENT,
-        gs_error::Info { status: status, phase: phase, cleanup_status: cleanup });
+        gs_error::Info { status: status, phase: phase, effect: effect, cleanup_status: cleanup });
     return if remembered != 0 { remembered } else { status };
 }
 
@@ -377,9 +415,20 @@ fn finalize(handle: gs_runtime::Handle&) -> Result {
             else { gs_error::Info { phase: gs_error::CLEANUP } };
         let prior = gs_runtime::diagnostic(gs_engine_runtime::runtime,handle,gs_runtime::STATEMENT);
         info.status = result.status; info.effect = prior.effect;
+        if info.effect == gs_recovery::UNCHANGED && pending >= 0 {
+            info.effect = gs_engine_runtime::statements.contexts[pending].write_effect;
+        }
         if info.cleanup_status == 0 { info.cleanup_status = result.cleanup_status; }
         let remembered = gs_runtime::remember(gs_engine_runtime::runtime,handle,gs_runtime::STATEMENT,info);
         if remembered != 0 { result.status = remembered; }
     }
     result.handle = handle; return result;
+}
+
+fn counters(handle: gs_runtime::Handle) -> gs_statement_metrics::SnapshotResult {
+    let i = context_index(handle);
+    if i < 0 { return gs_statement_metrics::SnapshotResult { status: gs_memory::MISUSE }; }
+    // An immutable, fixed-size observation must remain readable after the
+    // execution meter has failed and cannot debit an active statement.
+    return gs_statement_metrics::SnapshotResult { value: gs_engine_runtime::statements.contexts[i].metrics.value };
 }

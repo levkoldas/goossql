@@ -17,7 +17,7 @@ var engine_accounting = gs_query_execute::Accounting {};
 var engine_runs = gs_temporary::RunPool {};
 var engine_run_accounting = gs_temporary::RunAccounting {};
 var engine_plans = gs_plan_store::Store {};
-var engine_json = gs_json::JsonWorkspace {};
+var engine_json: gs_json::Budget? = null;
 var engine_metadata = gs_memory::Handle {};
 var engine_native_owner = gs_memory::Handle {};
 var engine_parameters: gs_value::Value[1] = [gs_value::Value {};1];
@@ -89,7 +89,9 @@ fn open<F>(s: Sources&, identity: gs_query_execute::Identity, node_id: i64, node
     }
     return gs_query_execute::Opened { cursor: (slot + 1) as u64 };
 }
-fn next<F>(s: Sources&, identity: gs_query_execute::Identity, cursor: u64, output: u8[:], meter: gs_work::Meter&) -> gs_query_execute::Pulled {
+fn next<F>(s: Sources&, identity: gs_query_execute::Identity, cursor: u64, output: u8[:], meter: gs_work::Meter&,
+    demand: gs_query_execute::Demand) -> gs_query_execute::Pulled {
+    assert(demand.rows != 0 && demand.discard <= demand.rows);
     let slot = cursor as i64 - 1; assert(slot >= 0 && slot < s.next && s.cursors[slot].active);
     assert(s.cursors[slot].identity.runtime == identity.runtime && s.cursors[slot].identity.invocation == identity.invocation);
     if !gs_work::poll(meter,s,F) { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
@@ -174,7 +176,8 @@ fn scan(p: gs_relational::Plan&, object: u64, ids: const i64[:]) -> i64 {
     p.nodes.push(gs_relational::Node { kind: gs_relational::SCAN, spec: source, fields: columns, required: columns }); return node;
 }
 fn execute(p: gs_relational::Plan&, sources: Sources&, expected: const gs_value::Value[:], columns: i64, error: i32 = 0,
-           reference: bool = false, expected_rows: i64 = -1, repeat: bool = false, expected_subcode: u32 = 0) {
+           reference: bool = false, expected_rows: i64 = -1, repeat: bool = false, expected_subcode: u32 = 0,
+           options: gs_query_execute::Options = gs_query_execute::Options {}) {
     ensure_engine(); let b .= engine_broker;
     var owner = gs_memory::open(b,gs_memory::Limits {}).handle; assert(owner.broker != 0);
     let slab .= engine_slab; let rows .= engine_rows; let accounting .= engine_accounting;
@@ -193,7 +196,8 @@ fn execute(p: gs_relational::Plan&, sources: Sources&, expected: const gs_value:
     assert(gs_plan_store::view(engine_plans,b,installed.handle,engine_views[leased.handle.index]) == 0);
     let plan: const gs_relational::View& = engine_views[leased.handle.index];
     let runtime: gs_query_execute::Runtime& = executions.contexts[leased.handle.index];
-    assert(gs_query_execute::initialize(b,accounting,runtime,owner,next_identity(),gs_query_execute::Options { reference: reference },plan) == 0);
+    var configured = options; configured.reference = reference;
+    assert(gs_query_execute::initialize(b,accounting,runtime,owner,next_identity(),configured,plan) == 0);
     var position: i64 = 0; var returned: i64 = 0;
     assert(p.parameters.len <= 1);
     engine_parameters[0] = gs_value::Value { is_null: sources.parameter_null, integer: sources.parameter_integer };
@@ -227,7 +231,7 @@ fn execute(p: gs_relational::Plan&, sources: Sources&, expected: const gs_value:
                 print("executor field decode: status=",value.status," root_kind=",p.nodes[p.root].kind,
                     " row=",returned," column=",column," position=",position," tag=",want.descriptor.tag);
             }
-            assert(value.status == 0);
+            assert(value.status == 0 && value.value.is_null == want.is_null);
             if !want.is_null {
                 if value.value.integer != want.integer || value.value.real != want.real || value.value.bytes != want.bytes {
                     print("executor field mismatch: root_kind=",p.nodes[p.root].kind," row=",returned," column=",column,
@@ -337,6 +341,36 @@ fn streaming_limit() {
     let count = constant(p,integer(1)); p.limits.push(gs_relational::Limit { limit: count });
     p.nodes.push(gs_relational::Node { kind: gs_relational::LIMIT, left: l, spec: 0, fields: output, required: output }); p.root = 1;
     execute(p,sources,[integer(1)],1); assert(sources.advanced == 1 && sources.opens == 1 && sources.closes == 1);
+}
+fn unary_row_shape() {
+    let text = gs_value::Type { tag: gs_value::TEXT, collation: 1 };
+    let empty = gs_value::Value { descriptor: text, is_null: false };
+    let word = gs_value::Value { descriptor: text, is_null: false, bytes: "café" };
+    let absent = gs_value::Value { descriptor: text };
+    let no_values: gs_value::Value[0] = [];
+    for reference in 2 { for shape in 4 {
+        var sources = Sources {};
+        let object = table(sources,[integer(1),word,integer(2),empty,integer(3),absent,integer(4),word],2);
+        var p = gs_relational::Plan {}; let id = field(p); let label = field(p,text);
+        let source = scan(p,object,[id,label]);
+        let source_fields = p.nodes[source].fields;
+        // Same length is insufficient: a parent can reorder, drop, or need
+        // no columns. Use a separate span for the equivalent layout as well.
+        let output = if shape == 0 { fields(p,[id,label]) } else if shape == 1 { fields(p,[label,id]) }
+            else if shape == 2 { fields(p,[label]) } else { fields(p,[]) };
+        let truth = constant(p,gs_value::Value { descriptor: gs_expression::boolean_type(), is_null: false, integer: 1 });
+        p.nodes.push(gs_relational::Node { kind: gs_relational::FILTER, left: source, spec: truth,
+            fields: source_fields, required: source_fields });
+        let count = constant(p,integer(2)); let offset = constant(p,integer(1));
+        p.limits.push(gs_relational::Limit { limit: count, offset: offset });
+        p.nodes.push(gs_relational::Node { kind: gs_relational::LIMIT, left: 1, spec: 0, fields: output, required: output });
+        p.root = 2;
+        if shape == 0 { execute(p,sources,[integer(2),empty,integer(3),absent],2,0,reference != 0,2,true); }
+        else if shape == 1 { execute(p,sources,[empty,integer(2),absent,integer(3)],2,0,reference != 0,2,true); }
+        else if shape == 2 { execute(p,sources,[empty,absent],1,0,reference != 0,2,true); }
+        else { execute(p,sources,no_values,0,0,reference != 0,2,true); }
+        assert(sources.advanced == 6 && sources.opens == 2 && sources.closes == 2);
+    } }
 }
 fn streaming_join_limit() {
     for reference in 2 { for kind in gs_relational::INNER..gs_relational::CROSS + 1 {
@@ -471,7 +505,15 @@ fn recursive_cte() {
     p.ctes.push(gs_relational::Cte { root: anchor_node, fields: p.nodes[anchor_node].fields, is_recursive: true, recursive_root: recursive_node, scope_root: 4 });
     p.cte_reads.push(gs_relational::CteRead { cte: 0, fields: out_fields });
     p.nodes.push(gs_relational::Node { kind: gs_relational::CTE_READ, spec: 1, fields: out_fields, required: out_fields }); p.root = 4;
-    execute(p,sources,[integer(1),integer(2),integer(3)],1);
+    let exact = gs_query_execute::Options { recursive_rows: 3, recursive_iterations: 3 };
+    for reference in [false,true] {
+        execute(p,sources,[integer(1),integer(2),integer(3)],1,0,reference,3,false,0,exact);
+        let refused = [gs_query_execute::Options { recursive_rows: 0 },gs_query_execute::Options { recursive_rows: 2 },
+            gs_query_execute::Options { recursive_iterations: 2 },gs_query_execute::Options { nesting: 1 }];
+        for options in refused {
+            execute(p,sources,NO_VALUES,1,gs_value::LIMIT,reference,-1,true,gs_error::RECURSION,options);
+        }
+    }
 }
 fn subqueries() {
     for count in 3 {
@@ -778,7 +820,7 @@ fn subquery_early_stop() {
 }
 fn run() {
     joins(); residual_outer(); sets(); groups(); null_groups(); windows();
-    reusable_cte(); recursive_cte(); subqueries(); sorted_limit(); streaming_limit(); failures();
+    reusable_cte(); recursive_cte(); subqueries(); sorted_limit(); streaming_limit(); unary_row_shape(); failures();
     lifecycle_and_pruning(); lazy_host();
     window_frames(); large_source_row(); streaming_join_limit(); normalized_join_keys(); distinct_aggregates();
     indexed_loops(); lexical_ctes(); shared_window_frames(); streaming_distinct_limit(); wide_materialized_rows();

@@ -1,6 +1,6 @@
 # Inventory public-SDK consumer
 
-This project implements the integrated inventory scenario in specification section 28 (PDF extraction lines 4061–4086). Its C sources include only `goossql.h`; the build consumes only public headers and an already-built public library. No engine source modules, generated SDK headers or private controller APIs are used. `report.goose` is a separate Goose application calling its own public-C-SDK host adapter, not importing engine internals.
+This project exercises the integrated inventory scenario in specification section 28. The C applications consume public headers and an already-built library. The Goose report builds the importable source package and uses its application API; it does not call the C report program or link the C SDK.
 
 ## Build a fresh consuming project
 
@@ -10,24 +10,22 @@ Build the package and shell in the package repository first:
 make public shell
 ```
 
-Then copy this directory and the four public headers/library into a fresh project, or use the integration driver, which does exactly that before invoking this project's own Makefile:
+Copy the public headers and library for the C consumers. The integration driver also stages `src/`, `platform/`, `include/` and `examples/inventory/` with their relative layout for the Goose consumer:
 
 ```sh
 python3 tests/integration/inventory.py --mode memory --output /tmp/inventory-memory-evidence
 python3 tests/integration/inventory.py --mode native --output /tmp/inventory-native-evidence
 ```
 
-Output directories must not already exist. Override `--sdk-include`, `--sdk-library`, `--goose` and `--shell` to consume a different SDK installation. Direct standalone builds use:
+Output directories must not already exist. Override `--sdk-include`, `--sdk-library`, `--goose` and `--shell` to consume another build of the same contract. In the copied layout:
 
 ```sh
-make -C /path/to/copied/inventory \
+make -C /path/to/copied/examples/inventory \
   SDK_INCLUDE=/path/to/sdk/include SDK_LIBRARY=/path/to/sdk/lib/libgoossql.a all
-make -C /path/to/copied/inventory \
-  SDK_INCLUDE=/path/to/sdk/include SDK_LIBRARY=/path/to/sdk/lib/libgoossql.a \
-  GOOSE=/path/to/goose goose-report
+make -C /path/to/copied/examples/inventory GOOSE=/path/to/goose goose-report
 ```
 
-The Goose report target emits its own standalone program with the public Goose compiler, compiles its C adapter against the public include directory, and links the public SDK. This does not use the SDK compiler-generated header.
+`inventory-goose-report --memory` reads a seeded private database. Without arguments the report reads an existing database named by `INVENTORY_DATABASE`. The memory integration check compares its typed output against the same expected rows used for the native cross-interface report checks.
 
 ## Scenario and independent oracles
 
@@ -49,7 +47,7 @@ Finally, six copied database images independently mutate the current format, SQL
 
 ## Real process interruption and COMMIT_UNKNOWN
 
-The native gate is intentionally not bypassed: create/place/reconcile/native commands fail when `gs_capabilities().qualified_durable == 0`. A memory pass, compilation or implemented capability bit is not a native qualification pass. No fake failure controls, successful no-ops or green skips are provided.
+The native gate is intentionally not bypassed: the integrated `native` scenario and commands that write or publish a database fail when `gs_capabilities().qualified_durable == 0`. Read-only format inspection does not require write qualification. A memory pass, compilation or an implemented capability bit is not a native qualification pass.
 
 The physical commit/recovery-boundary harness owns actual native interruption scheduling and platform qualification. It can invoke these real public-SDK operations:
 
@@ -65,6 +63,22 @@ Creation seeds product 1 at stock 100/price 1250 and product 2 at stock 50/price
 
 A real harness must interrupt each journal preparation/before-image/data-sync/commit-marker/publication/cleanup boundary and each recovery write/sync/unlink boundary; reopen, reconcile, perform the UUID-aware retry, and require the committed example state exactly once. Modeled `tests/unit/recovery.goose` and `validation/model/testfs.goose` are not process-interruption evidence. This application adds no fault knobs and does not relabel modeled coverage as physical coverage.
 
+## Isolated native publication commands
+
+```sh
+inventory create-empty DB
+inventory inspect-empty DB
+inventory backup SOURCE DEST
+inventory restore SOURCE DEST
+inventory compact SOURCE DEST
+```
+
+`create-empty` exclusively creates a fresh database without installing or seeding the inventory schema. `inspect-empty` requires an existing database, opens it read-only, and succeeds only after FULL integrity and verification of the initial sequence-zero, three-page state and empty user catalog.
+
+`make check-inventory-format` opens an independently encoded current empty image and rejects six separately checksummed identity mismatches through the real read-only SDK. It does not call `create-empty` or exercise native writes.
+
+Backup, restore and compaction open a clean, committed source read-only and publish a separate, closed destination; use a different path in an existing directory. Use the backup image as `restore`'s source. These two-path commands require confirmed publication and a returned manifest; they do not write a manifest sidecar or require one on restore. For a seeded inventory source, check each destination in a separate process with `inventory reconcile DEST` (including FULL integrity) and `INVENTORY_DATABASE=DEST ./inventory-report` (ordered, typed business rows). A publication error exits nonzero; an unknown publication outcome is not permission to retry without inspecting the destination.
+
 ## Verification status
 
-These sources and commands are acceptance implementation, not executed evidence. No build, test, formatter or lint was run while adding them. The parent verification phase must build the public SDK first, then run both consuming-project modes and the real platform interruption harness. Until actual backend qualification and that physical harness pass, native acceptance remains incomplete, not skipped or overridden.
+Use `make check-inventory-memory` for the copied C scenario and independent Goose report. Use `make check-inventory-native` and the [native interruption campaigns](../../docs/operations.md#real-process-interruption) for separately recorded native evidence. A memory pass does not qualify the native backend.

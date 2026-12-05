@@ -51,7 +51,6 @@ struct Cache { entries: Entry[:], bytes: u8[:], count: i64 = 0, used: i64 = 0, g
 struct View { entries: const Entry[:], bytes: const u8[:] }
 struct Session { db: i64 = -1, schema_epoch: u64 = 0, generation: u64 = 0, next_object: u64 = 16, initialized: bool = false, visibility_dirty: bool = false }
 struct List { status: i32 = 0, count: i64 = 0, offset: i64 = 4 }
-fn object_id(id: u64) -> bool { return id >= 16 && id != MAX_ID; }
 fn column_id(id: u64) -> bool { return id > 0 && id != MAX_ID; }
 fn field(r: const Record&, tag: u16) -> Span {
     for i in r.count { if r.fields[i].tag == tag { return Span { r.fields[i].offset,r.fields[i].length }; } }
@@ -127,7 +126,7 @@ fn id_list_metered<C,Poll>(bytes: const u8[:], maximum: i64, objects: bool, mete
     for i in count {
         if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
         let id = gs_page::read_u64(bytes,4 + 8 * i);
-        if !(if objects { object_id(id) } else { column_id(id) }) { return CORRUPT; }
+        if !(if objects { gs_page::valid_object_id(id) } else { column_id(id) }) { return CORRUPT; }
         for j in i {
             if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
             if id == gs_page::read_u64(bytes,4 + 8 * j) { return CORRUPT; }
@@ -280,7 +279,7 @@ fn dependencies_metered<C,Poll>(bytes: const u8[:], meter: gs_work::Meter&, cont
         let span = next(bytes,cursor); if cursor.status != 0 { return cursor.status; }
         if span.length != 24 { return CORRUPT; } let item = bytes[span.offset..span.offset + 24];
         let target = gs_page::read_u64(item,0); let column = gs_page::read_u64(item,8); let access = gs_page::read_u32(item,16);
-        if !object_id(target) || (column != MAX_ID && !column_id(column)) || access == 0 { return CORRUPT; }
+        if !gs_page::valid_object_id(target) || (column != MAX_ID && !column_id(column)) || access == 0 { return CORRUPT; }
         if access > 7 || gs_page::read_u32(item,20) != 0 { return FORMAT_UNSUPPORTED; }
     } return if cursor.offset == bytes.len { 0 } else { CORRUPT };
 }
@@ -302,7 +301,7 @@ fn manifest_metered<C,Poll>(bytes: const u8[:], meter: gs_work::Meter&, context:
         if count < 1 || count > 256 || item.len != 28 + 4 * count { return CORRUPT; }
         if gs_page::read_u16(item,2) != 0 { return FORMAT_UNSUPPORTED; }
         let base = 4 + 4 * count;
-        if !object_id(gs_page::read_u64(item,base)) || (gs_page::read_u64(item,base + 8) != MAX_ID && !column_id(gs_page::read_u64(item,base + 8))) { return CORRUPT; }
+        if !gs_page::valid_object_id(gs_page::read_u64(item,base)) || (gs_page::read_u64(item,base + 8) != MAX_ID && !column_id(gs_page::read_u64(item,base + 8))) { return CORRUPT; }
         let descriptor, status = gs_value::decode_type(item[base + 16..]); if status != 0 { return status; }
         paths[i] = Span { span.offset + 4,4 * count };
         for j in i {
@@ -339,10 +338,10 @@ fn constraint_definition_metered<C,Poll>(kind: u16, bytes: const u8[:], meter: g
     if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
     if kind < 1 || kind > 5 { return FORMAT_UNSUPPORTED; }
     if kind == 1 { return if bytes.len == 0 { 0 } else { CORRUPT }; }
-    if kind == 2 || kind == 3 { return if bytes.len == 8 && object_id(gs_page::read_u64(bytes,0)) { 0 } else { CORRUPT }; }
+    if kind == 2 || kind == 3 { return if bytes.len == 8 && gs_page::valid_object_id(gs_page::read_u64(bytes,0)) { 0 } else { CORRUPT }; }
     if kind == 4 { return expression_metered(bytes,gs_value::Type { tag: gs_value::BOOLEAN },true,meter,context,Poll); }
     if bytes.len < 32 { return CORRUPT; }
-    for i in 3 { if !object_id(gs_page::read_u64(bytes,8 * i)) { return CORRUPT; } }
+    for i in 3 { if !gs_page::valid_object_id(gs_page::read_u64(bytes,8 * i)) { return CORRUPT; } }
     let count: i64 = gs_page::read_u32(bytes,24);
     if count < 1 || count > 1024 || bytes.len != 32 + 8 * count { return CORRUPT; }
     let checked = id_list_metered(bytes[24..28 + 8 * count],1024,false,meter,context,Poll); if checked != 0 { return checked; }
@@ -441,7 +440,7 @@ fn statistics_metadata_metered<C,Poll>(bytes: const u8[:], total: u64, sampled: 
         let population = gs_page::read_u64(bytes,offset + 16); let sample = gs_page::read_u64(bytes,offset + 24);
         let distinct = gs_page::read_u64(bytes,offset + 32); let nulls = gs_page::read_u64(bytes,offset + 40);
         let singletons = gs_page::read_u64(bytes,offset + 48);
-        if !object_id(index) || terms == 0 || terms > 32 || exact > 1 || (exact == 1) != (sample == population) ||
+        if !gs_page::valid_object_id(index) || terms == 0 || terms > 32 || exact > 1 || (exact == 1) != (sample == population) ||
            population > MAX_ROW_ID || sample > population || nulls > sample || !statistics_cardinality(sample,distinct,singletons) ||
            (population == 0 && gs_page::read_u64(bytes,offset + 64) != 0) ||
            index < previous || (index == previous && terms != previous_terms + 1) || (index != previous && terms != 1) { return CORRUPT; }
@@ -500,7 +499,7 @@ fn validate_field_metered<C,Poll>(bytes: const u8[:], r: const Record&, tag: u16
         let valid = value.len <= 1024 && valid_text_metered(value,true,meter,context,Poll);
         return if meter.status != 0 { meter.status } else if valid { 0 } else { CORRUPT };
     }
-    if tag == 2 { return if value.len == 8 && gs_page::read_u64(value,0) != 0 { 0 } else { CORRUPT }; }
+    if tag == 2 { return if value.len == 8 && gs_page::read_u64(value,0) == r.id - 15 { 0 } else { CORRUPT }; }
     if tag == 3 { return if value.len != 4 { CORRUPT } else if gs_page::read_u32(value,0) != 1 { FORMAT_UNSUPPORTED } else { 0 }; }
     if tag == 4 || tag == 132 || tag == 143 {
         let valid = value.len <= 1048576 && valid_text_metered(value,true,meter,context,Poll);
@@ -526,10 +525,10 @@ fn validate_field_metered<C,Poll>(bytes: const u8[:], r: const Record&, tag: u16
         return layouts_metered(value,data(bytes,r,103),gs_page::read_u32(current,0),meter,context,Poll);
     }
     if tag == 105 { return id_list_metered(value,4096,true,meter,context,Poll); }
-    if tag == 110 || tag == 121 || tag == 140 || tag == 150 { return if value.len == 8 && object_id(gs_page::read_u64(value,0)) { 0 } else { CORRUPT }; }
+    if tag == 110 || tag == 121 || tag == 140 || tag == 150 { return if value.len == 8 && gs_page::valid_object_id(gs_page::read_u64(value,0)) { 0 } else { CORRUPT }; }
     if tag == 112 { return index_terms_metered(value,meter,context,Poll); }
     if tag == 113 { return if value.len != 4 { CORRUPT } else if gs_page::read_u32(value,0) > 1 { FORMAT_UNSUPPORTED } else { 0 }; }
-    if tag == 114 { return if value.len == 8 && (gs_page::read_u64(value,0) == MAX_ID || object_id(gs_page::read_u64(value,0))) { 0 } else { CORRUPT }; }
+    if tag == 114 { return if value.len == 8 && (gs_page::read_u64(value,0) == MAX_ID || gs_page::valid_object_id(gs_page::read_u64(value,0))) { 0 } else { CORRUPT }; }
     if tag == 115 || tag == 142 { return expression_metered(value,gs_value::Type { tag: gs_value::BOOLEAN },true,meter,context,Poll); }
     if tag == 116 || tag == 122 { return id_list_metered(value,1024,false,meter,context,Poll); }
     if tag == 120 { return if value.len != 2 { CORRUPT } else if gs_page::read_u16(value,0) < 1 || gs_page::read_u16(value,0) > 5 { FORMAT_UNSUPPORTED } else { 0 }; }
@@ -554,7 +553,7 @@ fn decode_metered<C,Poll>(bytes: const u8[:], meter: gs_work::Meter&, context: C
     let revision = gs_page::read_u16(bytes,0); let kind = gs_page::read_u16(bytes,2);
     if revision != REVISION || kind < TABLE || kind > STATISTICS || gs_page::read_u32(bytes,4) != 0 { return Record { status: FORMAT_UNSUPPORTED }; }
     var r = Record { kind: kind, id: gs_page::read_u64(bytes,8) };
-    if !object_id(r.id) { return Record { status: CORRUPT }; }
+    if !gs_page::valid_object_id(r.id) { return Record { status: CORRUPT }; }
     var offset: i64 = 16; var previous: u16 = 0;
     while offset < bytes.len {
         if !gs_work::spend(meter,context,1,Poll) { return Record { status: meter.status }; }
@@ -970,7 +969,7 @@ fn read(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, id: u64, output: u8
     var poller = gs_pager::Loader { file: operation.file, budget: operation.budget, polling: operation.polling,
         native_status: operation.native_status, native_error: operation.native_error };
     if !gs_pager::spend(s,db,1) { return Result { status: operation.work.status }; }
-    if !object_id(id) { if operation.work.status != 0 { return Result { status: operation.work.status }; } return Result { status: MISUSE }; }
+    if !gs_page::valid_object_id(id) { if operation.work.status != 0 { return Result { status: operation.work.status }; } return Result { status: MISUSE }; }
     let opened = tree(s,b,db); if opened.status != 0 { if operation.work.status != 0 { return Result { status: operation.work.status }; } return Result { status: opened.status }; }
     let t = opened.tree; var key: u8[32] = [0;32]; probe(id,key); var cell: u8[1056] = [0;1056];
     let found = gs_btree::lookup(s,b,t,key,cell); if found.status != 0 { if operation.work.status != 0 { return Result { status: operation.work.status }; } return Result { status: found.status }; }
@@ -1037,7 +1036,7 @@ fn reload<C, Verify: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const Vie
         if decoded != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return decoded; }
         let bytes = cache.bytes[cache.used..cache.used + length]; let r = decode_metered(bytes,operation.work,poller,gs_pager::poll_loader);
         if r.status != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return r.status; }
-        if r.id != id || gs_page::read_u32(cell,24) != r.kind as u32 || gs_page::read_u64(data(bytes,r,2),0) != id - 15 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return CORRUPT; }
+        if r.id != id || gs_page::read_u32(cell,24) != r.kind as u32 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return CORRUPT; }
         cache.entries[cache.count] = Entry { id,r.kind,cache.used,length }; cache.count += 1; cache.used += length;
         status = gs_btree::advance(s,b,t,cursor,false);
         if status != 0 && status != NOT_FOUND { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return status; }
@@ -1104,10 +1103,10 @@ fn check_evolution(old: const u8[:], bytes: const u8[:]) -> i32 {
 }
 fn check_evolution_metered<C,Poll>(old: const u8[:], bytes: const u8[:], meter: gs_work::Meter&, context: C&) -> i32 {
     if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-    let r = decode_metered(bytes,meter,context,Poll); let previous = decode_metered(old,meter,context,Poll);
-    if previous.status != 0 || r.kind != previous.kind || r.id != previous.id ||
-        !equal_metered(data(old,previous,2),data(bytes,r,2),meter,context,Poll) { return if meter.status != 0 { meter.status } else { CONSTRAINT }; }
-    if r.kind != TABLE { return if meter.status != 0 { meter.status } else { 0 }; }
+    let r = decode_metered(bytes,meter,context,Poll); if r.status != 0 { return r.status; }
+    let previous = decode_metered(old,meter,context,Poll); if previous.status != 0 { return previous.status; }
+    if r.kind != previous.kind || r.id != previous.id { return CONSTRAINT; }
+    if r.kind != TABLE { return 0; }
     let cols = data(bytes,r,103); let old_cols = data(old,previous,103); var old_cursor = list(old_cols,1024);
     var maximum: u64 = 0;
     for i in old_cursor.count { if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
@@ -1270,10 +1269,8 @@ fn publish<C, Validate: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const 
         for j in i { if !gs_pager::spend(s,session.db,1) { cache.valid = false; return operation.work.status; } if gs_page::read_u64(records,offsets[j] + 8) == r.id { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return CONSTRAINT; } }
         let old = cached(cache,r.id,records[..0]);
         if old.len == 0 {
-            // MAX_ID-1 is an exhausted next-ID sentinel, never issued: state
-            // itself forbids MAX_ID, so advancing to it would be corrupt.
-            if next_id >= MAX_ID - 1 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return LIMIT; }
-            if r.id != next_id || gs_page::read_u64(data(bytes,r,2),0) != r.id - 15 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return CONSTRAINT; }
+            if next_id == gs_page::OBJECT_ID_EXHAUSTED { return LIMIT; }
+            if r.id != next_id { return CONSTRAINT; }
             next_id += 1; additions += 1;
         } else {
             let evolved = check_evolution_metered(old,bytes,operation.work,poller,gs_pager::poll_loader); if evolved != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return evolved; }
@@ -1380,6 +1377,7 @@ fn create<C, Validate: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const V
     var poller = gs_pager::Loader { file: operation.file, budget: operation.budget, polling: operation.polling,
         native_status: operation.native_status, native_error: operation.native_error };
     if !gs_pager::spend(s,session.db,1) { cache.valid = false; return operation.work.status; }
+    if session.next_object == gs_page::OBJECT_ID_EXHAUSTED { return LIMIT; }
     let r = decode_metered(bytes,operation.work,poller,gs_pager::poll_loader); if r.status != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return r.status; }
     var normalized: u8[1024] = [0;1024]; let n = normalize_name_metered(name,normalized,operation.work,poller,gs_pager::poll_loader); if n.status != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return n.status; }
     if r.id != session.next_object || !equal_metered(data(bytes,r,1),normalized[..n.bytes],operation.work,poller,gs_pager::poll_loader) { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return CONSTRAINT; }
@@ -1495,39 +1493,48 @@ fn restore_visibility<C, Verify: fn(C&, gs_pager::Store&, gs_memory::Broker&, i6
     if changed { session.schema_epoch += 1; }
     session.generation = st.state.catalog_generation; session.next_object = st.state.next_object_id; session.visibility_dirty = false; if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return 0;
 }
-fn write_storage_record(s: gs_pager::Store&, b: gs_memory::Broker&, session: const Session&, cache: Cache&, bytes: const u8[:], r: const Record&) -> i32 {
-    if !gs_pager::valid(s,session.db) { cache.valid = false; return MISUSE; }
-    let operation .= s.databases[session.db];
-    var poller = gs_pager::Loader { file: operation.file, budget: operation.budget, polling: operation.polling,
-        native_status: operation.native_status, native_error: operation.native_error };
-    if !gs_pager::spend(s,session.db,1) { cache.valid = false; return operation.work.status; }
-    let index = cache_index(cache,r.id); if index < 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return CORRUPT; }
-    let e = cache.entries[index]; if e.length != bytes.len || gs_bytes::overlaps_metered(cache.bytes,bytes,operation.work,poller,gs_pager::poll_loader) { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return MISUSE; }
-    let opened = tree(s,b,session.db); if opened.status != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return opened.status; } var t = opened.tree;
-    var key: u8[32] = [0;32]; probe(r.id,key); cache.valid = false;
-    let erased, erased_root = gs_btree::erase(s,b,t,key); if erased != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return erased; } t.root = erased_root;
-    var cell: u8[1056] = [0;1056]; let length, built = gs_btree::row_cell(s,b,t,r.id,r.kind as u32,bytes,cell); if built != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return built; }
-    let inserted, root = gs_btree::insert(s,b,t,cell[..length]); if inserted != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return inserted; }
-    let decoded = gs_pager::state(s,b,session.db); if decoded.status != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return decoded.status; } var st = decoded.state; st.catalog_root = root;
-    let written = gs_pager::put_state(s,b,session.db,st); if written != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return written; }
-    let copied = copy_metered(cache.bytes[e.offset..e.offset + e.length],bytes,operation.work,poller,gs_pager::poll_loader); if copied != 0 { cache.valid = false; return copied; } cache.valid = true; if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return 0;
+// Only fixed-size fields in an existing validated catalog record use this
+// path. B-tree separators, overflow ownership and semantic epochs are stable.
+fn patch_storage_u64(s: gs_pager::Store&, b: gs_memory::Broker&, session: const Session&, cache: Cache&, object: u64,
+    offset: i64, value: u64, advance_statistics: bool = false) -> i32 {
+    let checked = ready(s,b,session,cache,true);
+    if checked != 0 { return checked; }
+    let index = cache_index(cache,object); if index < 0 { return NOT_FOUND; }
+    let e = cache.entries[index];
+    if offset < 0 || offset > e.length - 8 || (advance_statistics && e.kind != STATISTICS) { return MISUSE; }
+    let previous = gs_page::read_u64(cache.bytes,e.offset + offset);
+    if previous == value { return 0; }
+    let state = gs_pager::state(s,b,session.db); if state.status != 0 { return state.status; }
+    var st = state.state;
+    if advance_statistics && st.statistics_generation == MAX_ID { return LIMIT; }
+    let t = gs_btree::Tree { db: session.db, root: st.catalog_root, owner: gs_page::SYSTEM_OWNER, kind: gs_page::TREE_CATALOG };
+    var key: u8[32] = [0;32]; probe(object,key);
+    cache.valid = false;
+    let written = gs_btree::patch_catalog_u64(s,b,t,key,object,e.kind,e.length,offset,previous,value);
+    if written != 0 { return written; }
+    if advance_statistics {
+        st.statistics_generation += 1;
+        let advanced = gs_pager::put_state(s,b,session.db,st); if advanced != 0 { return advanced; }
+    }
+    gs_page::write_u64(cache.bytes,e.offset + offset,value);
+    cache.valid = true; return 0;
 }
 // Stable row-ID issuance is metadata DML, not a schema change. The stored
 // MAX_ROW_ID+1 sentinel is valid but exhausted. Allocation and its undo use the
 // caller's statement, and neither catalog_generation nor schema_epoch changes.
-fn allocate_row_id(s: gs_pager::Store&, b: gs_memory::Broker&, session: Session&, cache: Cache&, id: u64, scratch: u8[:]) -> Result {
-    if !gs_pager::valid(s,session.db) { cache.valid = false; return Result { status: MISUSE }; }
+fn allocate_row_id(s: gs_pager::Store&, b: gs_memory::Broker&, session: Session&, cache: Cache&, id: u64) -> Result {
+    if !gs_pager::valid(s,session.db) || !cache.valid { return Result { status: MISUSE }; }
     let operation .= s.databases[session.db];
     var poller = gs_pager::Loader { file: operation.file, budget: operation.budget, polling: operation.polling,
         native_status: operation.native_status, native_error: operation.native_error };
-    if !gs_pager::spend(s,session.db,1) { cache.valid = false; return Result { status: operation.work.status }; }
-    let checked = ready(s,b,session,cache,true); if checked != 0 { if operation.work.status != 0 { cache.valid = false; return Result { status: operation.work.status }; } return Result { status: checked }; }
-    let loaded = read(s,b,session.db,id,scratch); if loaded.status != 0 { if operation.work.status != 0 { cache.valid = false; return Result { status: operation.work.status }; } return loaded; }
-    let bytes = scratch[..loaded.bytes]; let r = decode_metered(bytes,operation.work,poller,gs_pager::poll_loader); if r.kind != TABLE { if operation.work.status != 0 { cache.valid = false; return Result { status: operation.work.status }; } return Result { status: CONSTRAINT }; }
-    let f = field(r,101); let row_id = gs_page::read_u64(bytes,f.offset); if row_id > MAX_ROW_ID { if operation.work.status != 0 { cache.valid = false; return Result { status: operation.work.status }; } return Result { status: LIMIT }; }
-    gs_page::write_u64(scratch,f.offset,row_id + 1);
-    let written = write_storage_record(s,b,session,cache,bytes,r); if written != 0 { if operation.work.status != 0 { cache.valid = false; return Result { status: operation.work.status }; } return Result { status: written }; }
-    if operation.work.status != 0 { cache.valid = false; return Result { status: operation.work.status }; } return Result { id: row_id };
+    let bytes = cached(cache,id,""); if bytes.len == 0 { return Result { status: NOT_FOUND }; }
+    let r = decode_metered(bytes,operation.work,poller,gs_pager::poll_loader);
+    if r.status != 0 { return Result { status: r.status }; }
+    if r.kind != TABLE { return Result { status: CONSTRAINT }; }
+    let f = field(r,101); let row_id = gs_page::read_u64(bytes,f.offset);
+    if row_id > MAX_ROW_ID { return Result { status: LIMIT }; }
+    let written = patch_storage_u64(s,b,session,cache,id,f.offset,row_id + 1);
+    return if written == 0 { Result { id: row_id } } else { Result { status: written } };
 }
 
 fn next_column_id(table_bytes: const u8[:]) -> Result {
@@ -1548,17 +1555,17 @@ fn next_column_id_metered<C,Poll>(table_bytes: const u8[:], meter: gs_work::Mete
 // Publish an engine-mutated table/index root without a semantic plan change.
 // The replacement page must already exist with the exact object owner/kind.
 // Old-root disposal belongs to the tree algorithm in this same statement.
-fn update_physical_root(s: gs_pager::Store&, b: gs_memory::Broker&, session: Session&, cache: Cache&, id: u64, root: u64, scratch: u8[:]) -> i32 {
-    if !gs_pager::valid(s,session.db) { cache.valid = false; return MISUSE; }
+fn update_physical_root(s: gs_pager::Store&, b: gs_memory::Broker&, session: Session&, cache: Cache&, id: u64, root: u64) -> i32 {
+    if !gs_pager::valid(s,session.db) || !cache.valid { return MISUSE; }
     let operation .= s.databases[session.db];
     var poller = gs_pager::Loader { file: operation.file, budget: operation.budget, polling: operation.polling,
         native_status: operation.native_status, native_error: operation.native_error };
-    if !gs_pager::spend(s,session.db,1) { cache.valid = false; return operation.work.status; }
-    let checked = ready(s,b,session,cache,true); if checked != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return checked; }
-    let loaded = read(s,b,session.db,id,scratch); if loaded.status != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return loaded.status; }
-    let bytes = scratch[..loaded.bytes]; let r = decode_metered(bytes,operation.work,poller,gs_pager::poll_loader); if r.kind != TABLE && r.kind != INDEX { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return CONSTRAINT; }
+    let bytes = cached(cache,id,""); if bytes.len == 0 { return NOT_FOUND; }
+    let r = decode_metered(bytes,operation.work,poller,gs_pager::poll_loader);
+    if r.status != 0 { return r.status; }
+    if r.kind != TABLE && r.kind != INDEX { return CONSTRAINT; }
     let t = gs_btree::Tree { db: session.db, root: root, owner: id, kind: if r.kind == TABLE { gs_page::TREE_TABLE } else { gs_page::TREE_INDEX } };
-    let validated = gs_btree::node(s,b,t,root); if validated.status != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return validated.status; }
-    let f = field(r,if r.kind == TABLE { 100 } else { 111 }); gs_page::write_u64(scratch,f.offset,root);
-    if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return write_storage_record(s,b,session,cache,bytes,r);
+    let validated = gs_btree::node(s,b,t,root); if validated.status != 0 { return validated.status; }
+    let f = field(r,if r.kind == TABLE { 100 } else { 111 });
+    return patch_storage_u64(s,b,session,cache,id,f.offset,root);
 }

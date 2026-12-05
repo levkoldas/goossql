@@ -13,8 +13,13 @@ const CORRUPT: i32 = 1013;
 const MISUSE: i32 = 1016;
 const MEMORY_DEFAULT: u64 = 268435456;
 const DIRTY_DEFAULT: u64 = 67108864;
-// Conservative charges include array growth overlap and padded pool records.
-const FRAME_CHARGE: u64 = 8320;
+// The pinned native compiler appends each frame to a reserved data stack in
+// place; it never retains an old copy of the array. Charge a 64-byte-aligned
+// upper bound for the 4096-byte image, six 64-bit fields and three flags.
+// Runtime address-space/OS-page granularity is not connection-owned storage.
+const FRAME_CHARGE: u64 = 4160;
+// Keep both old and new hash-directory capacity charged; old buckets remain
+// in the grow-only backing until the store is destroyed.
 const SLOT_CHARGE: u64 = 192;
 const BUCKET_CHARGE: u64 = 32;
 const MARK_CHARGE: u64 = 128;
@@ -33,11 +38,14 @@ struct Frame {
     collecting: bool = false, needed: bool = false
 }
 struct Mark { name: u64 = 0, undo: i64 = -1, previous: i64 = -1, next: i64 = -1 }
+struct AdmissionFailure { subcode: u32 = 0, required: u64 = 0, available: u64 = 0 }
 struct Database {
     owner: gs_memory::Handle = gs_memory::Handle {},
     committed_count: u64 = 3, committed_sequence: u64 = 0,
     committed_state: gs_format::State = gs_format::State {},
-    frozen_state: gs_format::State = gs_format::State {},
+    // A successful typed write or decode authenticates exactly one overlay
+    // version. This same record becomes the frozen commit state.
+    overlay_state: gs_format::State = gs_format::State {}, overlay_state_frame: i64 = -1,
     memory_limit: u64 = MEMORY_DEFAULT, dirty_limit: u64 = DIRTY_DEFAULT,
     memory_retained: u64 = 0, dirty_retained: u64 = 0, metadata_retained: u64 = 0,
     head: i64 = -1, free_pages: i64 = -1, page_slots: u64 = 0, page_count: u64 = 0,
@@ -49,6 +57,7 @@ struct Database {
     work: gs_work::Meter = gs_work::Meter { remaining: 18446744073709551615 },
     polling: gs_polling::Native = gs_polling::Native {},
     native_status: i32 = 0, native_error: gs_native::Error = gs_native::Error {},
+    admission: AdmissionFailure = AdmissionFailure {},
     native: bool = false, readonly: bool = false, retired: bool = false, closed: bool = false,
     cleanup_pending: bool = false,
     private_free: i64 = -1, committed_free: i64 = -1,
@@ -79,9 +88,18 @@ fn charge(s: Store&, b: gs_memory::Broker&, db: i64, category: i32, bytes: u64) 
     if bytes == 0 { return OK; }
     let retained = if category == gs_memory::PRIVATE_DB { d.memory_retained } else if category == gs_memory::DIRTY { d.dirty_retained } else { d.metadata_retained };
     let limit = if category == gs_memory::PRIVATE_DB { d.memory_limit } else if category == gs_memory::DIRTY { d.dirty_limit } else { gs_memory::MAX_LIMIT };
-    if retained > limit || bytes > limit - retained { return LIMIT; }
+    let available = if retained < limit { limit - retained } else { 0 as u64 };
+    if bytes > available {
+        d.admission = AdmissionFailure { subcode: gs_memory::limit_subcode(category), required: bytes, available: available };
+        return LIMIT;
+    }
     var reservation = gs_memory::reserve(b,d.owner,category,bytes,bytes);
-    if reservation.status != OK { return reservation.status; }
+    if reservation.status != OK {
+        if reservation.status == LIMIT {
+            d.admission = AdmissionFailure { subcode: reservation.subcode, required: reservation.required, available: reservation.available };
+        }
+        return reservation.status;
+    }
     let status = gs_memory::commit(b,reservation.handle);
     if status != OK { return status; }
     if category == gs_memory::PRIVATE_DB { d.memory_retained += bytes; }
@@ -166,6 +184,7 @@ fn acquire(s: Store&, b: gs_memory::Broker&, db: i64, committed: bool) -> Result
     let index = s.frames.len; s.frames.push(Frame {}); return Result { index: index };
 }
 fn recycle(s: Store&, db: i64, frame: i64) {
+    if s.databases[db].overlay_state_frame == frame { s.databases[db].overlay_state_frame = -1; }
     s.frames[frame].next = s.databases[db].private_free;
     s.databases[db].private_free = frame;
 }
@@ -244,6 +263,7 @@ fn create_metered(s: Store&, b: gs_memory::Broker&, owner: gs_memory::Handle,
     }
     s.databases[db].committed_count = 3; s.databases[db].committed_sequence = 0;
     s.databases[db].committed_state = gs_format::State {};
+    s.databases[db].overlay_state_frame = -1;
     var frames: i64[3] = [-1;3];
     for id in 3 {
         let slot = lookup(s,db,id as u64);
@@ -294,13 +314,19 @@ fn validate_private(s: Store&, db: i64, bytes: const u8[:], id: u64, sequence: u
     var loader = Loader { file: d.file, budget: d.budget, polling: d.polling, native_status: d.native_status, native_error: d.native_error };
     return gs_page_cache::validate_fill(bytes,id,sequence,d.work,loader,poll_loader);
 }
-// RAM frames intentionally remain authenticated on every visit: integrity
-// consumers may damage/reseal their exposed bytes between calls. Reuse only the
-// header authenticated in this visit, never a frame-index keyed stale result.
+// Unscoped integrity and raw-format reads always authenticate RAM frames.
+// Only a serialized SQL scan can reuse a validated leaf via its view epoch.
 fn validate_tree(s: Store&, db: i64, bytes: const u8[:], h: const gs_page::Header&, kind: u32, owner: u64) -> i32 {
     let d .= s.databases[db];
     var loader = Loader { file: d.file, budget: d.budget, polling: d.polling, native_status: d.native_status, native_error: d.native_error };
     return gs_tree_page::validate_authenticated_metered(bytes,h,kind,owner,d.work,loader,poll_loader).status;
+}
+fn validate_private_tree(s: Store&, db: i64, bytes: const u8[:], id: u64, sequence: u64,
+    kind: u32, owner: u64) -> gs_page::DecodedHeader {
+    let decoded = validate_private(s,db,bytes,id,sequence);
+    if decoded.status != OK || kind == 0 { return decoded; }
+    let status = validate_tree(s,db,bytes,decoded.header,kind,owner);
+    return gs_page::DecodedHeader { status: status, header: decoded.header };
 }
 fn load_native<Poll>(loader: Loader&, id: u64, output: u8[:], meter: gs_work::Meter&) -> gs_page_cache::LoadResult {
     if id >= MAX_PAGES { return gs_page_cache::LoadResult { status: CORRUPT }; }
@@ -325,12 +351,8 @@ fn with_committed_tree<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u
         if s.databases[db].work.status != OK { return s.databases[db].work.status; }
         if slot < 0 || s.pages[slot].committed < 0 { return CORRUPT; }
         let bytes = s.frames[s.pages[slot].committed].bytes[..];
-        let decoded = validate_private(s,db,bytes,id,s.databases[db].committed_sequence);
+        let decoded = validate_private_tree(s,db,bytes,id,s.databases[db].committed_sequence,tree_kind,tree_owner);
         if decoded.status != OK { return decoded.status; }
-        if tree_kind != 0 {
-            let checked = validate_tree(s,db,bytes,decoded.header,tree_kind,tree_owner);
-            if checked != OK { return checked; }
-        }
         return Visit(context,bytes,decoded.header);
     }
     let d .= s.databases[db];
@@ -355,37 +377,69 @@ fn state(s: Store&, b: gs_memory::Broker&, db: i64) -> gs_format::StateResult {
     if s.databases[db].work.status != OK { return gs_format::StateResult { status: s.databases[db].work.status }; }
     if slot < 0 || s.pages[slot].overlay < 0 { return gs_format::StateResult { state: s.databases[db].committed_state }; }
     if !poll_operation(s,db) { return gs_format::StateResult { status: s.databases[db].work.status }; }
-    let bytes = s.frames[s.pages[slot].overlay].bytes[..];
+    let frame = s.pages[slot].overlay;
+    let d .= s.databases[db];
+    if d.overlay_state_frame == frame { return gs_format::StateResult { state: d.overlay_state }; }
+    let bytes = s.frames[frame].bytes[..];
     let count = gs_page::read_u64(bytes,88);
     if count > MAX_PAGES { return gs_format::StateResult { status: CORRUPT }; }
-    return gs_format::decode_state(bytes,count * 4096);
+    let decoded = gs_format::decode_state(bytes,count * 4096);
+    if decoded.status == OK {
+        d.overlay_state = decoded.state;
+        d.overlay_state_frame = frame;
+    }
+    return decoded;
 }
 // Visit receives only a scoped immutable page. It must not retain any bytes;
-// native pins are released even when Visit fails. No frame index escapes.
+// native pins are released even when Visit fails.
 fn with_page<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, scan: bool, context: C&) -> i32 {
     return with_tree_page(s,b,db,id,scan,context,0,0,Visit);
 }
-// A nonzero kind adds full tree validation before Visit. The native path may
-// reuse its immutable image's successful result; RAM never does across calls.
+// Non-scan callers do not carry private frame identity between visits.
 fn with_tree_page<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, scan: bool, context: C&,
     tree_kind: u32, tree_owner: u64) -> i32 {
+    var leaf = LeafView {};
+    return with_tree_page_view(s,b,db,id,scan,context,tree_kind,tree_owner,leaf,Visit);
+}
+
+// Only table scans with a serial SQL read lease enable this witness. It
+// carries no pointer or pin. Every supported write/rollback invalidates the
+// view before its changed page can be observed; raw integrity paths opt out.
+struct LeafView {
+    enabled: bool = false, db: i64 = -1, epoch: u64 = 0, frame: i64 = -1,
+    header: gs_page::Header = gs_page::Header {}
+}
+fn with_tree_page_view<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, scan: bool, context: C&,
+    tree_kind: u32, tree_owner: u64, leaf: LeafView&) -> i32 {
+    if !valid(s,db) { return MISUSE; }
+    let d .= s.databases[db];
+    let reuse = leaf.enabled && tree_kind == gs_page::TREE_TABLE && !d.native && !d.frozen && d.view_generation != MAX_U64;
+    if reuse && leaf.frame >= 0 && leaf.db == db && leaf.epoch == d.view_generation &&
+       leaf.header.page_id == id && leaf.header.owner_id == tree_owner {
+        if gs_memory::connection_index(b,d.owner) < 0 { return MISUSE; }
+        if !spend(s,db,1) { return d.work.status; }
+        return Visit(context,s.frames[leaf.frame].bytes[..],leaf.header);
+    }
     let st = state(s,b,db); if st.status != OK { return st.status; }
     if id >= st.state.page_count { return CORRUPT; }
     let slot = lookup(s,db,id);
     if s.databases[db].work.status != OK { return s.databases[db].work.status; }
-    let frame = if slot < 0 { -1 } else { s.pages[slot].overlay };
-    if frame >= 0 {
-        let bytes = s.frames[frame].bytes[..];
-        let decoded = validate_private(s,db,bytes,id,st.state.sequence);
-        if decoded.status != OK { return decoded.status; }
-        if tree_kind != 0 {
-            let checked = validate_tree(s,db,bytes,decoded.header,tree_kind,tree_owner);
-            if checked != OK { return checked; }
-        }
-        return Visit(context,bytes,decoded.header);
+    var frame = if slot < 0 { -1 } else { s.pages[slot].overlay };
+    var sequence = st.state.sequence;
+    if frame < 0 {
+        if id >= d.committed_count { return CORRUPT; }
+        if !reuse { return with_committed_tree(s,b,db,id,scan,context,tree_kind,tree_owner,Visit); }
+        if slot < 0 || s.pages[slot].committed < 0 { return CORRUPT; }
+        frame = s.pages[slot].committed; sequence = d.committed_sequence;
     }
-    if id >= s.databases[db].committed_count { return CORRUPT; }
-    return with_committed_tree(s,b,db,id,scan,context,tree_kind,tree_owner,Visit);
+    let bytes = s.frames[frame].bytes[..];
+    let decoded = validate_private_tree(s,db,bytes,id,sequence,tree_kind,tree_owner);
+    if decoded.status != OK { return decoded.status; }
+    let status = Visit(context,bytes,decoded.header);
+    if reuse && status == OK && decoded.header.type_id == gs_page::LEAF {
+        leaf = LeafView { true,db,d.view_generation,frame,decoded.header };
+    }
+    return status;
 }
 fn read(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, output: u8[:], scan: bool = false) -> i32 {
     if output.len != 4096 { return MISUSE; }
@@ -424,6 +478,7 @@ fn writable(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, fresh: bool) -> 
     if d.view_generation == MAX_U64 { return Result { status: LIMIT }; }
     let entry = ensure_page(s,b,db,id); if entry.status != OK { return entry; }
     let slot = entry.index; let old = s.pages[slot].overlay;
+    if id == 1 { d.overlay_state_frame = -1; }
     if old >= 0 && s.frames[old].epoch == d.epoch {
         invalidate_view(s,db);
         if fresh { for &byte in s.frames[old].bytes { byte = 0; } }
@@ -461,7 +516,12 @@ fn put_state(s: Store&, b: gs_memory::Broker&, db: i64, st: const gs_format::Sta
     if !gs_format::valid_state(st) { return CORRUPT; }
     let frame = writable(s,b,db,1,false);
     if frame.status != OK { return frame.status; }
-    return gs_format::encode_state(s.frames[frame.index].bytes, st);
+    let encoded = gs_format::encode_state(s.frames[frame.index].bytes,st);
+    if encoded == OK {
+        s.databases[db].overlay_state = st;
+        s.databases[db].overlay_state_frame = frame.index;
+    }
+    return encoded;
 }
 fn undo_to(s: Store&, db: i64, mark: i64) {
     while s.databases[db].undo != mark {
@@ -734,7 +794,6 @@ fn freeze(s: Store&, b: gs_memory::Broker&, db: i64) -> i32 {
     var st = decoded.state; st.sequence += 1;
     let written = put_state(s,b,db,st);
     if written != OK { rollback_statement(s,b,db); return written; }
-    s.databases[db].frozen_state = st;
     s.databases[db].statement = false;
     var slot = s.databases[db].dirty_head; var sealed: i32 = OK;
     while slot >= 0 {
@@ -806,7 +865,7 @@ fn clear_native_directory(s: Store&, db: i64) {
 }
 fn publish_images(s: Store&, b: gs_memory::Broker&, db: i64, durable: bool) -> i32 {
     if !valid(s,db) || !s.databases[db].frozen || (s.databases[db].native && !durable) { return MISUSE; }
-    let final .= s.databases[db].frozen_state;
+    let final .= s.databases[db].overlay_state;
     remove_marks(s,db,-1); discard_history(s,db); invalidate_view(s,db);
     var slot = s.databases[db].dirty_head;
     while slot >= 0 {
@@ -826,6 +885,7 @@ fn publish_images(s: Store&, b: gs_memory::Broker&, db: i64, durable: bool) -> i
     s.databases[db].committed_count = final.page_count;
     s.databases[db].committed_sequence = final.sequence;
     s.databases[db].committed_state = final;
+    s.databases[db].overlay_state_frame = -1;
     if s.databases[db].native { clear_native_directory(s,db); }
     s.databases[db].active = false; s.databases[db].statement = false; s.databases[db].frozen = false;
     return OK;
@@ -968,6 +1028,7 @@ fn attach_validated_native<A>(s: Store&, b: gs_memory::Broker&, owner: gs_memory
     d.file = file; d.readonly = readonly; d.dirty_limit = dirty_limit;
     d.committed_count = decoded.state.page_count; d.committed_sequence = decoded.state.sequence;
     d.committed_state = decoded.state;
+    d.overlay_state_frame = -1;
     d.key0 = key0; d.key1 = key1; d.budget = io;
     d.work = work; d.epoch = 0; d.polling = polling;
     d.cleanup_pending = cleanup_pending;
@@ -1038,7 +1099,7 @@ fn commit_native<A>(s: Store&, b: gs_memory::Broker&, db: i64, adapter: A&, cont
         var failed = gs_recovery::Result { status: status, native_status: d.native_status, error: d.native_error };
         abandon_unpublished(s,b,db,context,failed); return failed;
     }
-    let final_bytes = d.frozen_state.page_count * 4096;
+    let final_bytes = d.overlay_state.page_count * 4096;
     // Invalidate just the changed pages before durable I/O. Frozen-source
     // callbacks never load clean pages, so publication cannot leave stale hits.
     let cache = gs_page_cache::view(s.cache_index[d.cache]); var slot = d.dirty_head;

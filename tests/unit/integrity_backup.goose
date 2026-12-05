@@ -6,7 +6,7 @@ import integrity_fixture from "../fixtures";
 
 fn verify(pager: gs_pager::Store&, broker: gs_memory::Broker&, adapter: gs_budget_io::Adapter&, file: u64,
     manifest: const gs_backup::Manifest&, cache_identity: u64, programs: gs_schema_program::Pool&,
-    accounting: gs_schema_program::Accounting&, external: gs_integrity_ownership::External) -> gs_integrity::Result {
+    accounting: gs_schema_program::Accounting&, external: gs_query_sort::Workspace) -> gs_integrity::Result {
     var physical_lease = gs_host::Lease {}; var logical_lease = gs_host::Lease {};
     assert(gs_host::admit(broker,external.owner,gs_memory::METADATA,4194304,physical_lease).status == 0);
     assert(gs_host::admit(broker,external.owner,gs_memory::METADATA,4194304,logical_lease).status == 0);
@@ -30,7 +30,7 @@ fn verify(pager: gs_pager::Store&, broker: gs_memory::Broker&, adapter: gs_budge
             arena: arena, key: key, previous_key: previous_key, key_decode: key_decode, include_bytes: include_bytes };
         var defaults: gs_value::Value[8] = [gs_value::Value {};8]; var row: gs_value::Value[8] = [gs_value::Value {};8];
         var registers: gs_value::Value[64] = [gs_value::Value {};64]; var terms: gs_key::Term[32] = [gs_key::Term { value: gs_value::Value {} };32];
-        var included: gs_value::Value[8] = [gs_value::Value {};8]; var json = gs_json::JsonWorkspace {};
+        var included: gs_value::Value[8] = [gs_value::Value {};8]; let json: gs_json::Budget? = null;
         var comparison = gs_integrity_logical::Comparison {}; var meter = gs_work::unlimited(); var context = gs_work::Pure {};
         var polling = gs_polling::Native {}; var attachment = gs_integrity_backup::Attachment {};
         result = gs_integrity_backup::verify(pager,broker,external.owner,adapter,file,manifest,
@@ -64,7 +64,7 @@ fn main() {
         var temporary_lease = gs_temporary::allocate_run(temporary_pool,temporary_accounting,broker,owner); assert(temporary_lease.status == 0);
         let run: gs_temporary::Run& = temporary_pool.runs[temporary_lease.handle.index];
         var quota = gs_temporary::Quota {}; assert(gs_temporary::init_quota(broker,owner,quota,3805,0) == 0);
-        let external = gs_integrity_ownership::External { slab: slab, tracker: tracker, run: run, quota: quota, rows: rows, sorter: sorter,
+        let external = gs_query_sort::Workspace { slab: slab, tracker: tracker, run: run, quota: quota, rows: rows, sorter: sorter,
             io: io, owner: owner, runtime: 3806, invocation: 1, options: gs_query_sort::Options { memory_bytes: 262144, hard_row_bytes: 4096 } };
         let image = gs_integrity_fixture::create(source,broker,owner,160);
         let state = gs_pager::state(source,broker,image.db); assert(state.status == 0);
@@ -85,6 +85,26 @@ fn main() {
         assert(clean.status == 0 && clean.rows_checked == 160 && clean.index_entries == 80);
         var wrong = manifest; wrong.source_sequence += 1;
         assert(verify(checker,broker,adapter,file.handle,wrong,3811,programs,program_accounting,external).status == gs_page::CORRUPT);
+        let catalog = gs_catalog::tree(source,broker,image.db); assert(catalog.status == 0);
+        let first_catalog = gs_btree::edge(source,broker,catalog.tree,false); assert(first_catalog.status == 0);
+        let leaf = first_catalog.cursor.leaf;
+        assert(gs_pager::read(source,broker,image.db,leaf,page) == 0);
+        let slot = gs_tree_page::slot_at(page,first_catalog.cursor.position);
+        assert(slot.status == 0);
+        let header = gs_btree::probe_header(catalog.tree);
+        let cell = gs_tree_page::decode_cell(page[slot.offset..slot.offset + slot.length],header);
+        assert(cell.status == 0 && cell.numeric_key == 16 && cell.logical_length == cell.payload_length);
+        let start = slot.offset + cell.payload_offset;
+        let record = gs_catalog::decode(page[start..start + cell.payload_length]); assert(record.status == 0);
+        let sql = gs_catalog::field(record,4);
+        assert(sql.offset >= 0 && page[start + sql.offset] == 'C');
+        page[start + sql.offset] = '$'; gs_page::seal_page(page);
+        let changed = adapter.write(file.handle,page,leaf * 4096); assert(changed.status == 0 && changed.bytes == 4096);
+        let invalid = verify(checker,broker,adapter,file.handle,manifest,3813,programs,program_accounting,external);
+        assert(invalid.status == gs_page::CORRUPT && invalid.finding.code == gs_integrity::CATALOG &&
+            invalid.finding.object_id == 16 && invalid.rows_checked == 0);
+        assert(gs_pager::read(source,broker,image.db,leaf,page) == 0);
+        let restored = adapter.write(file.handle,page,leaf * 4096); assert(restored.status == 0 && restored.bytes == 4096);
         let first = gs_btree::edge(source,broker,image.index,false); assert(first.status == 0);
         assert(gs_pager::read(source,broker,image.db,first.cursor.leaf,page) == 0);
         let first_cell = gs_tree_page::slot_at(page,0); gs_page::write_u64(page,first_cell.offset + 4,9999); gs_page::seal_page(page);

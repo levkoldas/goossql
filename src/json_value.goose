@@ -42,7 +42,7 @@ fn json_value_decimal_metered<Ctx,Poll>(source: const u8[:], pointer: const u8[:
     if !goossql::decimal_type_valid(precision,scale) { return gs_value::ValueResult { status: 1004 }; }
     let descriptor = gs_value::Type { tag: gs_value::DECIMAL, precision: precision as u8, scale: scale as u8 };
     let result = gs_json::json_number_token_metered(source,pointer,workspace,limits,document_is_null,pointer_is_null,meter,context,Poll);
-    if result.status != 0 { return gs_value::ValueResult { status: result.status }; }
+    if result.status != 0 { return gs_value::ValueResult { status: result.status, subcode: result.subcode as u32 }; }
     if result.is_null { return gs_value::ValueResult { value: gs_value::Value { descriptor: descriptor } }; }
     let converted = decimal_number_metered(source,result.number,precision,scale,meter,context,Poll);
     if converted.status != 0 { return gs_value::ValueResult { status: converted.status }; }
@@ -55,7 +55,7 @@ fn json_value_double_metered<Ctx,Poll>(source: const u8[:], pointer: const u8[:]
                      pointer_is_null: bool, meter: gs_work::Meter&, context: Ctx&) -> gs_value::ValueResult {
     let descriptor = gs_value::Type { tag: gs_value::DOUBLE };
     let result = gs_json::json_number_token_metered(source,pointer,workspace,limits,document_is_null,pointer_is_null,meter,context,Poll);
-    if result.status != 0 { return gs_value::ValueResult { status: result.status }; }
+    if result.status != 0 { return gs_value::ValueResult { status: result.status, subcode: result.subcode as u32 }; }
     if result.is_null { return gs_value::ValueResult { value: gs_value::Value { descriptor: descriptor } }; }
     let real, valid = gs_cast::parse_double_metered(source[result.start..result.end],meter,context,Poll);
     if meter.status != 0 { return gs_value::ValueResult { status: meter.status }; }

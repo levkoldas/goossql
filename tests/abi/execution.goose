@@ -42,7 +42,7 @@ fn main() {
     var registers: gs_value::Value[3] = [gs_value::Value {};3];
     var defined: bool[3] = [false;3];
     var arena: u8[0] = [];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     let clock = gs_builtin::StatementClock {};
     var meter = gs_work::Meter { remaining: 100000000000 };
     var context = gs_polling::Native { token: token, generation: generation };

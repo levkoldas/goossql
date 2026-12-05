@@ -5,6 +5,7 @@ import .calendar;
 import .unicode;
 import .bytes;
 import .work;
+import .error;
 import std;
 namespace gs_builtin;
 
@@ -161,6 +162,7 @@ fn decimal_div_metered<Ctx,Poll>(a: gs_value::Value, b: gs_value::Value, scale: 
     if scale < 0 || scale > 18 { return gs_value::ValueResult { status: TYPE }; }
     let result_type = gs_value::Type { tag: gs_value::DECIMAL, precision: 18, scale: scale as u8 };
     if a.is_null || b.is_null { return null_result(result_type); }
+    if b.integer == 0 { return gs_value::ValueResult { status: RANGE, subcode: gs_error::DIVIDE_BY_ZERO }; }
     return decimal_result(goossql::decimal_div(as_decimal(a),as_decimal(b),scale));
 }
 fn length(value: gs_value::Value) -> gs_value::ValueResult {

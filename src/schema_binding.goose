@@ -86,7 +86,7 @@ fn parse_metered<C,Poll>(sql: const u8[:], ast: gs_parser::Ast&, options: gs_que
     var limits = options.parse;
     if limits.metadata_bytes > lease.capacity { limits.metadata_bytes = lease.capacity; }
     let parsed = gs_parser::parse_metered(sql,ast,limits,meter,context,Poll);
-    return gs_binder::Diagnostic { status: parsed.status, start: parsed.start, end: parsed.end };
+    return gs_binder::Diagnostic { status: parsed.status, start: parsed.start, end: parsed.end, subcode: parsed.subcode };
 }
 
 // Copy admitted syntax, not source text: stable node IDs/child paths are kept

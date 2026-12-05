@@ -1,7 +1,7 @@
 builtin.01=ABS;arity=1;numeric->same;checked;revision=1
 builtin.02=SIGN;arity=1;numeric->BIGINT;revision=1
 builtin.03=ROUND;arity=1;DECIMAL->DECIMAL(18,immediate);immediate=scale:0..18;half-even;revision=1
-builtin.04=DECIMAL_DIV;arity=2;DECIMAL,DECIMAL->DECIMAL(18,immediate);immediate=scale:0..18;half-even;revision=1
+builtin.04=DECIMAL_DIV;arity=2;DECIMAL,DECIMAL->DECIMAL(18,immediate);immediate=scale:0..18;half-even;zero-divisor-RANGE.DIVIDE_BY_ZERO:subcode=2;revision=1
 builtin.05=LENGTH;arity=1;TEXT|BLOB->BIGINT;unicode-scalars|bytes;revision=1
 builtin.06=OCTET_LENGTH;arity=1;TEXT|BLOB->BIGINT;bytes;revision=1
 builtin.07=SUBSTRING;arity=2|3;TEXT|BLOB,BIGINT[,BIGINT]->same;one-based;unicode-scalars|bytes;revision=1
@@ -131,8 +131,8 @@ key.variable=TEXT|BLOB:raw-bytes;00->00ff;terminator=0000
 operator.05=ADD;binary;typed-checked-arithmetic
 operator.06=SUBTRACT;binary;typed-checked-arithmetic
 operator.07=MULTIPLY;binary;typed-checked-arithmetic
-operator.08=DIVIDE;binary;BIGINT-truncate-toward-zero;DECIMAL-division-needs-explicit-scale-function;zero-divisor-RANGE
-operator.09=REMAINDER;binary;BIGINT-only;sign-of-dividend;zero-divisor-RANGE
+operator.08=DIVIDE;binary;BIGINT-truncate-toward-zero;DECIMAL-division-needs-explicit-scale-function;zero-divisor-RANGE.DIVIDE_BY_ZERO:subcode=2
+operator.09=REMAINDER;binary;BIGINT-only;sign-of-dividend;zero-divisor-RANGE.DIVIDE_BY_ZERO:subcode=2
 operator.10=NEGATE;unary;typed-checked-arithmetic
 operator.11=EQUAL;binary;identical-types;NULL-unknown
 operator.12=NOT_EQUAL;binary;identical-types;NULL-unknown

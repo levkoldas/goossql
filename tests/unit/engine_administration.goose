@@ -100,7 +100,7 @@ fn analysis(connection: gs_runtime::Handle) {
     assert(c.session.schema_epoch == epoch); commit(h);
     var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
     let schema = gs_catalog::view(c.cache);
-    let stored = gs_explain::statistics(schema,gs_engine_runtime::statements.contexts[h.index].administration_target,meter,pure,gs_work::uninterrupted);
+    let stored = gs_query_catalog::table_statistics(schema,gs_engine_runtime::statements.contexts[h.index].administration_target,meter,pure,gs_work::uninterrupted);
     assert(stored.status == 0 && stored.summary.total_rows == 3 && stored.summary.sampled_rows == 2 && stored.summary.seed == 1999 && !stored.summary.stale);
     let row = report(explanation); assert(row.values.len == 1 && row.values[0].descriptor.tag == gs_value::TEXT);
     assert(contains(row.values[0].bytes,"statistics_absent") && contains(row.values[0].bytes,"\"executed\":false"));
@@ -234,7 +234,7 @@ fn all_tables(connection: gs_runtime::Handle) {
     commit(h); assert(c.session.schema_epoch == epoch);
     var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
     let schema = gs_catalog::view(c.cache);
-    let statistics = gs_explain::statistics(schema,empty,meter,pure,gs_work::uninterrupted);
+    let statistics = gs_query_catalog::table_statistics(schema,empty,meter,pure,gs_work::uninterrupted);
     assert(statistics.status == 0 && !statistics.summary.absent && statistics.summary.total_rows == 0 &&
         statistics.summary.sampled_rows == 0 && statistics.summary.leaf_pages == 1 && statistics.summary.logical_bytes == 0);
     destroy(h);

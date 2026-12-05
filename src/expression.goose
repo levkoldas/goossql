@@ -7,6 +7,7 @@ import .bytes;
 import .json_value;
 import .equivalence;
 import .work;
+import .error;
 namespace gs_expression;
 
 // Typed register interpreter: PDF §§10,11,20. SQL truth tables:
@@ -117,18 +118,19 @@ struct Result {
     value: gs_value::Value = gs_value::Value {},
     pc: i64 = -1,
     instructions: u64 = 0,
-    bytes_used: i64 = 0
+    bytes_used: i64 = 0,
+    subcode: u32 = 0
 }
 // Recursive callers keep values in their outer register pool and receive only
 // completion metadata. Ordinary scalar callers materialize the borrowed result.
 struct Completion {
     status: i32 = 0, value_register: i64 = -1, pc: i64 = -1,
-    instructions: u64 = 0, bytes_used: i64 = 0
+    instructions: u64 = 0, bytes_used: i64 = 0, subcode: u32 = 0
 }
 fn materialize(completed: Completion, registers: const gs_value::Value[:]) -> Result {
     return Result { status: completed.status,
         value: if completed.status == 0 { registers[completed.value_register] } else { gs_value::Value {} },
-        pc: completed.pc, instructions: completed.instructions, bytes_used: completed.bytes_used };
+        pc: completed.pc, instructions: completed.instructions, bytes_used: completed.bytes_used, subcode: completed.subcode };
 }
 // A deferred input is resolved only when control flow reaches LOAD_COLUMN.
 // The resolver may borrow immutable storage valid for the entire invocation,
@@ -303,9 +305,12 @@ fn validate_program<C,F>(program: Program, meter: gs_work::Meter&, context: C&) 
 fn arithmetic(op: Instruction, a: gs_value::Value, b: gs_value::Value) -> gs_value::ValueResult {
     var result = gs_value::Value { descriptor: op.descriptor };
     if a.is_null || (op.opcode != NEGATE && b.is_null) { return gs_value::ValueResult { value: result }; }
+    if op.opcode == DIVIDE || op.opcode == REMAINDER {
+        let zero = if b.descriptor.tag == gs_value::DOUBLE { b.real == 0.0 } else { b.integer == 0 };
+        if zero { return gs_value::ValueResult { status: RANGE, subcode: gs_error::DIVIDE_BY_ZERO }; }
+    }
     result.is_null = false;
     if a.descriptor.tag == gs_value::DOUBLE {
-        if (op.opcode == DIVIDE || op.opcode == REMAINDER) && b.real == 0.0 { return gs_value::ValueResult { status: RANGE }; }
         result.real = if op.opcode == ADD { a.real + b.real } else if op.opcode == SUBTRACT { a.real - b.real }
             else if op.opcode == MULTIPLY { a.real * b.real } else if op.opcode == DIVIDE { a.real / b.real }
             else if op.opcode == REMAINDER { a.real % b.real } else { -a.real };
@@ -350,7 +355,7 @@ fn predicate<C,F>(opcode: u16, a: gs_value::Value, b: gs_value::Value,
     return gs_value::ValueResult { value: result };
 }
 fn call<C,F>(op: Instruction, a: gs_value::Value, b: gs_value::Value, c: gs_value::Value,
-        output: u8[:], meter: gs_work::Meter&, context: C&, json_workspace: gs_json::JsonWorkspace&,
+        output: u8[:], meter: gs_work::Meter&, context: C&, json_workspace: gs_json::Budget?,
         clock: const gs_builtin::StatementClock&) -> gs_value::ValueResult {
     let id = op.function_id;
     if id >= FN_JSON_VALID && id <= FN_JSON_VALUE_BOOLEAN {
@@ -386,10 +391,16 @@ fn call<C,F>(op: Instruction, a: gs_value::Value, b: gs_value::Value, c: gs_valu
     }
     return gs_value::ValueResult { status: MISUSE };
 }
-// A decoded JSON string is copied exactly once into the VM lifetime arena:
-// the reusable JSON workspace is reset by the next JSON invocation.
+// A decoded JSON string is copied once into the VM arena. Other text either
+// borrows the original document or is static, so no result owns scratch bytes.
 fn json_call<C,F>(op: Instruction, a: gs_value::Value, b: gs_value::Value, output: u8[:],
-             meter: gs_work::Meter&, context: C&, workspace: gs_json::JsonWorkspace&) -> gs_value::ValueResult {
+             meter: gs_work::Meter&, context: C&, budget: gs_json::Budget?) -> gs_value::ValueResult {
+    defer gs_json::release(budget);
+    return evaluate_json(op,a,b,output,meter,context,budget,F);
+}
+fn evaluate_json<C,F>(op: Instruction, a: gs_value::Value, b: gs_value::Value, output: u8[:],
+             meter: gs_work::Meter&, context: C&, budget: gs_json::Budget?) -> gs_value::ValueResult {
+    var workspace = gs_json::JsonWorkspace { budget: budget };
     let limits = gs_json::JsonLimits {};
     let id = op.function_id;
     let document = a.bytes;
@@ -411,6 +422,7 @@ fn json_call<C,F>(op: Instruction, a: gs_value::Value, b: gs_value::Value, outpu
             else if id == FN_JSON_VALUE_BOOLEAN { gs_json::json_value_boolean_metered(document,pointer,workspace,limits,document_is_null,pointer_is_null,meter,context,F) }
             else { gs_json::json_query_metered(document,pointer,workspace,limits,document_is_null,pointer_is_null,meter,context,F) };
         converted.status = selected.status;
+        converted.subcode = selected.subcode as u32;
         converted.value = gs_value::Value { descriptor: op.descriptor, is_null: selected.is_null };
         if selected.status == 0 && !selected.is_null {
             if id == FN_JSON_VALID || id == FN_JSON_EXISTS || id == FN_JSON_VALUE_BOOLEAN {
@@ -455,7 +467,7 @@ fn validate_inputs<C,F>(values: const gs_value::Value[:], arena: u8[:], meter: g
 // cancellation never relies on sampled token fields or payload precharging.
 fn execute(program: Program, columns: const gs_value::Value[:], parameters: const gs_value::Value[:],
            registers: gs_value::Value[:], defined: bool[:], arena: u8[:], execution: Execution&,
-           cancellation: const Cancellation&, json_workspace: gs_json::JsonWorkspace&,
+           cancellation: const Cancellation&, json_workspace: gs_json::Budget?,
            clock: const gs_builtin::StatementClock&) -> Result {
     if cancellation.requested || cancellation.generation != execution.generation { return Result { status: CANCELLED }; }
     var meter = gs_work::Meter { remaining: execution.remaining, interval: execution.poll_interval };
@@ -466,12 +478,12 @@ fn execute(program: Program, columns: const gs_value::Value[:], parameters: cons
 }
 fn execute_metered<C,F>(program: Program, columns: const gs_value::Value[:], parameters: const gs_value::Value[:],
            registers: gs_value::Value[:], defined: bool[:], arena: u8[:], meter: gs_work::Meter&,
-           context: C&, json_workspace: gs_json::JsonWorkspace&,
+           context: C&, json_workspace: gs_json::Budget?,
            clock: const gs_builtin::StatementClock&) -> Result {
     var source = gs_work::Pure {};
     let completed = execute_inputs_metered(program.instructions,program.register_types,program.constants,
         program.column_types,program.parameter_types,columns,parameters,registers,defined,arena,meter,context,
-        source,false,json_workspace,clock,F,direct_input,stable_registers);
+        source,false,true,json_workspace,clock,F,direct_input,stable_registers);
     return materialize(completed,registers);
 }
 // Relational operands (including correlated scalar subqueries and host calls)
@@ -481,7 +493,7 @@ fn execute_metered<C,F>(program: Program, columns: const gs_value::Value[:], par
 // Read(source,columns,index,arena_tail,meter,context,Poll) -> InputResult.
 fn execute_resolved_metered<C,F,S,Read>(program: Program, parameters: const gs_value::Value[:],
            registers: gs_value::Value[:], defined: bool[:], arena: u8[:], meter: gs_work::Meter&,
-           context: C&, source: S&, json_workspace: gs_json::JsonWorkspace&,
+           context: C&, source: S&, json_workspace: gs_json::Budget?,
            clock: const gs_builtin::StatementClock&) -> Result {
     let completed = execute_resolved_into_metered(program.instructions,program.register_types,program.constants,
         program.column_types,program.parameter_types,parameters,registers,defined,arena,meter,context,
@@ -496,13 +508,13 @@ fn execute_resolved_into_metered<C,F,S,Read,Refresh>(instructions: const Instruc
            column_types: const gs_value::Type[:], parameter_types: const gs_value::Type[:],
            parameters: const gs_value::Value[:],
            registers: gs_value::Value[:], defined: bool[:], arena: u8[:], meter: gs_work::Meter&,
-           context: C&, source: S&, json_workspace: gs_json::JsonWorkspace&,
-           clock: const gs_builtin::StatementClock&) -> Completion {
+           context: C&, source: S&, json_workspace: gs_json::Budget?,
+           clock: const gs_builtin::StatementClock&, validate_static: bool = true) -> Completion {
     // Empty columns borrow the caller's register owner, not a younger local
     // zero-array. Both resolver branches therefore preserve valid VM origins.
     return execute_inputs_metered(instructions,register_types,constants,column_types,parameter_types,
         registers[..0],parameters,registers,defined,arena,meter,context,
-        source,true,json_workspace,clock,F,Read,Refresh);
+        source,true,validate_static,json_workspace,clock,F,Read,Refresh);
 }
 // Keep register writes outside the input resolver's recursive call cycle.
 // Resolvers may run nested queries; borrowed operands are passed down here,
@@ -529,7 +541,7 @@ fn accept_input<C,F>(op: Instruction, input: InputResult, available: i64, deferr
 }
 fn execute_instruction<C,F>(op: Instruction, constants: const gs_value::Value[:], parameters: const gs_value::Value[:],
         registers: gs_value::Value[:], defined: bool[:], arena: u8[:],
-        meter: gs_work::Meter&, context: C&, json_workspace: gs_json::JsonWorkspace&,
+        meter: gs_work::Meter&, context: C&, json_workspace: gs_json::Budget?,
         clock: const gs_builtin::StatementClock&) -> Result {
     // Store each typed result at its producing boundary. Accumulating all
     // opcode results in one mutable holder needlessly merges borrowed origins.
@@ -546,7 +558,8 @@ fn execute_instruction<C,F>(op: Instruction, constants: const gs_value::Value[:]
     }
     if op.opcode >= ADD && op.opcode <= NEGATE {
         let b .= registers[if op.opcode == NEGATE { 0 } else { op.b }];
-        return Result { status: store_instruction(op,arithmetic(op,a,b),registers,defined) };
+        let value = arithmetic(op,a,b);
+        return Result { status: store_instruction(op,value,registers,defined), subcode: value.subcode };
     }
     if op.opcode >= EQUAL && op.opcode <= BOOLEAN_OR {
         let b .= registers[if argc >= 2 { op.b } else { 0 }];
@@ -558,7 +571,7 @@ fn execute_instruction<C,F>(op: Instruction, constants: const gs_value::Value[:]
             converted.required
         } else { 0 };
         return Result { status: store_instruction(op,gs_value::ValueResult { converted.status,converted.value },registers,defined),
-            bytes_used: used };
+            bytes_used: used, subcode: converted.subcode };
     }
     if op.opcode == CALL {
         let b .= registers[if argc >= 2 { op.b } else { 0 }];
@@ -567,7 +580,7 @@ fn execute_instruction<C,F>(op: Instruction, constants: const gs_value::Value[:]
         let id = op.function_id;
         let used = if value.status == 0 && !value.value.is_null && (id == FN_LOWER || id == FN_UPPER || id == FN_REPLACE ||
             id == FN_CONCAT || id == FN_HEX || id == FN_UNHEX || id == FN_JSON_VALUE_TEXT) { value.value.bytes.len } else { 0 };
-        return Result { status: store_instruction(op,value,registers,defined), bytes_used: used };
+        return Result { status: store_instruction(op,value,registers,defined), bytes_used: used, subcode: value.subcode };
     }
     return Result { status: MISUSE };
 }
@@ -576,27 +589,32 @@ fn execute_inputs_metered<C,F,S,Read,Refresh>(instructions: const Instruction[:]
            column_types: const gs_value::Type[:], parameter_types: const gs_value::Type[:],
            columns: const gs_value::Value[:], parameters: const gs_value::Value[:],
            initial_registers: gs_value::Value[:], initial_defined: bool[:],
-           arena: u8[:], meter: gs_work::Meter&, context: C&, source: S&, deferred: bool,
-           json_workspace: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&) -> Completion {
+           arena: u8[:], meter: gs_work::Meter&, context: C&, source: S&, deferred: bool, validate_static: bool,
+           json_workspace: gs_json::Budget?, clock: const gs_builtin::StatementClock&) -> Completion {
     var registers = initial_registers; var defined = initial_defined;
     if !gs_work::poll(meter,context,F) { return Completion { status: meter.status }; }
     if registers.len != register_types.len ||
        defined.len != registers.len || (!deferred && columns.len != column_types.len) || parameters.len != parameter_types.len ||
        arena.len > gs_value::MAX_ROW_BYTES { return Completion { status: MISUSE }; }
-    var status = validate_program(Program { instructions: instructions, register_types: register_types,
-        constants: constants, column_types: column_types, parameter_types: parameter_types },meter,context,F);
-    if status != 0 { return Completion { status: status }; }
-    status = validate_inputs(constants,arena,meter,context,F);
-    if status != 0 { return Completion { status: status }; }
+    // The relational cursor may have checked its pinned, immutable program and
+    // literals already. Parameters, scratch shape and reached results are still
+    // checked across every call, including on nested evaluation.
+    if validate_static {
+        var status = validate_program(Program { instructions: instructions, register_types: register_types,
+            constants: constants, column_types: column_types, parameter_types: parameter_types },meter,context,F);
+        if status != 0 { return Completion { status: status }; }
+        status = validate_inputs(constants,arena,meter,context,F);
+        if status != 0 { return Completion { status: status }; }
+    }
     if !deferred {
-        status = validate_inputs(columns,arena,meter,context,F);
+        let status = validate_inputs(columns,arena,meter,context,F);
         if status != 0 { return Completion { status: status }; }
         for i in columns.len {
             if !gs_work::spend(meter,context,1,F) { return Completion { status: meter.status }; }
             if !same(columns[i].descriptor,column_types[i]) { return Completion { status: TYPE }; }
         }
     }
-    status = validate_inputs(parameters,arena,meter,context,F);
+    let status = validate_inputs(parameters,arena,meter,context,F);
     if status != 0 { return Completion { status: status }; }
     for i in parameters.len {
         if !gs_work::spend(meter,context,1,F) { return Completion { status: meter.status }; }
@@ -638,7 +656,7 @@ fn execute_inputs_metered<C,F,S,Read,Refresh>(instructions: const Instruction[:]
                 meter,context,json_workspace,clock,F)
         };
         result.bytes_used += executed.bytes_used;
-        if executed.status != 0 { result.status = executed.status; return result; }
+        if executed.status != 0 { result.status = executed.status; result.subcode = executed.subcode; return result; }
         result.pc += 1;
     }
 }

@@ -50,6 +50,17 @@ fn exact_population() {
         let reopened = gs_statistics::stored_column(stored,7,meter,context,gs_work::uninterrupted);
         assert(reopened.status == 0 && reopened.column.sample_singletons_nonnull == 2 && reopened.column.estimated_distinct_nonnull == 3.0);
         assert(reopened.column.minimum.integer == 1 && reopened.column.maximum.integer == 3 && reopened.column.histogram_count == 2);
+        var estimate_work: u64 = 4096;
+        let overlap = gs_statistics::join_overlap(reopened,reopened,6,6,3.0,3.0,estimate_work,meter,context,gs_work::uninterrupted);
+        // Key 3 contributes 9 pairs, key 1 contributes 1, and the tail
+        // contains one independent distinct value of weight 1. NULL is out.
+        assert(overlap.status == 0 && overlap.ready && overlap.selectivity == 11.0 / 36.0);
+        var too_little: u64 = 1; let before = meter.remaining;
+        let deferred = gs_statistics::join_overlap(reopened,reopened,6,6,3.0,3.0,too_little,meter,context,gs_work::uninterrupted);
+        assert(deferred.status == 0 && !deferred.ready && meter.status == 0 && meter.remaining == before - 1 && too_little == 0);
+        var interrupted = Interrupt {}; var yield_now = gs_work::unlimited();
+        let stopped = gs_statistics::join_overlap(reopened,reopened,6,6,3.0,3.0,estimate_work,yield_now,interrupted,stop);
+        assert(stopped.status == gs_work::CANCELLED && !stopped.ready && yield_now.status == gs_work::CANCELLED && interrupted.calls == 1);
         let prefix1 = gs_statistics::stored_prefix(stored,30,1,meter,context,gs_work::uninterrupted);
         let prefix2 = gs_statistics::stored_prefix(stored,30,2,meter,context,gs_work::uninterrupted);
         assert(prefix1.status == 0 && prefix1.prefix.sample_distinct == 4 && prefix1.prefix.sample_singletons == 3 && prefix1.prefix.sample_null_tuples == 1);

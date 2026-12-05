@@ -183,22 +183,27 @@ fn prefix_metered<A,O,C,Read,PeerAt,Emit,Poll>(accessor: A&, output: O&, rows: i
         return 0;
     }
     var row: i64 = 0;
+    var added_through: i64 = 0;
     var previous_dense: i64 = 0;
     while row < rows {
         if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
         var end = row + 1;
-        if frame.mode == RANGE_PEERS {
+        if frame.mode == ROWS {
+            end = endpoint(frame.end,row,rows,true);
+        } else {
             let peer = PeerAt(accessor,row,meter,context,Poll);
             if peer.status != 0 { return peer.status; }
             if !peer_valid(peer,row,rows) || peer.start != row || peer.dense != previous_dense + 1 { return MISUSE; }
             previous_dense = peer.dense; end = peer.end;
         }
         if end > limits.max_frame_rows { return LIMIT; }
-        let added = add_rows(accessor,state,row,end,storage,meter,context,Read,Poll);
+        let added = add_rows(accessor,state,added_through,end,storage,meter,context,Read,Poll);
         if added != 0 { return added; }
+        added_through = end;
         let result = gs_aggregate::finish_metered(state,storage,meter,context,Poll);
         if result.status != 0 { return result.status; }
-        while row < end {
+        let emit_end = if frame.mode == ROWS { row + 1 } else { end };
+        while row < emit_end {
             if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
             let status = Emit(output,row,result.value,meter,context,Poll);
             if status != 0 { return status; }
@@ -325,8 +330,7 @@ fn aggregate_metered<A,O,C,Read,PeerAt,Emit,Poll>(accessor: A&, output: O&, rows
     if frame_status != 0 { return frame_status; }
     let initialized = gs_aggregate::initialize(kind,input);
     if initialized.status != 0 { return initialized.status; }
-    if frame.mode == WHOLE || frame.mode == RANGE_PEERS ||
-       (frame.start.kind == UNBOUNDED_PRECEDING && (frame.end.kind == CURRENT || frame.end.kind == UNBOUNDED_FOLLOWING)) {
+    if frame.mode != ROWS || frame.start.kind == UNBOUNDED_PRECEDING {
         return prefix_metered(accessor,output,rows,kind,input,frame,storage,limits,meter,context,Read,PeerAt,Emit,Poll);
     }
     if kind == gs_aggregate::MIN || kind == gs_aggregate::MAX {

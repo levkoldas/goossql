@@ -25,7 +25,7 @@ fn expression(output: u8[:], id: u64, negate: bool) -> i64 {
 fn table_record(output: u8[:], root: u64, count: u64) -> i64 {
     var fields: gs_catalog::Field[11] = [gs_catalog::Field {};11]; var pool: u8[4096] = [0;4096]; var used: i64 = 0;
     put(fields,0,pool,used,1,"t"); number(fields,1,pool,used,2,1); number(fields,2,pool,used,3,1,4);
-    put(fields,3,pool,used,4,"CREATE TABLE t (a BIGINT, b TEXT, c DOUBLE, d BOOLEAN, e BLOB)");
+    put(fields,3,pool,used,4,"CREATE TABLE \"t\" (\"a\" BIGINT, \"b\" TEXT, \"c\" DOUBLE, \"d\" BOOLEAN, \"e\" BLOB)");
     let empty: u8[4] = [0;4]; put(fields,4,pool,used,5,empty);
     number(fields,5,pool,used,100,root); number(fields,6,pool,used,101,count + 1); number(fields,7,pool,used,102,1,4);
     var columns: u8[512] = [0;512]; gs_page::write_u32(columns,0,5); var offset: i64 = 4;
@@ -43,7 +43,7 @@ fn table_record(output: u8[:], root: u64, count: u64) -> i64 {
 fn index_record(output: u8[:], root: u64) -> i64 {
     var fields: gs_catalog::Field[12] = [gs_catalog::Field {};12]; var pool: u8[4096] = [0;4096]; var used: i64 = 0;
     put(fields,0,pool,used,1,"ix"); number(fields,1,pool,used,2,2); number(fields,2,pool,used,3,1,4);
-    put(fields,3,pool,used,4,"CREATE UNIQUE INDEX ix ON t (-a) INCLUDE (b) WHERE d");
+    put(fields,3,pool,used,4,"CREATE UNIQUE INDEX \"ix\" ON \"t\" ((-\"a\") ASC) INCLUDE (\"b\") WHERE \"d\"");
     var deps: u8[116] = [0;116]; gs_page::write_u32(deps,0,4);
     let columns: u64[4] = [gs_page::NULL_PAGE,1,2,4];
     for i in 4 { let at = 4 + 28 * i; gs_page::write_u32(deps,at,24); gs_page::write_u64(deps,at + 4,16);

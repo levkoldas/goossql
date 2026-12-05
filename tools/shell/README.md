@@ -9,6 +9,7 @@ After building `build/public/libgoossql.a`, compile the shell with the same plat
 ```sh
 cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude \
   tools/shell/main.c tools/shell/split.c tools/shell/csv.c tools/shell/support.c \
+  tools/shell/migrate.c \
   build/public/libgoossql.a -o build/public/goossql -lm -pthread
 python3 tests/shell/behavior.py build/public/goossql
 ```
@@ -19,6 +20,7 @@ The Make target is `shell`, producing `build/public/goossql`. `check-shell-csv` 
 
 ```text
 goossql [--create|--read-only] [--json] [DATABASE|-] [SCRIPT|-]
+goossql --migrate SOURCE CLOSED_DEST PLAN
 ```
 
 Omitted `DATABASE` or `-` selects a private memory database. Otherwise the database must exist, unless `--create` explicitly requests creation. Omitted `SCRIPT` or `-` reads standard input. This is a streaming batch shell; it deliberately has no prompt that would contaminate redirected output. `--json` selects JSON query results; otherwise results are CSV with a header.
@@ -69,9 +71,49 @@ Engine failures print numeric category, subcode, phase, effect, span, object/row
 
 Backup, restore, compaction and integrity call their public administration APIs, not SQL. Restore opens SOURCE read-only, validates an optional manifest through the library, publishes CLOSED_DEST, and closes SOURCE after administration cleanup. It does not replace or reopen the shell's current connection. Open/live destination aliases are rejected by the engine. Integrity defaults to FULL and reports finding category/code, page/object/row and counts without repairs. Trace is opt-in and prints only event/handle IDs, categories and counters. Memory and limits diagnostics print the actual public records, and capabilities reports qualification rather than assuming durability.
 
-`.stats on` snapshots the public statement-counter record after each SQL result or imported INSERT batch, before reset/finalization, and prints its actual version/epoch, counters (including completed native transfers, sync attempts, journal bytes and logical mutation bytes), four nanosecond phase totals (prepare/execution/sync/cleanup), and active-phase flags to standard error. It stores the last snapshot for `.diagnostics statement`; requesting that diagnostic before a snapshot is an error. Finalization itself occurs after this snapshot, so its additional cleanup time is not included; active/incomplete intervals are never synthesized. `.stats off` stops collection/output without discarding the stored snapshot. `.diagnostics build` reports all public revision fields and the actual registry size/SHA-256. Neither diagnostic includes SQL text or values.
+`.stats on` snapshots the public statement-counter record after each SQL result or imported INSERT batch, before reset/finalization, and prints its actual version/epoch, counters (including completed native transfers, sync attempts, journal bytes and logical mutation bytes), four nanosecond phase totals (prepare/execution/sync/cleanup), and active-phase flags to standard error. It stores the last snapshot for `.diagnostics statement`; requesting that diagnostic before a snapshot is an error. Finalization itself occurs after this snapshot, so its additional cleanup time is not included; active/incomplete intervals are never synthesized. `.stats off` stops collection/output without discarding the stored snapshot. `.diagnostics build` reports the current revisions, registry length and SHA-256, compiler identity, build-input hash and native qualification. Neither diagnostic includes SQL text or values.
 
 The optional manifest is a portable 132-byte shell wire record: eight bytes `GSMAN001`, source UUID (16), backup UUID (16), source sequence (u64), six u32 revisions (format, page bytes, SQL, catalog, key, checksum), registry (16), file bytes (u64), SHA-256 (32), restored flag (u32). Integers are little-endian; UUID/registry/hash bytes are unchanged. Public ABI size/revision/reserved words are not serialized. Unexpected length/magic and stream errors fail; authenticity, file hash, format and structural checks remain library responsibilities. Failure to write a manifest is reported even when the database backup was already published.
+
+## Offline application-schema migration
+
+`goossql --migrate SOURCE CLOSED_DEST PLAN` holds the source's ordinary
+read-only locks through validation and publication. It builds a new
+database in a private directory beside the destination, then publishes
+a FULL-checked copy through the normal backup publisher. The plan
+describes the desired schema and data transformations; it is not a file
+format upgrade, and it does not preserve internal row/object IDs.
+
+```sql
+CREATE TABLE orders(id BIGINT PRIMARY KEY, customer BIGINT, note TEXT);
+CREATE INDEX by_customer ON orders(customer) INCLUDE(note);
+.copy 128
+SELECT id, customer_id, memo FROM old_orders ORDER BY id;
+INSERT INTO orders VALUES (?, ?, ?);
+.check
+SELECT COUNT(*) = 1200 FROM orders;
+```
+
+- Ordinary statements run against the staging database in autocommit.
+  Create large indexes on empty staging tables before loading them.
+- `.copy N` takes two SQL statements: an unparameterized query on the
+  locked source, then a result-free staging write with one positional
+  parameter per result column. Columns transfer as typed values, including
+  NULL and empty bytes. Each input must affect exactly one target row.
+  Each staging transaction consumes no more than `N` source rows (1–4096).
+  Writes, including triggered work, still obey the engine's resource and
+  constraint limits.
+- Finish with at least one `.check` and no more writes. Each check is a
+  staging query that must return exactly one non-NULL BOOLEAN `TRUE`.
+  These application checks supplement the final database integrity check.
+
+Source, destination and plan must be distinct. Use a trusted destination
+directory. Prepublication failures never expose a partial replacement;
+an error after staging starts retains the private directory for inspection. Do not
+rerun after an unknown publication until the destination is reconciled.
+On an unqualified backend the command refuses before opening the source
+or creating staging state. `make check-shell-migration` exercises the plan
+and checks native admission; a refusal is not a publication test.
 
 ## CSV interchange and bounded imports
 

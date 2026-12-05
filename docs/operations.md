@@ -52,6 +52,34 @@ libraries, and actual Darwin stubs. Earlier failed link/export observations are
 retained. These are binary linkage checks, not target execution or minimum-OS
 qualification.
 
+The later `cross-sdk-current-1796419610420898804` evidence includes static
+archives, a Mach-O arm64 dylib (minimum macOS 15) and a Windows x64 DLL from
+Zig 0.17.1 and LLD 23.1.5. Input hashes, compiler and linker argv, headers,
+export tables and artifact hashes were retained. The Mach-O export trie
+and PE export table each matched all 73 then-declared functions. These are
+ABI 1 artifacts, not ABI 2 build or execution evidence. Neither target
+executed here.
+
+ABI 2 cross-link evidence is in `cross-sdk-abi2-1796423469971531520`.
+It includes the same two targets, both static archives, exact 72-symbol
+shared-library export comparisons, and independently linked C administration
+consumers. The target consumers were compiled with assertions enabled.
+This checks linkage and ABI declarations, not target execution or durability.
+
+`make check-cross-sdk` rebuilds the current full SDK for both targets with
+Zig and LLVM tools on PATH. It saves compiler/linker commands, build input
+digests, exact export comparisons and artifact hashes in `build/evidence`.
+It does not run either target.
+
+The Windows directory handle has list/traverse/attribute rights.
+[Microsoft documents](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers)
+`GENERIC_WRITE` as mandatory for `FlushFileBuffers` and does not document
+Unix-style durable namespace publication through a directory handle. The
+adapter's directory flush call is therefore not evidence for either directory
+sync or successful replacement after power loss. Windows needs an executed
+publication qualification with a suitable primitive or a recoverable
+publication protocol; do not substitute a volume-wide administrative flush.
+
 ### Real process interruption
 
 The Linux interposer observes actual native I/O/publication boundaries and interrupts real processes before/after selected operations. It does not drop/reorder kernel writes or simulate physical power failure. From the repository root, with new output directories:
@@ -65,18 +93,44 @@ python3 validation/native/campaign.py --mode probe \
   --output build/evidence/process-probe
 ```
 
-`make check-native-interrupt` runs the same probe with a unique evidence path. Probe mode checks old/new raw primitive publication, **not** SQL journals, business UUIDs or engine recovery. To run the actual inventory SQL campaign:
+`make check-native-interrupt` runs the same probe with a unique evidence
+path. It also runs `make check-native-short-write`, which independently
+records a real short positioned write, the retry at the next offset,
+injected ENOSPC and exact surviving bytes. These Linux primitive checks
+do not qualify writable SQL, journal recovery or physical durability.
+To run the actual inventory SQL campaign:
 
 ```sh
 python3 validation/native/campaign.py --mode sql \
   --interposer build/validation/native/interrupt.so \
   --inventory examples/inventory/inventory \
+  --report examples/inventory/inventory-report \
   --output build/evidence/process-sql
 ```
 
-SQL mode is currently expected to fail the qualification prerequisite, not pass or skip. When that prerequisite is genuinely met, it interrupts mutation and first-reopen recovery edges, reconciles, replays the same UUID twice with further reconciliation, and includes reported sync-EIO cases that must observe COMMIT_UNKNOWN. There is no same-connection mutation retry or qualification override.
+SQL mode is currently expected to fail the qualification prerequisite, not pass or skip. When that prerequisite is met, the campaign compares the exact typed inventory after each mutation or recovery cut and **before** replay. It requires the old image before the full commit marker is written and the new image afterward: this process-kill model leaves the kernel cache intact. It then replays the UUID twice, checking the new image and rejecting writes for an already committed UUID. A reported EIO at the marker sync must produce COMMIT_UNKNOWN; the real sync ran before the injected error, so recovery must still see the new image. There is no same-connection mutation retry or qualification override.
 
 `evidence.json` records scope/status; `cases.jsonl` indexes per-case `case.json`, commands, returns, bounded output and boundary traces. Campaign failure preserves its evidence. Linux `/proc` and `LD_PRELOAD` are required; time/output/trace limits are explicit CLI arguments in [`campaign.py`](../validation/native/campaign.py).
+
+For separate process interrupts during initial creation and administrative
+publication to both new paths and closed existing destinations, run:
+
+```sh
+python3 validation/native/publication.py \
+  --interposer build/validation/native/interrupt.so \
+  --inventory examples/inventory/inventory \
+  --report examples/inventory/inventory-report \
+  --output build/evidence/process-publication
+```
+
+The matrix verifies the staged file sync, rename, and directory sync, then
+cuts every observed edge. New destinations must be absent before rename.
+For backup, restore and compaction replacements, the old destination must
+match the SDK-created seed byte-for-byte until rename. After rename the
+destination must have the exact new typed data in a distinct file. Neither
+case may create a recovery journal or modify the source database or its
+artifacts. This is process-only, not an administrative VM or physical
+power-loss check. An unqualified adapter fails during seed creation.
 
 ### KVM guest power cuts
 
@@ -105,6 +159,19 @@ Add `--smoke` only for a baseline plus one mutation cut/reopen, choosing another
 
 Provisioning records HTTPS origin, package version/size/SHA-256 for the selected Alpine kernel/busybox assets; it does **not** claim APK signature verification. The guest manifest records exact asset/binary identities. Custom `--binary NAME=HOST_FILE` and `--scenario` argv arrays are supported by the provisioner, but a supplied program's oracle is not automatically SQL qualification. Current default VM evidence covers raw native probes only. Harness reports explicitly retain zero qualification and false hardware/SQL qualification flags even after a pass. See [`powercut.py`](../validation/native/powercut.py), [`provision_vm.py`](../validation/native/provision_vm.py) and [`virtualblock.py`](../validation/native/virtualblock.py) for mechanism and evidence schema.
 
+To schedule the inventory SQL campaign in the VM, add `--inventory
+examples/inventory/inventory --inventory-report examples/inventory/inventory-report`
+to `provision_vm.py image`. The SQL guest fails at seed creation if the SDK is
+unqualified. With a qualified SDK, the matrix requires the full typed old image
+before the complete marker write and new after successful marker sync. Between
+those boundaries, guest writeback can persist the marker early or lose it. The
+guest captures the database identity and canonical journal after ext4 mounts,
+before SQL recovery. The independent journal decoder picks the expected image
+from the persisted marker, and reports fail if recovery disagrees. Each
+interrupted recovery must converge to that same image before replay.
+Two UUID replays must yield the new image without writes for an already
+committed UUID. This emulated-device result does not qualify physical power loss.
+
 ## Files, locking and recovery
 
 `gs_create`/shell `--create` are exclusive creation; ordinary open never creates a missing database. Native read-write open takes exclusive namespace and database locks; read-only takes shared locks. Locks are nonblocking, so contention is BUSY rather than an unbounded wait. File-identity checks reject aliases and multiply linked database files. Do not externally rename, replace, hard-link or copy a live database as a backup strategy.
@@ -113,9 +180,24 @@ For `db.gs`, `db.gs.gslock` is a persistent namespace lock sibling and `db.gs.gs
 
 Open validates the exact current identity/registry before interpreting or modifying recovery state. FORMAT_UNSUPPORTED is not a migration request; use the matching build or logical export through an appropriate tool, not revision-byte edits. A correctly checksummed but mismatched identity must still fail. Corruption is distinct from an unsupported current-contract identity.
 
+Stored view or trigger definitions that fail to parse or bind are reported as
+CORRUPT on open, not as an error in the user's query. Budget and cancellation
+failures while validating a file are not corruption.
+
 On a qualified backend, writable open drives journal recovery under locks. Before-image restoration is repeatable if interrupted; a confirmed committed marker selects the committed state and cleanup rather than undo. Read-only open that needs writable recovery returns RECOVERY_REQUIRED. Preserve the database, journal and diagnostic evidence together; do not delete a journal merely because its filename looks stale. The current unqualified backend cannot be used to bypass this by forcing a writable recovery open.
 
+`make check-bench-recovery` exercises native read-only refusal with both
+PREPARED and COMMITTED journal fixtures. `make check-inventory-format`
+checks that identity mismatches take precedence over an existing journal.
+Neither check enables or exercises writable native recovery.
+
 After errors, inspect both category and transaction effect/state. A known committed transaction with cleanup pending is **still committed**. Use `gs_retry_cleanup` and retain any nonzero connection/job handle until its owned cleanup completes. Preserve primary and secondary native/platform/rollback/cleanup codes. No manual repair command is provided, and integrity checking never deletes data to make a check pass.
+
+If rollback succeeds but catalog visibility cannot be restored within the
+statement's budget, `gs_transaction_state` reports `GS_STATE_CLEANUP_PENDING`.
+Call `gs_retry_cleanup` with a fresh budget to finish restoring visibility
+without replaying SQL or discarding earlier writes in an explicit transaction.
+This applies to in-memory connections as well as native databases.
 
 ## Unknown commit outcome
 
@@ -163,7 +245,21 @@ Shell commands (all native publication commands are gated today):
 
 Restore does not replace/reopen the shell's current connection. Shell export/manifest outputs are exclusive: an existing host file is refused. The optional manifest is the shell's portable 132-byte `GSMAN001` record, little-endian integers, not a raw dumped C struct; its exact field order is documented in [`tools/shell/README.md`](../tools/shell/README.md). Failure to save a manifest is reported even if image publication already succeeded.
 
+For a large application-schema change, run
+`goossql --migrate SOURCE CLOSED_DEST PLAN`. Unlike `ALTER`, the
+[offline plan](../tools/shell/README.md#offline-application-schema-migration)
+can build the final indexes on empty staging tables and populate them
+through bounded SQL transactions while the source remains locked.
+Plan assertions and FULL integrity must succeed before publication.
+Known failure before publication preserves the destination; UNKNOWN requires
+inspection, not a retry. This command currently refuses on unqualified
+backends.
+
 QUICK checks physical headers/checksums/bounds/reachability; FULL additionally checks row/layout/type validity, ownership, trees/overflow, constraints/FKs and table/index agreement. Findings identify category/code and page/object/row where known. FULL can need external workspace; it is a consistency check, not repair or a substitute for the application's UUID/business reconciliation.
+
+A query validates page framing and row directories, but decodes only the
+projected fields and their dependencies. A successful query is not proof
+that unreferenced field payloads are valid; use FULL for that check.
 
 ## Resources and temporary storage
 
@@ -242,19 +338,60 @@ python3 bench/peers.py install --tools build/tools/benchmark-peers
 
 H2 additionally requires the exact JDK archive/home pinned in `bench/peers.lock.json`; the peer installer does not install that JDK. Keep the verified archive and extracted runtime inside the repository. The current pinned home is `build/tools/temurin-21.0.13-9/jdk-21.0.13+9`.
 
+`make bench-cache-policy` records native read-only SQL page demands from
+repeated noncovering index probes with hot and cold keys interleaved with
+full scans. The comparison reproduces the
+unmodified SDK's per-statement CLOCK hit and miss counts, then replays the
+same demands against S3-FIFO at the same clean-cache byte ceiling, including
+its ghost metadata. Keep the raw traces and `evidence.json`. This measures
+miss ratios, not native S3-FIFO latency or writable durability.
+
 The complete requested campaign generates million-row uniform/Zipf-like datasets, independent typed checksums, the seeded corpus and a distinct holdout:
 
 ```sh
 python3 bench/run.py --output build/evidence/benchmark-campaign \
   --driver build/bench/native --build-metadata build/bench/build-metadata.json \
   --rows 1000000 --seed 20261114 --holdout-seed 20261115 --repetitions 20 \
+  --timeout 21600 \
   --peer-tools build/tools/benchmark-peers \
   --java build/tools/temurin-21.0.13-9/jdk-21.0.13+9/bin/java
 ```
 
-The output directory must be new. Preserve `evidence.json`, `results.jsonl`, manifests, actual build identities, run order, child logs and raw samples. `--case`, backend/mode selection or a smaller dataset is partial evidence, not the full matrix. A smoke pass does not establish million-row admission, a holdout result or competitive performance. Default native cases currently fail the real qualification prerequisite; SQLite exact DECIMAL/DATE cases are explicitly non-comparable, not floating-point substitutes.
+The output directory must be new. Preserve `evidence.json`, `results.jsonl`,
+manifests, actual build identities, run order, child logs and raw samples.
+Case/backend/mode selections, a smaller dataset, fewer than 20 repetitions,
+or no distinct holdout are partial evidence, not the full matrix.
+
+Each dataset records inherently inapplicable pairs in `not-applicable.json`
+with their reason. SQLite is not timed for exact DECIMAL/DATE semantics or
+Goose-specific journal recovery; peer frontends are not timed for native API
+operations, and memory is not a substitute for persistent storage. An
+applicable workload that fails a real prerequisite, including unqualified
+native Goose, is a failed run. Selecting only inapplicable pairs also fails.
 
 Setup, preload and typed checksum validation are outside the measured C interval. Result materialization/API calls remain inside it. Linux child RSS includes startup/preload/validation, while engine workspace peaks come from the statement counters. OS caches are not evicted; reopened engine caches may already be warmed by catalog reads. Output locking serializes this harness's children, not unrelated machine activity.
+
+Each timing must have a matching verification sample. The driver records
+the row count drained in the timed pass and the count and typed checksum
+from an untimed replay. The scheduler rejects missing or inconsistent
+samples and cross-checks complete results against the independent SQLite
+oracle. Expected work-limit failures carry no complete result checksum.
+
+Plain `SELECT` memory workloads without fixtures may share one validated preload
+per engine and workload family. Preflight and measurement still use separate
+processes; every preflight result in a group must match its independent oracle
+before the measurement process starts. After earlier cases, engine caches and
+process peaks can carry over within that group. Group process measurements are
+stored once under the `process_scope.evidence` path, not attributed to individual
+cases. Mutations, embedding directives, native/cold runs, expected failures
+and peer frontend runs remain isolated. A failed group retains raw logs and
+publishes no timing distribution.
+
+`--timeout` covers a child from startup through teardown and separately bounds
+each SQLite oracle using SQLite's virtual-machine progress checks. Choose it
+before running; a timed-out oracle prevents measurement. The two forced
+quadratic join comparisons use the same seeded slice on both sides (at most
+256 movements), while the large, skewed and outer joins read the full inputs.
 
 Failed Goose cases with an open connection also record `failure_memory` before
 close. Its category says whether inspection succeeded; live/retained/pending

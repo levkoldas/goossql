@@ -1,6 +1,7 @@
 import .integrity;
 import .table_schema;
 import .key;
+import .schema_verify;
 namespace gs_integrity_logical;
 
 // Derive complete entries with the shared schema VM and canonical key codec,
@@ -84,7 +85,7 @@ fn prepare_table<C,Poll>(bytes: const u8[:], record: gs_catalog::Record, db: i64
     return if ordered.status == gs_generated_row::CONSTRAINT { gs_page::CORRUPT } else { ordered.status };
 }
 fn execute<C,Poll>(pool: gs_schema_program::Pool&, broker: gs_memory::Broker&, handle: gs_schema_program::Handle,
-    row: const gs_value::Value[:], registers: gs_value::Value[:], defined: bool[:], arena: u8[:], json: gs_json::JsonWorkspace&,
+    row: const gs_value::Value[:], registers: gs_value::Value[:], defined: bool[:], arena: u8[:], json: gs_json::Budget?,
     meter: gs_work::Meter&, context: C&) -> gs_expression::Result {
     let index = gs_schema_program::index(pool,broker,handle); if index < 0 { return gs_expression::Result { status: gs_memory::MISUSE }; }
     let code: const gs_expression::Program& = pool.contexts[index].program;
@@ -94,7 +95,7 @@ fn execute<C,Poll>(pool: gs_schema_program::Pool&, broker: gs_memory::Broker&, h
 }
 fn decode<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, bytes: const u8[:], record: gs_catalog::Record,
     table: Table&, cursor: gs_btree::Cursor, s: Scratch&, defaults: const gs_value::Value[:], row: gs_value::Value[:],
-    registers: gs_value::Value[:], pool: gs_schema_program::Pool&, json: gs_json::JsonWorkspace&,
+    registers: gs_value::Value[:], pool: gs_schema_program::Pool&, json: gs_json::Budget?, result: gs_integrity::Result&,
     meter: gs_work::Meter&, context: C&) -> i64, i32 {
     if !gs_work::spend(meter,context,1,Poll) { return 0,meter.status; }
     let found = gs_integrity_io::current(pager,broker,table.tree,cursor,s.cell,meter,context,Poll); if found.status != 0 { return 0,found.status; }
@@ -114,7 +115,14 @@ fn decode<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, bytes: co
         if !present { return 0,gs_page::CORRUPT; }
     }
     let layout = gs_row_layout::Layout { table.version,table.fields,s.bindings[..table.count],defaults[..table.count],s.ordinals[..table.count] };
-    let decoded = gs_row_layout::decode_metered(layout,s.row_bytes[..length],row[..table.count],meter,context,Poll); if decoded != 0 { return 0,decoded; }
+    let decoded = gs_row_layout::decode_metered(layout,s.row_bytes[..length],row[..table.count],meter,context,Poll);
+    if decoded.status != 0 {
+        if decoded.subcode == gs_error::CORRUPT_INVALID_UTF8 {
+            gs_integrity::fail(result,decoded.status,gs_integrity::ROW,cursor.leaf,table.tree.owner,cell.row_id,
+                "invalid UTF-8 in stored TEXT",decoded.subcode);
+        }
+        return 0,decoded.status;
+    }
     var used: i64 = 0;
     for i in table.generated {
         let target = s.targets[s.order[i]];
@@ -165,7 +173,13 @@ fn stored_index<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, ind
         let key = s.found[cell.key_offset..cell.key_offset + cell.key_length]; var offset: i64 = 0; var nullable = false;
         for i in index.count {
             let decoded = gs_key::decode_term_metered(key,offset,index.terms[i].descriptor,index.terms[i].descending,s.key_decode,meter,context,Poll);
-            if decoded.status != 0 { return 0,decoded.status; }
+            if decoded.status != 0 {
+                if decoded.subcode == gs_error::CORRUPT_INVALID_UTF8 {
+                    gs_integrity::fail(result,decoded.status,gs_integrity::INDEX,cursor.leaf,index.tree.owner,cell.row_id,
+                        "invalid UTF-8 in index key",decoded.subcode);
+                }
+                return 0,decoded.status;
+            }
             let term = [gs_key::Term { value: decoded.value, descending: index.terms[i].descending }];
             let size = key_size_metered(term,meter,context,Poll); if size.status != 0 { return 0,size.status; }
             let encoded = gs_key::encode(term,s.key[..size.bytes]); if encoded != 0 { return 0,encoded; }
@@ -186,8 +200,8 @@ fn stored_index<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, ind
 fn compare_index<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, table_bytes: const u8[:], table_record: gs_catalog::Record,
     index_bytes: const u8[:], index_record: gs_catalog::Record, table: Table&, index: Index, s: Scratch&,
     defaults: const gs_value::Value[:], row: gs_value::Value[:], registers: gs_value::Value[:], terms: gs_key::Term[:], included: gs_value::Value[:],
-    pool: gs_schema_program::Pool&, json: gs_json::JsonWorkspace&, result: gs_integrity::Result&,
-    external: gs_integrity_ownership::External, comparison: Comparison&,
+    pool: gs_schema_program::Pool&, json: gs_json::Budget?, result: gs_integrity::Result&,
+    external: gs_query_sort::Workspace, comparison: Comparison&,
     meter: gs_work::Meter&, context: C&) -> i32 {
     let count, stored = stored_index(pager,broker,index,s,result,meter,context,Poll); if stored != 0 { return stored; }
     let opened = gs_query_rows::open(broker,external.rows,external.owner,external.runtime,external.invocation,external.options.memory_bytes,4096);
@@ -196,7 +210,7 @@ fn compare_index<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, ta
     if terms.len < index.count || included.len < included_count { return gs_memory::LIMIT; }
     let first = gs_integrity_io::edge(pager,broker,table.tree,false,meter,context,Poll); var cursor = first.cursor; var status = first.status; var expected: u64 = 0;
     while status == 0 {
-        let generated_bytes, decoded = decode(pager,broker,table_bytes,table_record,table,cursor,s,defaults,row,registers,pool,json,meter,context,Poll);
+        let generated_bytes, decoded = decode(pager,broker,table_bytes,table_record,table,cursor,s,defaults,row,registers,pool,json,result,meter,context,Poll);
         if decoded != 0 { return decoded; } var used = generated_bytes; var include = true;
         let row_id = gs_page::read_u64(s.cell,0);
         if index.predicate.pool != 0 {
@@ -265,6 +279,27 @@ fn compare_index<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, ta
         let found = gs_integrity_io::current(pager,broker,index.tree,cursor,s.cell,meter,context,Poll); if found.status != 0 { return found.status; }
         if found.length != complete.value.bytes.len || !gs_bytes::matches_metered(s.cell[..found.length],0,complete.value.bytes,meter,context,Poll) {
             if meter.status != 0 { return meter.status; }
+            if included_count != 0 {
+                let header = gs_btree::probe_header(index.tree);
+                let actual = gs_tree_page::decode_cell(s.cell[..found.length],header);
+                if actual.status != 0 { return actual.status; }
+                let payload = s.cell[actual.payload_offset..actual.payload_offset + actual.payload_length];
+                let layout = gs_value::validate_directory_metered(payload,meter,context,Poll);
+                if meter.status != 0 { return meter.status; }
+                if layout.status == 0 && layout.fields == included_count {
+                    // Descriptors are invariant across candidate rows. Decode
+                    // only a discrepant payload; equal bytes were canonically
+                    // encoded from the independently read table.
+                    for i in included_count {
+                        let decoded = gs_value::decode_field_metered(payload,layout,i,included[i].descriptor,meter,context,Poll);
+                        if meter.status != 0 { return meter.status; }
+                        if decoded.subcode == gs_error::CORRUPT_INVALID_UTF8 {
+                            return gs_integrity::fail(result,decoded.status,gs_integrity::INDEX,cursor.leaf,index.tree.owner,actual.row_id,
+                                "invalid UTF-8 in index INCLUDE payload",decoded.subcode);
+                        }
+                    }
+                }
+            }
             return gs_integrity::fail(result,gs_page::CORRUPT,gs_integrity::INDEX,cursor.leaf,index.tree.owner,gs_page::read_u64(s.cell,4),"key, RowId, expression, predicate or INCLUDE disagreement");
         }
         result.index_entries += 1; status = gs_integrity_io::advance(pager,broker,index.tree,cursor,false,meter,context,Poll);
@@ -275,18 +310,9 @@ fn compare_index<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, ta
     return if end.end { 0 } else { gs_page::CORRUPT };
 }
 
-fn close_comparison(broker: gs_memory::Broker&, external: gs_integrity_ownership::External, comparison: Comparison&) -> i32 {
-    var meter = gs_work::unlimited(); var context = gs_work::Pure {};
-    let masked = external.io.mask_cancellation; external.io.mask_cancellation = true;
-    defer external.io.mask_cancellation = masked;
-    if comparison.sorted.runtime != 0 {
-        let closed = gs_query_sort::close(broker,external.slab,external.tracker,external.run,external.quota,external.rows,external.sorter,comparison.sorted,meter,context,external.io,gs_work::uninterrupted);
-        if closed.status != 0 { return closed.status; }
-    }
-    if comparison.input.runtime != 0 {
-        let closed = gs_query_rows::close(broker,external.slab,external.tracker,external.run,external.quota,external.rows,comparison.input,meter,context,external.io,gs_work::uninterrupted);
-        if closed.status != 0 { return closed.status; }
-    } return 0;
+fn close_comparison(broker: gs_memory::Broker&, external: gs_query_sort::Workspace, comparison: Comparison&) -> i32 {
+    let closed = gs_query_sort::close_pair(broker,external,comparison.input,comparison.sorted);
+    return if closed.status != 0 { closed.status } else { closed.secondary };
 }
 fn foreign_key<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, schema: gs_catalog::View,
     definition: const u8[:], ids: const u8[:], table: Table, s: Scratch&, row: const gs_value::Value[:],
@@ -330,12 +356,12 @@ fn foreign_key<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, sche
 fn rows<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, schema: gs_catalog::View,
     bytes: const u8[:], record: gs_catalog::Record, table: Table&, s: Scratch&, defaults: const gs_value::Value[:],
     row: gs_value::Value[:], registers: gs_value::Value[:], terms: gs_key::Term[:], pool: gs_schema_program::Pool&,
-    accounting: gs_schema_program::Accounting&, owner: gs_memory::Handle, json: gs_json::JsonWorkspace&,
+    accounting: gs_schema_program::Accounting&, owner: gs_memory::Handle, json: gs_json::Budget?,
     result: gs_integrity::Result&, meter: gs_work::Meter&, context: C&) -> i32 {
     let next_row = gs_page::read_u64(gs_catalog::data(bytes,record,101),0);
     let first = gs_integrity_io::edge(pager,broker,table.tree,false,meter,context,Poll); var position = first.cursor; var status = first.status; var previous: u64 = 0;
     while status == 0 {
-        let used, decoded = decode(pager,broker,bytes,record,table,position,s,defaults,row,registers,pool,json,meter,context,Poll);
+        let used, decoded = decode(pager,broker,bytes,record,table,position,s,defaults,row,registers,pool,json,result,meter,context,Poll);
         if decoded != 0 { return decoded; }
         let id = gs_page::read_u64(s.cell,0);
         if id <= previous || id >= next_row { return gs_integrity::fail(result,gs_page::CORRUPT,gs_integrity::ROW,position.leaf,table.tree.owner,id,"row ID is not below monotonic next-row-ID"); }
@@ -363,7 +389,7 @@ fn rows<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, schema: gs_
         if status == 0 {
             let first = gs_integrity_io::edge(pager,broker,table.tree,false,meter,context,Poll); position = first.cursor; status = first.status;
             while status == 0 {
-                let used, decoded = decode(pager,broker,bytes,record,table,position,s,defaults,row,registers,pool,json,meter,context,Poll);
+                let used, decoded = decode(pager,broker,bytes,record,table,position,s,defaults,row,registers,pool,json,result,meter,context,Poll);
                 status = decoded; if status != 0 { break; }
                 let row_id = gs_page::read_u64(s.cell,0);
                 if kind == 1 || kind == 2 {
@@ -406,7 +432,7 @@ fn required(s: Scratch, defaults: i64, row: i64, registers: i64, terms: i64, inc
 fn check<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, db: i64, cache: const gs_catalog::Cache&,
     lease: gs_host::Lease, s: Scratch&, defaults: gs_value::Value[:], row: gs_value::Value[:], registers: gs_value::Value[:],
     terms: gs_key::Term[:], included: gs_value::Value[:], programs: gs_schema_program::Pool&,
-    accounting: gs_schema_program::Accounting&, json: gs_json::JsonWorkspace&, external: gs_integrity_ownership::External,
+    accounting: gs_schema_program::Accounting&, json: gs_json::Budget?, external: gs_query_sort::Workspace,
     comparison: Comparison&, meter: gs_work::Meter&, context: C&) -> gs_integrity::Result {
     var result = gs_integrity::Result {};
     if !gs_pager::valid(pager,db) || !cache.valid || pager.databases[db].active || pager.databases[db].statement ||
@@ -465,27 +491,37 @@ fn key_size_metered<C,Poll>(terms: const gs_key::Term[:], meter: gs_work::Meter&
     return gs_key::size(terms);
 }
 
-// Production FULL policy for ordinary integrity requests and backup Verify.
-// Backup integration first attaches its private immutable handle read-only,
-// checks file/manifest identity at that boundary, then calls this API and closes
-// the borrowed pager. Broker remains a separate direct argument, never hidden
-// in a slice-bearing context that widens destination-root aliases (§7.8).
+// FULL integrity and unpublished-image verification use the same rebind
+// after physical ownership is known, before logical row/index comparison.
+fn verify_catalog<C,Poll>(broker: gs_memory::Broker&, owner: gs_memory::Handle,
+    schema: const gs_catalog::View&, config: gs_schema_verify::Config, result: gs_integrity::Result&,
+    meter: gs_work::Meter&, context: C&) {
+    for entry in schema.entries {
+        if !gs_work::spend(meter,context,1,Poll) { result.status = meter.status; return; }
+        if entry.kind == gs_catalog::STATISTICS { continue; }
+        let checked = gs_schema_verify::verify_persisted_metered(schema.bytes[entry.offset..entry.offset + entry.length],
+            schema,config,broker,owner,meter,context,Poll);
+        if checked.status != 0 {
+            if checked.status == gs_catalog::CORRUPT || checked.status == gs_catalog::FORMAT_UNSUPPORTED {
+                gs_integrity::fail(result,checked.status,gs_integrity::CATALOG,gs_page::NULL_PAGE,entry.id,0,
+                    "canonical catalog definition validation",checked.subcode);
+            } else { result.status = checked.status; result.subcode = checked.subcode; }
+            return;
+        }
+    }
+}
+
 fn full<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, db: i64, contract: gs_format::Contract,
     physical_lease: gs_host::Lease, logical_lease: gs_host::Lease, cache: gs_catalog::Cache&, physical_scratch: gs_integrity::Scratch&,
     s: Scratch&, defaults: gs_value::Value[:], row: gs_value::Value[:], registers: gs_value::Value[:],
     terms: gs_key::Term[:], included: gs_value::Value[:], programs: gs_schema_program::Pool&,
-    accounting: gs_schema_program::Accounting&, json: gs_json::JsonWorkspace&, external: gs_integrity_ownership::External,
+    accounting: gs_schema_program::Accounting&, json: gs_json::Budget?, external: gs_query_sort::Workspace,
     comparison: Comparison&, meter: gs_work::Meter&, context: C&) -> gs_integrity::Result {
-    let physical = gs_integrity::physical(pager,broker,db,gs_integrity::FULL,contract,physical_lease,cache,physical_scratch,external,meter,context,Poll);
+    var physical = gs_integrity::physical(pager,broker,db,gs_integrity::FULL,contract,physical_lease,cache,physical_scratch,external,meter,context,Poll);
     if physical.status != 0 { return physical; }
-    for i in cache.count {
-        if !gs_work::spend(meter,context,1,Poll) { var failed = physical; failed.status = meter.status; return failed; }
-        if cache.entries[i].kind == gs_catalog::VIEW || cache.entries[i].kind == gs_catalog::TRIGGER {
-            var failed = physical;
-            gs_integrity::fail(failed,gs_expression::UNSUPPORTED,gs_integrity::CATALOG,gs_page::NULL_PAGE,cache.entries[i].id,0,"canonical SQL-manifest rebind requires production binder verification");
-            return failed;
-        }
-    }
+    let schema = gs_catalog::view(cache);
+    verify_catalog(broker,physical_lease.owner,schema,gs_schema_verify::Config {},physical,meter,context,Poll);
+    if physical.status != 0 { return physical; }
     var result = check(pager,broker,db,cache,logical_lease,s,defaults,row,registers,terms,included,programs,accounting,json,external,comparison,meter,context,Poll);
     result.pages_read += physical.pages_read; return result;
 }

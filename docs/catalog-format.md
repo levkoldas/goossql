@@ -2,6 +2,13 @@
 
 This selects PDF revision 3 §30, catalog codec 1, SQL revision 1. It is current-only: no unknown-tag skipping or historical readers. Integers are little-endian. The final contract registry must include the selections below, including the statistics and expression atoms that §30 leaves to implementation.
 
+For a closed, clean database image, run `python3 -m validation.decoder.image
+DATABASE`. It checks the current identity before walking any stored tree and
+reports counts and ownership as JSON. It rejects a recovery journal and
+defaults to a 64 MiB input limit (`--max-bytes` selects a different limit).
+It does not recover the file, bind its SQL, or prove table/index equality;
+use the engine's FULL integrity check for those logical invariants.
+
 ## Catalog envelope and fields
 
 The catalog tree is owner 1, tree kind 3, initially root page 2. Its current root is always read from transactional state. A catalog leaf uses the ordinary numeric row-cell envelope, with ObjectId as key and record kind as layout ID. Payload is `revision:u16, kind:u16, zero:u32, object_id:u64`, then strictly increasing unique TLVs `tag:u16, zero:u16, length:u32, payload[length]`. Missing required fields, truncation and inconsistent lengths are CORRUPT. Unknown revision/kind/tag/flags/type/operator IDs are FORMAT_UNSUPPORTED. Maximum payload is 32 MiB; retained cache capacity and object slots belong to the caller's metadata reservation. The selected bounded cache supports at most 4096 objects; insufficient caller slots/bytes returns LIMIT.
@@ -82,7 +89,7 @@ Sampling revision1 uses uniform reservoir Algorithm R with SipHash-2-4 counter d
 
 The [Haas–Stokes Duj1 estimator](https://raw.githubusercontent.com/postgres/postgres/REL_17_STABLE/src/backend/commands/analyze.c) is `n*d/(n-f1+f1*n/N)`, clamped to `[d,N]`, with empty estimate0 and exact census counts. Columns use nonnull sample n and estimated nonnull population `N=total*n/sampled`; prefixes use their own n=prefix sampled and N=prefix population. Observed d and singleton f1 remain explicit, and non-census estimates are labeled sampled. Average row width and matching rows per prefix are derived, not redundantly persisted.
 
-This is an intentional current-only contract cutover, not a historical reader. Publication increments statistics_generation only and never invalidates semantic plans. `gs_analyze::persist` requires a writable active pager statement and rejects active result cursors, frozen state and cleanup-pending state. It publishes through the production catalog with the caller's real engine validator, target-table and collection-sequence tags; it does not commit. Every failure requires caller statement rollback and visibility restoration. DML uses `change_record` to copy/update the saturating change count, then publishes in that same mutation statement; borrowed catalog bytes are never modified. EXPLAIN captures the statistics generation at prepare, reports absent/stale statistics, and never performs analysis or hidden writes. Caller-admitted metadata/scan/output leases remain charged through their physical backing scopes.
+ANALYZE publishes a replacement statistics object inside the caller's statement. DML adds the number of applied row changes to each affected table's saturating counter in the same transaction, including changes from cascades and triggers. A skipped write adds nothing. These updates advance the statistics generation without changing the semantic schema epoch; rollback restores the counters and generation together. EXPLAIN captures the prepare-time statistics generation, reports absent or stale statistics, and never performs analysis or hidden writes.
 
 Administrative outputs are metadata-only. `gs_explain::capture` snapshots the prepare-time statistics generation, warnings and actual executor configuration; TEXT/JSON rendering never opens sources or calls host functions. `Node.estimated_bytes` is labeled estimated output data, separately from conservative algorithm workspace estimates and configured caps. EXPLAIN omits raw SQL, constants and inferred expression labels, since those labels can contain source SQL; projected fields use stable identities and catalog column names instead. `gs_inspection` includes all catalog objects, hidden indexes and typed statistics counts without stored scalar values. Both expose exact `required_size`/`copy` byte counts (no terminator), require caller-admitted output backing, leave undersized output untouched, and return invalid/no written output on cancellation.
 

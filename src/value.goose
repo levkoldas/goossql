@@ -2,6 +2,7 @@ import binary;
 import .page;
 import .unicode;
 import .work;
+import .error;
 namespace gs_value;
 
 const BOOLEAN: u16 = 1;
@@ -36,7 +37,7 @@ struct Value {
     real: f64 = 0.0,
     bytes: const u8[:] = ""
 }
-struct ValueResult { status: i32 = 0, value: Value = Value {} }
+struct ValueResult { status: i32 = 0, value: Value = Value {}, subcode: u32 = 0 }
 struct SizeResult { status: i32 = 0, bytes: i64 = 0 }
 struct RowDirectory {
     status: i32 = 0,
@@ -63,26 +64,38 @@ fn validate(value: Value) -> i32 {
     return validate_metered(value,meter,context,gs_work::uninterrupted);
 }
 fn validate_metered<C,F>(value: Value, meter: gs_work::Meter&, context: C&) -> i32 {
-    if !gs_work::spend(meter,context,1,F) { return meter.status; }
-    if !valid_type(value.descriptor) { return TYPE; }
-    if value.is_null { return 0; }
+    return validation_metered(value,meter,context,F).status;
+}
+fn text_validation_metered<C,F>(bytes: const u8[:], meter: gs_work::Meter&, context: C&) -> gs_error::Code {
+    let validation = goossql::utf8_validate_metered(bytes,meter,context,F);
+    return gs_error::Code { status: validation.status,
+        subcode: if validation.status != 0 && meter.status == 0 { gs_error::TYPE_INVALID_UTF8 } else { 0 } };
+}
+fn validation_metered<C,F>(value: Value, meter: gs_work::Meter&, context: C&) -> gs_error::Code {
+    if !gs_work::spend(meter,context,1,F) { return gs_error::Code { status: meter.status }; }
+    if !valid_type(value.descriptor) { return gs_error::Code { status: TYPE }; }
+    if value.is_null { return gs_error::Code {}; }
     let tag = value.descriptor.tag;
-    if tag == BOOLEAN && (value.integer < 0 || value.integer > 1) { return RANGE; }
-    if tag == DOUBLE && (binary::bits_of_f64(value.real) >> 52) & 0x7ff == 0x7ff { return RANGE; }
+    if tag == BOOLEAN && (value.integer < 0 || value.integer > 1) { return gs_error::Code { status: RANGE }; }
+    if tag == DOUBLE && (binary::bits_of_f64(value.real) >> 52) & 0x7ff == 0x7ff { return gs_error::Code { status: RANGE }; }
     if tag == DECIMAL {
         let limit = coefficient_limit(value.descriptor.precision);
-        if value.integer < -limit || value.integer > limit { return RANGE; }
+        if value.integer < -limit || value.integer > limit { return gs_error::Code { status: RANGE }; }
     }
-    if tag == DATE && (value.integer < 0 || value.integer > 3652058) { return RANGE; }
-    if tag == TIMESTAMP && (value.integer < -62135596800000000 || value.integer > 253402300799999999) { return RANGE; }
+    if tag == DATE && (value.integer < 0 || value.integer > 3652058) { return gs_error::Code { status: RANGE }; }
+    if tag == TIMESTAMP && (value.integer < -62135596800000000 || value.integer > 253402300799999999) { return gs_error::Code { status: RANGE }; }
     if tag == TEXT || tag == BLOB {
-        if value.bytes.len > MAX_VALUE_BYTES { return LIMIT; }
-        if tag == TEXT {
-            let validation = goossql::utf8_validate_metered(value.bytes,meter,context,F);
-            if validation.status != 0 { return validation.status; }
-        }
+        if value.bytes.len > MAX_VALUE_BYTES { return gs_error::Code { status: LIMIT }; }
+        if tag == TEXT { return text_validation_metered(value.bytes,meter,context,F); }
     }
-    return 0;
+    return gs_error::Code {};
+}
+// Only persisted bytes turn a failed scalar validation into corruption.
+fn storage_validation_metered<C,F>(value: Value, meter: gs_work::Meter&, context: C&) -> gs_error::Code {
+    let validation = validation_metered(value,meter,context,F);
+    if validation.status == 0 || meter.status != 0 { return validation; }
+    return gs_error::Code { status: CORRUPT,
+        subcode: if validation.subcode == gs_error::TYPE_INVALID_UTF8 { gs_error::CORRUPT_INVALID_UTF8 } else { 0 } };
 }
 fn payload_size(value: Value) -> i64 {
     if value.is_null { return 0; }
@@ -147,8 +160,8 @@ fn decode_scalar_metered<C,Poll>(descriptor: Type, is_null: bool, bytes: const u
             if value.real == 0.0 { value.real = 0.0; }
         } else { value.integer = raw as! i64; }
     }
-    let status = validate_metered(value,meter,context,Poll);
-    if status != 0 { return ValueResult { status: if meter.status != 0 { meter.status } else { CORRUPT } }; }
+    let validation = storage_validation_metered(value,meter,context,Poll);
+    if validation.status != 0 { return ValueResult { status: validation.status, subcode: validation.subcode }; }
     gs_work::count(meter.physical.decoded_bytes,bytes.len as u64);
     return ValueResult { value: value };
 }
@@ -282,17 +295,27 @@ fn decode_field(bytes: const u8[:], directory: RowDirectory, index: i64, descrip
     return decode_field_metered(bytes,directory,index,descriptor,meter,context,gs_work::uninterrupted);
 }
 fn decode_field_metered<C,Poll>(bytes: const u8[:], directory: RowDirectory, index: i64, descriptor: Type, meter: gs_work::Meter&, context: C&) -> ValueResult {
-    if !gs_work::spend(meter,context,1,Poll) { return ValueResult { status: meter.status }; }
+    return decode_located_metered(bytes,directory,index,descriptor,meter,context,Poll).result;
+}
+// The offset belongs to the same authenticated scalar that was decoded.
+// Table windows can retain a span into their owned overflow row without
+// reading the directory twice or copying the overflow payload again.
+struct LocatedField { result: ValueResult = ValueResult {}, offset: i64 = -1 }
+fn decode_located_metered<C,Poll>(bytes: const u8[:], directory: RowDirectory, index: i64,
+    descriptor: Type, meter: gs_work::Meter&, context: C&) -> LocatedField {
+    if !gs_work::spend(meter,context,1,Poll) { return LocatedField { result: ValueResult { status: meter.status } }; }
     if directory.status != 0 || directory.fields < 0 || directory.fields > MAX_ROW_FIELDS ||
-       index < 0 || index >= directory.fields { return ValueResult { status: CORRUPT }; }
+       index < 0 || index >= directory.fields { return LocatedField { result: ValueResult { status: CORRUPT } }; }
     // Directory is ordinary metadata, not an unchecked capability. Check every
     // computed range again so callers cannot forge it into an out-of-bounds read.
     if directory.bitmap != 8 + (directory.fields + 1) * 4 ||
        directory.values != directory.bitmap + (directory.fields + 7) / 8 || directory.values > bytes.len ||
-       !gs_page::contains(bytes,8 + index * 4,8) { return ValueResult { status: CORRUPT }; }
+       !gs_page::contains(bytes,8 + index * 4,8) { return LocatedField { result: ValueResult { status: CORRUPT } }; }
     let start: i64 = gs_page::read_u32(bytes,8 + index * 4);
     let end: i64 = gs_page::read_u32(bytes,12 + index * 4);
-    if start > end || end > bytes.len - directory.values { return ValueResult { status: CORRUPT }; }
+    if start > end || end > bytes.len - directory.values { return LocatedField { result: ValueResult { status: CORRUPT } }; }
     let is_null = bytes[directory.bitmap + index / 8] & (1 as u8 << (index % 8)) != 0;
-    return decode_scalar_metered(descriptor,is_null,bytes[directory.values + start..directory.values + end],meter,context,Poll);
+    let offset = directory.values + start;
+    return LocatedField { result: decode_scalar_metered(descriptor,is_null,bytes[offset..directory.values + end],meter,context,Poll),
+        offset: offset };
 }

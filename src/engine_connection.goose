@@ -24,6 +24,14 @@ struct Result {
     cleanup_file: gs_connection_io::Result = gs_connection_io::Result {}
 }
 struct CatalogSize { status: i32 = 0, entries: i64 = 0, bytes: i64 = 0 }
+
+const STATE_AUTOCOMMIT: u32 = 0;
+const STATE_TRANSACTION: u32 = 1;
+const STATE_COMMITTING: u32 = 2;
+const STATE_CLEANUP_PENDING: u32 = 3;
+const STATE_RETIRED: u32 = 4;
+const STATE_ROLLBACK_ONLY: u32 = 5;
+struct TransactionState { status: i32 = 0, state: u32 = STATE_AUTOCOMMIT }
 fn check_access() -> i32 {
     if gs_engine_runtime::control.phase != gs_engine_runtime::READY || !gs_engine_runtime::guarded() { return gs_memory::MISUSE; }
     let guarded = gs_host_native::api_guard(); if guarded != 0 { return guarded; }
@@ -50,6 +58,36 @@ fn context_index(handle: gs_runtime::Handle) -> i64 {
        gs_connection_pool::connection_index(gs_engine_runtime::connections,gs_engine_runtime::broker,pooled) != index ||
        !same_public(gs_engine_runtime::connections.contexts[index].public_handle,handle) { return -1; }
     return index;
+}
+
+fn transaction_state(handle: gs_runtime::Handle) -> TransactionState {
+    let i = context_index(handle); if i < 0 { return TransactionState { status: gs_memory::MISUSE }; }
+    let c .= gs_engine_runtime::connections.contexts[i];
+    if c.retiring || c.native.recovery.retired {
+        return TransactionState { state: STATE_RETIRED };
+    }
+    if c.database < 0 { return TransactionState { state: STATE_CLEANUP_PENDING }; }
+    let database .= gs_engine_runtime::pager.databases[c.database];
+    if database.retired { return TransactionState { state: STATE_RETIRED }; }
+    if database.closed || database.cleanup_pending || c.native.recovery.cleanup_pending {
+        return TransactionState { state: STATE_CLEANUP_PENDING };
+    }
+    if c.transaction.pool == 0 { return TransactionState {}; }
+    let ti = gs_transaction_pool::index(gs_engine_runtime::transactions,gs_engine_runtime::broker,c.transaction);
+    if ti < 0 { return TransactionState { status: gs_memory::MISUSE }; }
+    let tx .= gs_engine_runtime::transactions.slots[ti].state;
+    return TransactionState { state: if tx.retired { STATE_RETIRED } else if tx.committing { STATE_COMMITTING }
+        else if tx.visibility_pending { STATE_CLEANUP_PENDING } else if tx.rollback_only { STATE_ROLLBACK_ONLY }
+        else if tx.active { STATE_TRANSACTION } else { STATE_AUTOCOMMIT } };
+}
+fn get_limits(handle: gs_runtime::Handle, output: gs_memory::Limits&) -> i32 {
+    let i = context_index(handle); if i < 0 { return gs_memory::MISUSE; }
+    output = gs_engine_runtime::broker.accounts[pool_handle(i).owner.index].limits;
+    return 0;
+}
+fn set_limits(handle: gs_runtime::Handle, limits: gs_memory::Limits) -> i32 {
+    let i = context_index(handle); if i < 0 { return gs_memory::MISUSE; }
+    return gs_memory::set_limits(gs_engine_runtime::broker,pool_handle(i).owner,limits);
 }
 fn begin(c: gs_connection_pool::Context&, operation: gs_operation::Options) -> i32 {
     return gs_operation::begin(c.work,c.polling,c.io,operation);
@@ -287,17 +325,20 @@ fn native_open(index: i64, directory: const u8[:], name: const u8[:], options: O
     if result.status == 0 { result.status = released; } else { result.cleanup_status = released; }
     return result;
 }
-fn open_at(directory: const u8[:], name: const u8[:], options: Options = Options {}) -> Result {
-    let admitted = allocate(options); if admitted.status != 0 { return admitted; }
-    let index = context_index(admitted.handle); let c .= gs_engine_runtime::connections.contexts[index];
+fn open_admitted(handle: gs_runtime::Handle, directory: const u8[:], name: const u8[:], options: Options) -> Result {
+    let index = context_index(handle); let c .= gs_engine_runtime::connections.contexts[index];
     let opened = native_open(index,directory,name,options);
-    if opened.status != 0 { return failed(admitted.handle,opened); }
+    if opened.status != 0 { return failed(handle,opened); }
     // attach_native copied the already-consumed state into its persistent pager.
     // Do not install the public operation again before catalog preflight.
     copy_operation(c);
     let status = open_catalog(index,options.catalog_bytes);
-    if status != 0 { return failed(admitted.handle,diagnostics(c,status)); }
-    return Result { handle: admitted.handle, polling: c.polling, file: opened.file };
+    if status != 0 { return failed(handle,diagnostics(c,status)); }
+    return Result { handle: handle, polling: c.polling, file: opened.file };
+}
+fn open_at(directory: const u8[:], name: const u8[:], options: Options = Options {}) -> Result {
+    let admitted = allocate(options); if admitted.status != 0 { return admitted; }
+    return open_admitted(admitted.handle,directory,name,options);
 }
 fn close(handle: gs_runtime::Handle&, operation: gs_operation::Options = gs_operation::Options {}) -> Result {
     let guarded = check_access(); if guarded != 0 { return Result { status: guarded }; }
@@ -327,6 +368,7 @@ fn set_temporary_directory(handle: gs_runtime::Handle, path: const u8[:]) -> Res
     if c.retiring || !c.cache.valid || !gs_pager::valid(gs_engine_runtime::pager,c.database) { return Result { status: gs_memory::MISUSE }; }
     if gs_engine_runtime::runtime.slots[token].statements != 0 || c.native.cursors != 0 || c.native.backup != 0 ||
        c.quota.used != 0 || c.quota.descriptor_used != 0 { return Result { status: gs_memory::BUSY }; }
+    let begun = begin(c,c.statement_options.operation); if begun != 0 { return diagnostics(c,begun); }
     if c.temporary_pending != 0 {
         let closed = gs_native_budget::close(gs_engine_runtime::broker,gs_engine_runtime::tracker,c.temporary_pending);
         if closed.status != 0 { return Result { status: gs_host::status_of(closed,0), native_status: closed.native_status, error: closed.error }; }
@@ -347,4 +389,49 @@ fn set_temporary_directory(handle: gs_runtime::Handle, path: const u8[:]) -> Res
     }
     c.temporary_directory = c.temporary_pending; c.temporary_pending = 0;
     c.statement_options.execution.temp_parent = c.temporary_directory; return Result {};
+}
+
+fn operation_info(result: Result, phase: u32) -> gs_error::Info {
+    var out = gs_error::Info { status: result.status, phase: phase, cleanup_status: result.cleanup_status,
+        native_status: result.native_status, platform_code: result.error.platform_code, native_cleanup_code: result.error.cleanup_platform_code };
+    if out.native_status == 0 && result.polling.native_status != 0 {
+        out.native_status = result.polling.native_status; out.platform_code = result.polling.error.platform_code;
+    }
+    if out.native_status == 0 {
+        out.native_status = result.file.native.native_status; out.platform_code = result.file.native.error.platform_code;
+        out.native_cleanup_code = result.file.native.error.cleanup_platform_code;
+    }
+    if result.file.recovery.status != 0 || result.file.recovery.effect != gs_recovery::UNCHANGED {
+        out.effect = result.file.recovery.effect;
+        if out.native_status == 0 { out.native_status = result.file.recovery.native_status; out.platform_code = result.file.recovery.error.platform_code; }
+    }
+    if out.cleanup_status == 0 { out.cleanup_status = result.file.cleanup_status; }
+    out.secondary_native_status = result.cleanup_file.native.native_status;
+    out.secondary_platform_code = result.cleanup_file.native.error.platform_code;
+    return out;
+}
+
+fn authorize_temporary_directory(handle: gs_runtime::Handle, path: const u8[:]) -> i32 {
+    let result = set_temporary_directory(handle,path);
+    if !gs_engine_runtime::usable() { return result.status; }
+    let remembered = gs_runtime::remember(gs_engine_runtime::runtime,handle,gs_runtime::CONNECTION,
+        operation_info(result,gs_error::OPEN));
+    return if result.status != 0 { result.status } else { remembered };
+}
+
+fn memory_stats(handle: gs_runtime::Handle, live: u64[:], retained: u64[:], pending: u64[:], grants: u64[:],
+    runtime_retained: u64&, runtime_peak: u64&, runtime_limit: u64&) -> i32 {
+    if live.len != gs_memory::CATEGORY_COUNT || retained.len != gs_memory::CATEGORY_COUNT || pending.len != gs_memory::CATEGORY_COUNT || grants.len != gs_memory::CATEGORY_COUNT { return gs_memory::MISUSE; }
+    let i = context_index(handle); if i < 0 { return gs_memory::MISUSE; }
+    let owner = pool_handle(i).owner;
+    let a .= gs_engine_runtime::broker.accounts[owner.index];
+    for category in gs_memory::CATEGORY_COUNT {
+        live[category] = a.counters[category].live;
+        retained[category] = a.counters[category].retained;
+        pending[category] = a.counters[category].pending;
+        grants[category] = a.counters[category].grants;
+    }
+    runtime_retained = gs_engine_runtime::broker.retained;
+    runtime_peak = gs_engine_runtime::broker.peak;
+    runtime_limit = gs_engine_runtime::broker.runtime_limit; return 0;
 }

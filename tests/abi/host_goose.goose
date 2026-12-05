@@ -6,10 +6,7 @@ extern fn definition(which: u32, null_policy: u32, out: gs_host_native::Definiti
 extern fn overwrite_metadata() = "gs_host_fixture_overwrite_metadata";
 extern fn mode(provider: u32, value: u32, rows: u64) = "gs_host_fixture_mode";
 extern fn raw_counts(provider: u32, calls: u64&, begins: u64&, nexts: u64&, ends: u64&, reason: u64&) = "gs_host_fixture_counts";
-extern fn guarded_export() -> i32 = "gs_host_fixture_guarded_export";
 extern fn cancel_after_publish(token: u64, generation: u64) = "gs_host_fixture_cancel_after_publish";
-var ordinary_entries: u64 = 0;
-export fn goose_sql_host_fixture_ordinary() -> i32 { ordinary_entries += 1; return 0; }
 struct Counts { calls: u64 = 0, begins: u64 = 0, nexts: u64 = 0, ends: u64 = 0, reason: u64 = 0 }
 fn counts(provider: u32) -> Counts {
     var result = Counts {};
@@ -400,7 +397,7 @@ fn main() {
         assert(gs_host::admit(b,owner,gs_memory::QUERY,1048576,lease).status == 0);
         scalar_cases(r,b,tracker,lease);
         provider_cases(r,b,tracker,lease);
-        assert(ordinary_entries == 0 && guarded_export() == 0 && ordinary_entries == 1);
+        assert(gs_host_native::api_guard() == 0);
         assert(gs_host::close(r,b,gs_host::Activity {}) == 0);
         assert(gs_host_pool::release_registry(pool,b,handle) == 0);
         assert(gs_host::release(b,lease) == 0 && gs_memory::close(b,owner) == 0);

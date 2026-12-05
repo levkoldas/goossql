@@ -21,7 +21,7 @@ const COUNT: i64 = 26;
 const ROOT_CHARGE: u64 = 2048;
 const SLOT_CHARGE: u64 = 640;
 const REGION_CHARGE: u64 = 128;
-const UNITS: u64[26] = [128,96,32,112,96,8,48,32,1024,32,16,112,48,48,16,16,16,8,48,128,96,24,32,64,8,1];
+const UNITS: u64[26] = [128,96,32,112,96,8,48,32,1024,32,32,112,48,48,16,24,16,8,48,128,96,24,32,64,8,1];
 struct Handle {
     store: u64 = 0, owner: gs_memory::Handle = gs_memory::Handle {},
     index: i64 = -1, generation: u64 = 0

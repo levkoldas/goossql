@@ -9,25 +9,50 @@ evidence is unresolved. There are no reduced implementation profiles.
 
 | ID | Deliverable | Current state |
 |---|---|---|
-| R01 | Goose-native compiler, execution, indexes, transactions, recovery | Unresolved |
-| R02 | Qualified durable storage and acknowledged-commit guarantee | Unresolved |
-| R03 | Complete included relational SQL | Unresolved |
-| R04 | Atomic constraints, indexes, triggers and migrations | Unresolved |
-| R05 | Checked memory, capacity, work, file and nesting limits | Shared broker/slabs and metered kernels verified; whole-engine admission unresolved |
-| R06 | Exact C ABI, independent native consumers, Goose package, shell | Unresolved |
-| R07 | Backup, restore, compaction and structured inspection | Unresolved |
-| R08 | Independent codecs, differential SQL, crash testing | Unresolved |
-| R09 | All section 24 features integrated before completion | Unresolved |
-| R10 | Current-only contracts, precise mismatch rejection | Unresolved |
+| R01 | Goose-native compiler, execution, indexes, transactions, recovery | Current Linux SDK and transaction/storage tests pass; full production and native recovery acceptance open |
+| R02 | Qualified durable storage and acknowledged-commit guarantee | Blocked at native qualification; no qualified platform |
+| R03 | Complete included relational SQL | Seeded typed differential subset passes; not an exhaustive dialect matrix |
+| R04 | Atomic constraints, indexes, triggers and migrations | Combined private transaction, index, cascade and trigger cases pass; native and full combination evidence open |
+| R05 | Checked memory, capacity, work, file and nesting limits | Fixed-budget million-row preloads and dirty-write refusal verified; exhaustive reservation failure and recoverable compiler-runtime allocation open |
+| R06 | Exact C ABI, independent native consumers, Goose package, shell | Linux ABI 2 and version discovery verified; current native target execution open |
+| R07 | Backup, restore, compaction and structured inspection | Implemented and partially verified; native writable publication/inventory scenarios blocked |
+| R08 | Independent codecs, differential SQL, crash testing | Whole-image physical verifier and typed SQL subsets pass; native SQL cuts and full malformed corpus open |
+| R09 | All section 24 features integrated before completion | Cross-feature evidence recorded below; not all mandatory acceptance cases executed |
+| R10 | Current-only contracts, precise mismatch rejection | Independent multilevel fixtures, SQL writer and modeled compactor agree; exact full golden corpus open |
 
 ## Compiler and language gates
 
 The current build pins [Goose v2026.5](https://github.com/aardappel/goose/releases/tag/v2026.5)
 at source commit `3fcfb2fd38d8b96d21d7e6baa32c666ce0d60d22`. The bootstrap
-builds `build/tools/goose-v2026.5/goose` and still runs the concrete-root/opaque-alias
-regression. The earlier evidence collected with `build/tools/goose-pinned/goose`
+builds `build/tools/goose-v2026.5/goose` and runs concrete-root and warm native
+header-cache regressions in both linked and JIT builds. Earlier evidence
+collected with `build/tools/goose-pinned/goose`
 used patched commit `495f9e6235170f53309c60dabf46b9fe31e6704f`; it does not
 establish compatibility with v2026.5. See the [current build status](../README.md#build).
+
+Clang rejected the previous generated SQL SDK because the exact binary64
+rounder handed a one-byte-aligned Goose local to libc `frexp`. The pinned
+standard-library patch decomposes the IEEE-754 bits by value instead.
+Debug and linked literals/casts passed tie-to-even, adjacent subnormals
+and normals, underflow, and maximum finite cases. Generated C passed
+`-Werror=align-mismatch`; the public and malformed-input fixtures passed
+(`binary64-alignment-sdk-1796452975972854143`).
+
+SDK build fingerprints include both generated Goose artifacts. The Linux
+shell checked them against disk and its own version report; the two
+cross-SDK fingerprints matched their emitted inputs and 72-symbol export
+tables. Modifying either artifact alone changed the fingerprint. The macOS
+and Windows binaries were not run (`cross-sdk-1796453171219794615`,
+`sdk-generated-fingerprint-negative-1796453176423245266`).
+
+On Linux, the current compiler typechecks `src/c_api.goose` and
+`tests/unit/engine_schema_prepare.goose` after giving schema compilation local
+query owners. With `TMPDIR="$PWD/build/tools/tmp"`, `make -j2 all check-public
+check-shell-csv check-inventory-memory build/tests/engine_schema_prepare_debug`
+passed, followed by `build/tests/engine_schema_prepare_debug`. The then-current
+ABI 1 SDK had 73 exports; all twelve static/shared C consumers and
+the memory inventory scenario passed. This superseded the compiler build blocker
+only; native persistence and full cross-interface acceptance remain open.
 
 The original Goose v2026.4 binary, runtime `dce889723a23`, SHA-256
 `3d584165b790da8aab9169936b9c97262f0be6537866825f02e12169fad9251c`,
@@ -122,8 +147,8 @@ For the compiler used by the current build, see the [build instructions](../READ
 | aggregate, window | Exact final-range integer sums/averages, decimal ties, finite compensated doubles, owned extrema, peers, clipped/empty ROWS, offsets and deque eviction |
 | spill | Independent multi-row DATA golden, CRC/identity/framing rejection and bounded cancellation |
 
-The current-only statistics revision 2 registry is 22,642 bytes; SHA256 is
-`d2bf87b118960a47b42a0b5cfaba2ef0dc63bf7da5952ab2d35ffa0cd264874d`.
+The current registry is 22,736 bytes; SHA256 is
+`b90ab8c026079b00003395fa968a60f85b3bf9d8e09513ebc29102509739029c`.
 `gs_format::production_contract()` and current-identity wrappers bind production
 identity codecs to that registry. Explicit foreign-contract codecs remain for
 negative fixtures. Revision 2 adds independent per-index population/sample and
@@ -264,7 +289,7 @@ before the latest preparation, deferred-input, aggregate/window and spill
 integrations were added. It is not a current whole-inventory receipt, nor does
 it establish the complete SQL engine, durable pager, public API or shell.
 
-## SQL production coverage (all unresolved)
+## SQL production acceptance coverage
 
 - Query: SELECT, DISTINCT, star/qualified star, aliases, FROM, WHERE, GROUP BY,
   HAVING, ORDER BY directions/null placement, LIMIT/OFFSET.
@@ -296,7 +321,7 @@ it establish the complete SQL engine, durable pager, public API or shell.
   arithmetic, EXTRACT, CURRENT_TIMESTAMP and all section 24 JSON functions.
 - Precise recognition/rejection of excluded syntax and features.
 
-## Persisted records and algorithms (production integration unresolved)
+## Persisted-record and storage acceptance coverage
 
 - Exact registry and digest; identity/state pages; typed page headers/checksums.
 - Slotted internal/leaf table/index/catalog pages; separators and sibling links.
@@ -321,7 +346,7 @@ it establish the complete SQL engine, durable pager, public API or shell.
 - Statement-start mutation materialization; constraints/final checks; mutation
   versions; explicit trigger/cascade work stack; deferred repair; affected counts.
 
-## Section 24 (all unresolved)
+## Section 24 required acceptance coverage
 
 | Feature | Mandatory combined evidence |
 |---|---|
@@ -334,7 +359,7 @@ it establish the complete SQL engine, durable pager, public API or shell.
 | Arrow | Every scalar, independent lifetime, moved structs, foreign-thread release, two consumers |
 | Incremental backup | Source pin, bounded steps, nonblocking locks, cancel/fault publication |
 
-## API groups (all unresolved)
+## API groups requiring acceptance evidence
 
 Runtime init/shutdown/version/capabilities; connection open/close/state/limits/
 memory; prepare/binding/metadata/row and batch step/column/copy/reset/finalize;
@@ -379,9 +404,28 @@ requiring explicit casts; there is no lossy fallback. The verified binder rule
 `INPUT_JOIN_COALESCE` preserves both input descriptors and waits for independent
 shared parameter constraints before deriving their common result. Other joins
 and ordinary COALESCE retain their existing descriptor rules.
-The public header assigns `GS_SUBCODE_SCALAR_CARDINALITY=1` under GS_RANGE;
-zero means no finer classification. Header compilation passed; integrated
-public SQL diagnostic delivery is still unresolved.
+The public header assigns `GS_SUBCODE_SCALAR_CARDINALITY=1` and
+`GS_SUBCODE_DIVIDE_BY_ZERO=2` under GS_RANGE; zero means no finer
+classification. The exact registry also records the arithmetic distinction.
+
+Division and remainder errors passed in the scalar oracle, typed table lanes,
+generated-column rewrite, and public shell, C and Goose consumers, including
+NULL operands, signed zero, overflow and surviving rows after rollback.
+Evidence: `divide-by-zero-1796483096595625740`,
+`divide-by-zero-verified-1796483643292142457` and
+`divide-by-zero-ddl-1796483656574024729`.
+
+One independent CAST matrix is shared by the shell and differential fixtures:
+34 allowed conversions, 30 rejected pairs, all 64 typed NULL conversions and
+10 invalid-value cases. All three interfaces agreed on descriptors, values,
+and structured execution diagnostics (`sql-differential-1796483643458185113`).
+
+The static/shared C and independent Goose consumers read the prepare-time
+`DECIMAL_DIV` hint from the connection diagnostic. The shell displays the
+same hint without printing operand values; decimal remainder does not get
+that hint. Binder debug/release, public consumers, SQL differential and
+shell memory fixtures passed (`decimal-division-hint-1796483856264477859`,
+`decimal-division-binder-1796483856265654494`).
 
 The current `values` debug fixture passed a 2049-field internal execution-row
 roundtrip, including NULLs and fields beyond index 1024. Generic rows retain the
@@ -579,23 +623,27 @@ pin orchestration and compaction remain unfinished.
 
 
 
-## Distribution and completion evidence (all unresolved)
+## Remaining completion evidence
 
-- Static/shared libraries, exact public header, independent external C and Goose
-  consumers, sample inventory application and API-driven shell.
-- CSV import/export, type-preserving JSON export and stable shell exit classes.
-- Independent format/numeric/relational oracles; T01–T52 and F01–F12 expanded
-  fixtures; I01–I16 executable invariants; complete transition/failure coverage.
-- Deterministic volatile/durable VFS model; real interruption/locking tests;
-  corruption fuzzing, reservation faults, cancellation, lifetime/resource churn.
-- Debug/release, generated C/native sanitizers, Linux/macOS/Windows target matrix;
-  unexecuted platform qualification must remain explicitly unverified.
-- Million-row seeded generator, workload suite, raw baseline, logical checksums,
-  memory/retained capacity, durability and peer-comparison settings.
-- SQL/API/error/lifecycle/format/operations manuals; reproducible build and full
-  verification commands; current-contract goldens and mismatch preservation.
-- Complete integrated inventory scenario in section 28; requirement-to-current-
-  code/test evidence audit before declaring completion.
+- The static/shared SDK, independent C and Goose consumers, shell, CSV and
+  typed JSON are exercised below. Execution on Windows/macOS and complete
+  host, error and lifecycle acceptance remain open.
+- The [conformance evidence map](#conformance-evidence-map) accounts
+  for T01–T52, F01–F12 and I01–I16. Its partial and blocked rows are
+  outstanding acceptance work, not passing cases.
+- The deterministic storage model and real primitive interruption campaigns
+  do not qualify actual SQL recovery. Full native fault, corruption,
+  cancellation and resource coverage remains open.
+- Debug/release and sanitizer evidence must cover the current source and all
+  qualified targets. Cross-linking is not qualification.
+- Both fixed-budget million-row tuning datasets passed memory admission.
+  The complete measured matrix, including million-row holdout and native
+  durability settings, remains open.
+- The manuals, current-format fixtures, and integrated inventory scenario
+  still need complete coverage. In particular, native writable inventory,
+  recovery, backup, restore and compaction remain gated.
+- Offline migration's staged plan and unqualified refusal are covered below;
+  native interruption and publication are not qualified.
 
 ## Research decisions
 
@@ -669,6 +717,62 @@ pin orchestration and compaction remain unfinished.
   copied logical corruption. Verification consumes the original shared I/O
   budget and restores cancellation masking. Native durable publication remains
   unqualified (`qualified_durable=0`); these are not published-database proofs.
+- `make bench-cache-policy` captured 2,737 native read-only SQL page
+  demands, including 271 verified index probes and eight scans with 59
+  distinct low-priority pages. Per-statement hits and misses matched the
+  unmodified SDK. At 16, 24, and 32 CLOCK frames, total misses were 686, 583,
+  and 502. At the same respective byte ceilings, the modeled S3-FIFO held
+  one fewer frame at each size and missed 677, 429, and 383 times. CLOCK
+  had fewer scan misses at each size. Retain production CLOCK: one small
+  trace with a mixed result does not establish a robust win, and there is
+  no native S3-FIFO timing or pin-contention evidence. Replay follows
+  [Yang et al.](https://doi.org/10.1145/3600006.3613147)
+  (`cache-policy-1796475314485401170`).
+- Newly created indexes use the sequential sorted page writer rather
+  than repeated insertion. Independently decoded output from 96 rows had
+  six leaves; every nonfinal leaf used 3,616 of its 4,032 available bytes.
+  Native read-only FULL integrity and the descending covering range
+  agreed with typed expectations. The storage, schema DDL, engine DDL and
+  SQL differential fixtures passed, including transactional rollback and
+  index retirement (`sorted-index-load-1796475576996508950`). The sorted
+  writer follows [PostgreSQL's sorted bulk build](https://github.com/postgres/postgres/blob/master/src/backend/access/nbtree/nbtsort.c).
+- Populated-index backfill and independent prospective validation both use
+  the quota-governed sorter. The public C test verifies a 768-row partial
+  covering build, a late UNIQUE failure, temporary-byte quota refusal,
+  prior transaction visibility and scratch cleanup before successful return.
+  Under the unchanged default work grant, the covering build and validation
+  completed at 87,935,240 work units and 6,808,640 spill bytes written. The
+  initial seekable-run implementation exhausted 100,000,000 units after
+  writing 17,530,820 spill bytes without finishing. Sorted runs need only
+  sequential access; they now use one file per run without an index, consistent
+  with [PostgreSQL's sequential final merge](https://github.com/postgres/postgres/blob/master/src/backend/utils/sort/tuplesort.c).
+  `make check-ddl-spill check-canonical-image check-sql-differential check-public
+  check-integrity check-compaction-image` and the dedicated sorter, row-store,
+  executor and DDL/ANALYZE/transaction/mutation fixtures passed
+  (`ddl-sequential-runs-1796478443305797861`). This uses native scratch I/O,
+  not qualified native SQL writes.
+- Populated table rewrites stream one cell at a time into an unpublished
+  replacement tree instead of retaining a table-sized array of cells.
+  A generated-column failure on row 3 rolled back already allocated overflow
+  and leaf storage without changing the original layout. The independent
+  decoder compared all 36 relocated rows byte-for-byte and found 36 index
+  entries, 18 live overflow pages and 28 free pages. Native read-only FULL
+  integrity and typed SQL agreed. `make check-canonical-image check-ddl-spill
+  check-sql-differential check-compaction-image check-public`, debug and
+  optimized `schema_ddl`, debug `engine_ddl`, and `goose run
+  tests/unit/storage.goose --debug` passed
+  (`ddl-table-stream-1796479094472712996/verified.log`).
+- `make check-shell-migration` exercises the explicit offline migration plan:
+  exact typed values (including NULL, empty cells, BLOB, DECIMAL, and date/time),
+  copying from a locked native read-only image, retained committed batches
+  after a UNIQUE failure, and single-TRUE read-only checks. A DELETE with
+  RETURNING cannot act as a check. The real unqualified command refused both a
+  missing and existing destination without staging or modifying either path.
+  The shell memory and version checks passed as well
+  (`offline-migration-1796476141258632789`). ASan/UBSan with leak checking
+  also passed for the shell and C driver linked to the normal SDK
+  (`offline-migration-host-sanitizers-1796476215747921290`). Neither result
+  qualifies native publication or crash safety.
 - Initial creation passes `python3 tests/abi/database_create.py` against both
   `build/tests/database_create_debug` and `build/tests/database_create_release`.
   The decoder independently checks CRC32C, the current registry, UUID,
@@ -943,10 +1047,10 @@ budget was relaxed.
 
 ### Cross-target shared SDK boundary
 
-Complete x86-64 Windows and Darwin core/boundary libraries link with the current
-public header annotations. Actual PE exports and the LLVM-linked Mach-O export
-trie match all 73 documented functions. Darwin's install name is
-`@rpath/libgoossql.dylib`; its build recipe generates an exact header-derived
+The historical x86-64 Windows and Darwin libraries linked with the public
+headers of that build. Actual PE exports and the LLVM-linked Mach-O export
+trie matched its 73 functions. Darwin's install name was
+`@rpath/libgoossql.dylib`; its build recipe generates a header-derived
 export list. `build/validation/cross-sdk-evidence.json` records artifact hashes,
 tool versions, earlier linker failures and unexecuted/unqualified target scope.
 The Zig Mach-O linker omitted the supplied export-list option; `ld64.lld` with
@@ -975,5 +1079,1733 @@ Debug/optimized page-kernel and private-storage transaction/ordered-map checks
 pass, followed by the independent codec campaign. The storage fixture now uses
 1,024 rather than 512 sorted rows to continue forcing a parent split; its
 three-level-tree assertion and rollback/cursor checks remain intact. The
-candidate still requires dependent integration checks and relevant measured
-packing/admission improvement before acceptance.
+historical balanced baseline profile in `benchmark-million-profile-1794823022`
+reported 647,630,720 bytes of private pager capacity after cleanup against
+647,636,276 configured bytes. The 5,556 bytes left cannot admit another
+8,320-byte committed frame; this identifies the likely limit but does not
+capture the precise rejecting allocation.
+
+On the same 1,000-row dataset, `benchmark-preload-smoke-1794823019` (balanced)
+and `benchmark-append-smoke-1794823023` (candidate) returned the same typed
+point-query checksum. Private live and retained capacity fell from 1,225,216
+to 859,840 bytes, a 29.8% reduction. These historical runs do not establish
+million-row admission, holdout behavior, or a latency improvement.
+
+On the v2026.5 Linux build, `goose run tests/unit/tree_page.goose --debug`
+passes. The 100-row memory point checkpoint
+`benchmark-scaled-1796408434321407450` passes preload and typed result
+verification. It is a partial matrix without holdout validation. The earlier
+current-build 1,000-row attempt at `benchmark-current-memory-1796407659025088239`
+hit its 30-second per-child preload deadline on the three recorded recursive
+cases and was interrupted before the point result. Those are not SQL-result
+mismatches or completed performance samples.
+
+The optimized v2026.5-goossql SDK and driver (`-O2 -march=native -mtune=native`)
+passed all six Goose/SQLite memory combinations for `point.unique.existing`
+at 100 rows on a uniform tuning input and separate uniform/Zipf-like holdouts
+(seed 20261115). `benchmark-optimized-point-1796415603842697215` retains
+typed preflight, measurements and exact build provenance. This verifies one
+workload on two distributions, not full benchmark or million-row admission.
+
+### Page checksum cost
+
+The checksum byte step now uses a 1 KiB immutable
+[RFC 3720 CRC32C table](https://www.rfc-editor.org/rfc/rfc3720#appendix-B.4).
+This retains O(n) time with a smaller constant and O(1) additional storage, no
+page copies, and the same work consumption, poll cadence and file bytes. The
+[larger slicing-by-eight table](https://github.com/golang/go/blob/master/src/hash/crc32/crc32_generic.go)
+and platform dispatch are not needed for this improvement.
+
+Three paired release-kernel runs over 2,048 4 KiB pages had the same checksum
+sum and work charge. Median elapsed time was 123.9 → 26.1 ms unmetered and
+121.5 → 25.8 ms metered (`crc-portable-1796416966962643927`). These are kernel
+measurements, not database latency. `goose run tests/unit/{pages,tree_page,
+page_cache,spill,recovery}.goose --debug` (one command per file), `make -j2
+check-model check-bench-recovery CFLAGS='-O2'`, and `goose build
+tests/unit/storage.goose -o build/tests/storage && timeout 35 build/tests/storage`
+passed. `make -j3 check-public check-sql-differential bench-native
+CFLAGS='-O2 -march=native -mtune=native'` passed, followed by six 100-row
+memory point/tuning/holdout cases (`benchmark-crc-point-1796416979671362541`).
+
+The same optimized build passed 16 typed checks for point lookup and recursive
+chain on 250-row uniform/Zipf-like tuning and holdout inputs, both Goose SQL
+and SQLite (`bench-scaled-crc-1796417223011481193`). Earlier recursive
+failures at 1,000 rows were preload timeouts, so this is new scaled evidence,
+not a pass at the earlier size or the specified million-row scale.
+
+### Private pager capacity
+
+The pinned native compiler appends frames in place in a reserved data stack;
+it does not allocate a second backing array on growth. The previous 8,320-byte
+charge counted two frame strides. The broker now bounds each 4,147-byte native
+stride with 4,160 bytes, including the frame fields and alignment. It still
+charges committed and dirty owners separately and keeps older bucket arrays
+charged while they are retained. This changes accounting, not the page format,
+configured budgets, or OS/RSS measurement.
+
+The 64-page private commit in `tests/unit/pager_frame_budget.goose` hit
+`LIMIT` on the old build (321,216 bytes private retained). With identical
+327,680-byte private and 589,824-byte dirty limits it commits and reads back
+every checksummed page; retained capacity is 308,736 private and 274,560 dirty
+bytes. `goose run tests/unit/pager_frame_budget.goose --debug`, its compiled
+release fixture, optimized `tests/unit/storage.goose`, and `make -j2
+check-pager CFLAGS='-O0'` passed. This does not establish admission of the
+million-row workload.
+
+With the corrected charge, `make -j3 check-public check-sql-differential
+bench-native CFLAGS='-O2 -march=native -mtune=native'` passed. The point lookup
+matched for eight Goose/SQLite combinations across the two 100-row
+distributions and separate tuning/holdout seeds
+(`benchmark-pager-capacity-1796419221915920637`). `scan.integer` also matched
+for 16 combinations with Goose, SQLite, DuckDB and H2
+(`benchmark-all-peers-scan-1796419500537952188`). These are typed, partial
+in-memory comparisons; the DuckDB and H2 timings include their wrappers.
+
+### Process-crash outcome oracle
+
+`make check-native-interrupt` passes four oracle regressions and 116 real
+primitive process interruptions (`native-probe-1796407598112225107`). The SQL
+campaign now checks the exact inventory after recovery and before UUID replay,
+attributes COMMIT_UNKNOWN to the marker-sync EIO, and rejects duplicate
+writes during replay. `process-sql-gate-1796407599346570723` failed at seed
+creation with `qualified_durable=0`; no native SQL recovery case executed.
+
+The process and KVM SQL oracles now require independently specified typed
+inventory images, not output learned from an uninterrupted run. `make
+check-native-interrupt` passed seven oracle regressions and 116 real Linux
+primitive interruptions (`native-probe-1796416045205571312`). The existing
+guest boot and one real emulated-device cut passed
+(`vm-probe-oracle-1796416046349760022`). A fresh guest with the actual SDK
+inventory executables provisioned and booted, then failed seed creation with
+`qualified_durable=0` (`vm-sql-gate-1796416046349760022`). This does not
+execute a native SQL power-cut case or qualify any adapter.
+
+`make check-bench-recovery` now runs the independent journal decoder against
+real PREPARED/COMMITTED fixture bytes. It distinguishes torn markers from
+checksum-valid contradictory markers, rejects foreign identities, changed
+prepared bodies and extra markers, and leaves engine files untouched. The
+KVM SQL oracle uses it on the journal captured before SQL recovery to resolve
+cuts between the marker write and sync. The revised guest runner passed the
+real primitive smoke (`vm-journal-probe-1796416495052232100`); the SQL guest
+again stopped at the actual qualification gate (`vs-1796416527576651729`), so
+the guest's SQL journal-capture path remains unexecuted.
+
+Separate native CLI operations and `validation/native/publication.py` now
+exercise initial creation, backup, restore and compaction as isolated
+new-path publications. `make check-native-interrupt` passed seven transaction
+oracle and eight publication-oracle tests, plus 116 real primitive cuts
+(`native-probe-1796418001501771979`). `make -C examples/inventory all`
+and `examples/inventory/inventory memory` passed. The actual publication
+campaign (`process-publication-1796418004889370288`) failed seed creation
+with `qualified_durable=0`. Native SQL publication, replacement cuts, and
+administrative VM cuts remain unresolved.
+
+### Independent Goose source consumer
+
+The source SDK now has a public `goossql.api` module over the same engine as
+the C library. The separate base import does not load the engine's global
+arena for kernel-only applications. The pinned v2026.5 compiler build
+qualifies owner-parameter component ordinals by their concrete root type in
+`tools/goose-component-roots.patch`; it does not disable lifetime checking.
+The full SDK on the unpatched compiler crashed specializing the row-store
+slab release. The patched compiler reports `v2026.5-goossql` and passes the
+root-component smoke check in `tools/bootstrap_goose.sh`.
+
+`goose run tests/unit/vector_pool.goose --debug`, `make -j3
+build/tests/query_rows check-inventory-memory check-public
+CFLAGS='-O2 -march=native -mtune=native'` and `python3
+tests/abi/query_fixtures.py build/tests/query_rows` passed. The Goose consumer
+checks exact-size copies, row lifetime, busy close and invalid handles. The independent report built
+in a copied project matches the expected typed inventory report
+(`inventory-memory-1796414911731448194`). This is memory-only host evidence;
+the native source/backup/restore/compaction report matrix is still open.
+
+`make -j3 check-public check-shell-csv check-inventory-memory
+check-sql-differential CFLAGS='-O2 -march=native -mtune=native'` passed after
+the C and Goose APIs adopted one typed-input execution and rollback path.
+The Goose consumer checks copied input ownership, atomic rollback with
+its diagnostic effect, per-input autocommit, and query cleanup. The fresh
+copy (`inventory-memory-1796416240611858958`) and shell differential
+(`sql-differential-1796416004320414053`) also passed. `goose run
+tests/unit/engine_transaction.goose --debug` and `goose run
+tests/unit/recovery.goose` passed; the separately chained debug storage
+stress test did not finish within the combined 240-second deadline.
+
+`make -j3 check-public build/tests/goose_facade build/tests/engine_connection
+CFLAGS='-O0'` and the individual compiled fixtures passed, including
+`python3 tests/abi/query_fixtures.py build/tests/engine_connection` for
+read-only native open. C and Goose share quota, transaction-state and
+statement-counter reporting. A retired pager reports retired rather than
+cleanup pending; a normal explicit transaction still reports its live state.
+
+`make -j3 check-public build/tests/goose_facade CFLAGS='-O0'` and
+`python3 tests/abi/query_fixtures.py build/tests/goose_facade` passed after
+sharing create/open diagnostics and the typed integrity and backup lifecycle.
+The fixture checks actual QUICK/FULL integrity, rejects stale job tokens and
+memory-only backup/restore, and observes the real native create gate.
+
+`make -j3 check-public check-arrow-consumers build/tests/goose_facade
+CFLAGS='-O0'` and the compiled Goose fixture passed the native scalar/provider
+and Arrow lifetime checks. Foreign-thread release after connection close
+worked, and both PyArrow 26.0.1 and nanoarrow 0.10.0.dev0 consumed batches.
+The `make -j3 check-public check-sql-differential build/tests/goose_facade
+CFLAGS='-O0'` rerun also passed, including cancellation generation, quota
+accounting and spill authorization in the compiled Goose fixture. Identical
+statement sequences went through the shell, the C SDK and the Goose source
+package: all three matched SQLite for 104 seeded typed queries after committed
+savepoint rollback and full transaction rollback
+(`sql-differential-1796418731144536526`). This is an in-memory subset, not
+native or all-dialect qualification.
+
+### Independent current schema wire
+
+`python3 tests/model/test_schema_expression_codec.py`, `python3
+tests/model/test_catalog_codec.py`, and `make check-schema-format CFLAGS='-O0'`
+passed. The production decoders agree with independently specified values and
+error classes for 179 expression and 204 catalog cases, including all six
+record kinds. The ordinary `check-model` target includes this comparison.
+`python3 -m validation.decoder.statistics build/tests/administrative_analyze`
+also decoded the actual 80-row persisted statistics fixture. The statistics
+decoder accepts each unknown bound independently and distinguishes a foreign
+sampling revision from corruption. Record decoding does not prove cross-object
+references, physical roots, or canonical SQL rebinding.
+
+`make check-inventory-format CFLAGS='-O2 -march=native -mtune=native'` exercised
+the actual Linux read-only SDK against an independently built empty image and
+six independently checksummed format/registry mismatches. No existing bytes
+or names changed and no artifact other than the persistent lock was added.
+`examples/inventory/inventory memory` passed with the same SDK.
+
+### Mutation interaction evidence
+
+`make -j2 build/tests/engine_statement_debug build/tests/engine_statement
+CFLAGS='-O0'` and both executables passed. They exercise generated stored and
+virtual values changed by FK cascades and by their rollback, partial-unique
+predicate transitions (TRUE, FALSE and UNKNOWN), and trigger timing with
+RETURNING. A failed implicit deferred commit publishes no row and rolls back
+both writes; a failed explicit COMMIT leaves the changed row and audit row
+visible in the transaction until repair and successful COMMIT. These are
+memory transactions, not native recovery evidence.
+
+Before the RETURNING fix, the compiled public cancellation fixture reproduced
+`CANCELLED` with effect `UNCHANGED` after a committed private write. The
+implementation now retains the completed write effect independently of the
+last diagnostic. `make -j2 check-public check-sql-differential
+check-inventory-format check-arrow-consumers build/tests/goose_facade
+CFLAGS='-O0'` and `python3 tests/abi/query_fixtures.py
+build/tests/goose_facade` passed. Static/shared cancellation verifies both
+autocommit and explicit writes, plus the second Arrow batch hitting a byte
+limit; affected counts and exact visible rows survive. This checks effect
+reporting, not physical durability. The debug/release engine statement
+fixtures and `goose run tests/unit/statement_pool.goose --debug` also passed
+after the fix.
+
+`make check-sql-malformed CFLAGS='-O0'` passed 352 deterministically seeded
+UTF-8/NUL cases inside SQL literals, quoted identifiers and comments.
+It also checks exact SQL-byte and token budget boundaries, no returned
+statement on failure, original diagnostic class, no pending reservations or
+grants, and a successful subsequent query.
+
+`make check-sql-peer-differential CFLAGS='-O0'` passed 104 seeded typed queries
+through all three Goose SQL interfaces, compared with SQLite, pinned DuckDB
+and a scratch PostgreSQL cluster (`sql-peer-differential-1796420793947746377`).
+This is a shared SQL subset, not an exhaustive dialect conformance claim.
+
+### Object identity boundaries
+
+The canonical registry reserves the exhaustion marker for database state:
+the preceding ObjectId is the last issuable live object. Catalog records,
+references, owner headers and catalog tree keys reject the marker as a live
+identity. A catalog record also rejects a creation sequence different from
+its ObjectId minus 15. Neither rule changes the canonical format.
+
+`make -j2 check-model check-registry check-bench-recovery CFLAGS='-O2'`
+passed, including 181 expression cases, 207 catalog cases and 3,552 page
+mutations. The debug catalog and tree-page fixtures accepted the last live
+ID, then rejected allocation past it and leaf/internal use of the sentinel.
+The release storage fixture and the public read-only identity checks passed.
+Catalog overflow ownership now uses the same live ObjectId domain. The
+independent decoder and page fixture accept the last live ID and reject
+the exhaustion marker. The same model and registry command passed with
+3,696 page mutations, as did the debug page, tree-page and catalog fixtures.
+
+### Current C discovery and native package builds
+
+ABI 2 consolidates version and build inspection in `gs_version_info`.
+An ABI-only call uses fixed-width arguments; full details add the registry,
+compiler, build inputs and native qualification before runtime initialization.
+The output never claims durability from primitive presence. Exact Linux
+dynamic exports number 72. `make check-public check-version-info CFLAGS='-O0'`
+passed: both linked library forms reject the wrong record size/revision,
+the shell report matches the independent registry and manifest hashes, and
+the manifest authenticates both the static and shared SDK binaries.
+
+The pinned compiler's old native-object cache fingerprinted C sources and
+the sidecar but not included headers. A warm Goose consumer consequently
+received ABI 1 callback records from cached C after the header moved to ABI 2.
+The declared native-only headers now invalidate those objects without
+injecting conflicting C declarations into generated Goose code.
+The bootstrap header-only test passed for AOT and JIT in both edit orders.
+`make check-goose-native CFLAGS='-O0'` and `python3
+tests/abi/query_fixtures.py build/tests/goose_facade` passed on the rebuilt
+compiler. The latter is independent of the copied inventory build.
+
+### JSON resource admission
+
+The old public C SDK accepted a 65,537-node JSON document under a 2 MiB
+query cap and reported only 14,052 bytes of peak retained query workspace.
+The same probe after the fix returns `LIMIT` and reports 2,097,152 bytes.
+JSON execution reserves capacity against the connection before growing the
+offset tree, decoded text, or pointer token. Its owning scratch ends before
+the charge is released. This includes scalar evaluation from schema programs.
+
+`make -j2 check-sql-malformed check-public check-version-info
+check-inventory-format CFLAGS='-O0'` passed. The public regression compares
+the same input under both normal and constrained limits, checks the
+diagnostic and peak, and resets the statement for a successful follow-up.
+It also covers malformed syntax, decoded duplicate names, all 32 raw control
+bytes, malformed pointers and the 256/257-level nesting boundary. Debug
+JSON, conversion, VM, binding and generated-row kernel checks also passed.
+
+The public regression also inserts two rows through a stored generated
+`JSON_VALID` column. Under the 2 MiB cap it reports a transaction rollback,
+preserves neither row, and leaves no live query bytes after statement cleanup.
+The same input commits both rows without that cap; a follow-up valid write
+passes under either setting.
+
+### Whole-image, publication and cross-target evidence
+
+`make check-schema-format check-compaction-image CFLAGS='-O0'` passed.
+The independent decoder checks identity before state, retained row layouts,
+index keys and INCLUDE rows, separator minima, level/range consistency,
+sibling links and exclusive ownership of every page. It verifies a
+checksummed multilevel independent fixture and both a production pager
+image and its compacted successor from the deterministic filesystem
+model. The modeled writer's 8 rows and 4 index entries survive; overflow
+pages still decode, free trunks disappear and the UUID changes. This is
+physical verification, not SQL-semantic verification or native persistence.
+
+`make check-canonical-image CFLAGS='-O0'` also passed. This second fixture
+creates the schema through ordinary SQL against a private pager, rather
+than assembling catalog records by hand. The independent verifier and
+the actual native read-only shell both accept its 11 pages, retained
+layouts, generated column, view, trigger and partial INCLUDE index.
+FULL integrity and exact ordered typed results pass; the image hash is
+unchanged. Evidence: `canonical-image-1796425279148073749`. This proves
+read-only compatibility, not native writes or recovery.
+
+The expanded SQL writer fixture adds a deferred foreign key repaired before
+commit and persists all eight scalar types in rows and a composite index.
+The independent decoder and native FULL integrity agree on 15 pages, 11 table
+rows, 13 index entries, and two overflow pages. Readback covers the BIGINT and
+calendar extrema, exact DECIMAL scale and coefficient, positive canonical zero
+from a negative DOUBLE literal, bytewise-distinct UTF-8 spellings, empty BLOB
+and NULL. Evidence: `canonical-image-1796426307668732377`.
+
+`python3 bench/test_recovery_fixture.py build/bench/librecovery_fixture.so
+build/public/goossql` checked both independent PREPARED (torn state page)
+and COMMITTED (valid new state page) fixtures. The native read-only shell
+returned `RECOVERY_REQUIRED` before executing SQL, preserving both files,
+inodes and publication names. `python3 tests/integration/inventory.py
+--mode readonly-format --output <new-directory>` also passed all six
+checksummed identity mismatches with a sidecar present: the native reader
+returned `FORMAT_UNSUPPORTED` first and preserved both artifacts. The
+ordinary namespace lock is allowed in both tests; neither performs
+writable recovery.
+
+The Linux publication campaign now includes closed-destination replacement
+for backup, restore and compaction. `python3 validation/native/test_publication.py`
+passed 13 oracle cases for exact typed state, retained bytes and names,
+descriptor roles, and process exits. The real campaign
+`process-publication-replace-1796424361190119071` refused seed creation
+with `qualified_durable=0`; it executed no SQL publication cuts.
+
+`cross-sdk-abi2-1796423469971531520` records current ABI 2 source and
+toolchain inputs, both static archives, exact Windows x64 and macOS arm64
+export lists (72 functions), and independently linked assertion-enabled C
+administration consumers. Neither binary was executed on those targets.
+The reproducible `make check-cross-sdk` target also passed
+(`cross-sdk-1796427720773543741`): both exact export comparisons and both
+assertion-enabled consumer links, with the tool and input hashes and
+compiler/linker commands retained.
+
+### Covering index scans and intervals
+
+The scan now reads keys and INCLUDE values directly when projection
+requirements, including residual filters and joins, are fully available.
+The fallback still reads the table for uncovered columns. The bounded
+index interval keeps the usual B+ tree seek; index-only execution avoids
+one base-tree seek per result and any overflow reads of the base row.
+The implementation follows [SQLite's index-only model](https://sqlite.org/queryplanner.html#covidx).
+
+For a full scan the planner may use a complete covering index when saved
+statistics predict less page I/O and decoding. A partial index is never
+substituted for a full table. The analyzed regression verifies all three
+rows through the full covering index while rejecting the smaller partial
+candidate; at the same 4 KiB row limit the base row would be too large.
+
+The debug engine statement, source and independent EXPLAIN tests passed.
+The engine fixture reads an exact 2,000-byte cell under a 4 KiB row bound
+while access to an uncovered column fails at the same bound. It also proves
+split, payload-only update, rollback and 2,001-byte rejection. The source
+fixture verifies a buffer-size retry does not re-decode or advance the entry.
+
+On 64 in-memory rows with 8,000-byte nonprojected BLOBs, median time for 160
+prepared indexed lookups fell from 167.7 to 80.4 ms in three runs per build.
+Both builds verified every result. The last lookup decoded 8,072 versus 73
+bytes with one row scanned and one probe in both versions. Scope is one
+warm memory microbenchmark, not the larger workload matrix
+(`covering-scan-1796424322195989316`).
+
+A valid SQL search value may be longer than any legal on-page key. The
+old shell returned `LIMIT` on each of five TEXT comparison operators while
+forced scans succeeded. Search uses the same encoder as storage, but may
+take a lexicographic prefix for the cutoff; oversized equality matches no
+stored key. The 1,024-byte storage limit is unchanged.
+
+The debug engine statement and source tests now cover all five comparisons
+with exact and oversized TEXT in both directions, and oversized composite
+BLOB bounds cutting through a zero escape. `goose run tests/unit/keys.goose
+--debug` and `python3 tests/model/foundation.py` passed, with 2,380
+independent production key comparisons and 512 key suffix comparisons.
+
+### Ordered index traversal
+
+The optimizer eliminates materialization when simple projected sort keys
+or exactly matched stored expressions follow one B-tree traversal after its
+fixed leading keys. Like
+[PostgreSQL's B-tree traversal](https://www.postgresql.org/docs/current/indexes-ordering.html),
+walking backwards reverses every key direction and NULL placement. For an
+interval, seek to the first candidate in that direction and stop at the
+opposite bound. A complete covering index can also provide order without
+an interval. A fallible or observable input still uses a blocking sort.
+
+`make -j3 build/tests/engine_statement_debug check-public
+check-sql-malformed check-version-info CFLAGS='-O0'` and
+`build/tests/engine_statement_debug` passed on the ordered-index build.
+Explicit reference sorts, descending split-leaf traversal, empty ranges,
+exact NULL placement, and mixed-direction rejection were exercised.
+Independent shell JSON verifies the backward flag and zero operator
+materialization for `index_order` (`build/tools/tmp/ordered-public-plans.json`).
+
+The matching scaled `bench/run.py` runs used 100 rows, 3 repetitions,
+`--backends goose sqlite --modes memory`, tuning seed `20261114` and
+holdout seed `20261115`. All 24 pre/post checksums matched. In
+`range.composite.covering.10`, scanned index entries fell from 44 to 10
+and sort runs from 1 to 0 across both distributions and both seeds.
+Goose's observed case medians moved from 8.42–8.62 ms to 2.28–2.41 ms.
+The standalone range medians were smaller and mixed; this is not a
+throughput or native durability claim. Raw evidence:
+`range-covering-current-1796425519801785480`,
+`range-ordered-current-1796426529526178862`.
+
+Positive `BETWEEN` now supplies its necessary inclusive bounds while keeping
+the original predicate. It also proves matching partial-index constraints;
+`NOT BETWEEN` does not receive the same bounds. The debug engine statement,
+source and mutation fixtures and peer differential passed
+(`sql-peer-differential-1796426862614422253`). They verify endpoints,
+reverse traversal, empty or NULL-bound intervals, parameter reset/rebinding,
+and partial-index selection and rejection.
+
+An interval can now supply an exactly matched projected expression from
+its stored key, and that value can supply `ORDER BY` in either direction.
+The engine statement regression compared the optimized plan with an
+explicit reference sort, recovered an exact binary prefix twice from one
+physical key, and read it under a 4 KiB row limit from a 7 KiB base row.
+A different optional argument, an uncovered residual, or an uncovered
+ordinary projection still fetches the table row. A remaining fallible
+expression still prevents sort elision.
+
+`make -j3 build/tests/engine_statement_debug build/tests/query_source_debug
+build/tests/administrative_explain_debug check-sql-peer-differential
+check-public CFLAGS='-O0'`, the two debug executables, and `python3
+tests/abi/administrative_explain.py build/tests/administrative_explain_debug`
+passed. The public C Arrow fixture separately passed with both current
+library forms (`cc -std=c11 -O0 -Wall -Wextra -Werror -Iinclude`), checking
+ordered binary bytes, offsets and NULLs after statement finalization.
+`make check-arrow-consumers CFLAGS='-O0'` passed with pinned PyArrow and
+nanoarrow.
+
+### Selective OR access and public scalar coverage
+
+The optimizer can choose an interval for each of up to eight OR arms.
+It combines only internal row IDs and deduplicates them before probing
+the table. Two rows that compare equal in the SELECT list still both
+appear. The original predicate stays in the plan; an unindexed arm,
+a fallible predicate or an unproved partial index keeps the scan fallback.
+The approach follows [SQLite's OR access paths](https://sqlite.org/optoverview.html#or_optimizations).
+
+`python3 tests/abi/query_fixtures.py build/tests/engine_statement_debug`
+passed the physical optimized/reference comparison, open and NULL-bound
+intervals, INSERT SELECT, the eight/nine-arm boundary, and forced spill
+at 4096 bytes. Five overlapping index hits fetched four base rows, three
+with identical SQL output. The spill fixture returned count 240 and sum
+29110; the independent harness found no retained scratch files.
+`make check-shell-memory CFLAGS='-O0'` passed the public EXPLAIN graph and
+the finite scalar built-in and §10 cast matrix, including every typed-NULL
+pair and every forbidden non-NULL type pair. `make check-public` and the
+independent peer corpus also passed on this build. The latter ran 140
+relational and 176 transaction queries through shell, C and Goose
+(`sql-peer-differential-1796428705071334253`).
+The full `make shell-test CFLAGS='-O0'` still stopped at actual native
+creation (`GS_UNSUPPORTED`); the memory target does not change that gate.
+
+The 180-row paired `range.or.*` benchmark used uniform and Zipf-like
+datasets for both tuning and the distinct holdout, with three timings
+per case and the Goose/SQLite memory drivers. All 16 cases
+matched the independent typed checksums. Recorded Goose scans fell from
+80 to 4 and work from about 760,000 to 94,000. Median latency improved in
+three comparisons but regressed on uniform tuning (12.38 to 16.39 ms).
+The broker-observed live peak increased from 67,179,984 to 84,405,504 bytes:
+the existing presence directory sizes its first allocation from the full
+configured 128 MiB operator run budget, not the two observed hits.
+`range-or-1796428835163887572` is partial comparative evidence, not a
+general latency, memory or native-throughput claim.
+
+The presence directory now starts at 16 entries and grows with the actual
+number of distinct values, reusing stored hashes and spool ordinals.
+Total resizing work is linear in inserted entries and never recopies row payloads.
+The run still spills at its configured threshold. The join fixture
+interrupted a rehash and read the unchanged original, then repeated
+successfully with duplicate and NULL keys. The public C consumer used
+a 2 MiB hard query limit and 128 MiB soft operator limit, grew the
+directory, and returned the same count and sum after reset.
+
+The same paired benchmark then passed all 16 cases again
+(`range-or-adaptive-1796429646763299161`). Indexed median latency was
+2.05–2.11 ms (previously 9.29–16.39 ms); the matched forced scans were
+12.04–12.51 ms. Indexed peak fell from 84,405,504 to 67,179,984 bytes;
+the still-fixed sort buffer set the remaining floor. The typed checksums
+and four physical index/table visits were unchanged. The scoped row
+execution tests and the 140/176-query peer corpus also passed
+(`sql-peer-differential-1796429613315375808`).
+
+The packed sorter now sizes each run from the materialized input's exact
+encoded byte count, capped by the existing run budget. Empty inputs and
+zero-row Top K allocate no payload slab. The static/shared C fixture
+performed an actual 35-row sort and an empty sort under the same hard
+2 MiB limit, with no spill. Row-store, external sort, external integrity
+and engine fixtures passed through `python3 tests/abi/query_fixtures.py`
+using `build/tests/query_rows`, `build/tests/query_sort`,
+`build/tests/query_execute`, `build/tests/integrity_spill_debug` and
+`build/tests/engine_statement_debug`. The paired peer run passed again
+(`sql-peer-differential-1796429897259370632`).
+
+At the same 180-row scale, all 16 comparative cases passed again
+(`range-or-exact-sort-1796429972679781518`). With both fixes, the indexed
+plan's live peak was 520,064 bytes (initially 84,405,504); the forced
+scan's peak was 362,240 bytes (initially 67,179,984). Indexed medians were
+2.04–2.13 ms versus 11.94–12.15 ms for the forced scans, with identical
+typed checksums. These are scoped memory-mode measurements, not
+million-row or native-durability evidence.
+
+### Generated assignments and exact index limits
+
+The public shell previously rejected named generated `DEFAULT` on INSERT
+and UPDATE with the same generic TYPE error as an explicit generated
+value. DEFAULT now takes the existing candidate-row path: ordinary
+defaults are applied first and the generated dependency order runs once.
+Explicit values, including SELECT inputs and NULL, fail in prepare with
+the generated-column constraint subcode and no transaction effect.
+
+An oversized key and an oversized complete INCLUDE cell now report
+distinct limit subcodes, before encoding the rejected entry. The
+classification travels through ordinary write, upsert probe and index
+build paths. The independent static/shared C consumer checked DEFAULT
+in a named multi-row INSERT, UPDATE and UPSERT; the stored and virtual
+values agreed with the generated index. Forbidden inputs left both rows
+unchanged. It also checked a 1024-byte key, 1025-byte DML/upsert rejection
+with rollback, and 2001-byte DDL rejection with the index name reusable.
+The debug statement fixture retained the existing exact 2000-byte
+INCLUDE success and verified the 2001-byte UPDATE subcode and rollback.
+
+`make -k -j3 build/tests/mutations_debug build/tests/engine_statement_debug
+check-public check-shell-memory check-sql-peer-differential CFLAGS='-O0'`,
+`build/tests/mutations_debug` and `python3 tests/abi/query_fixtures.py
+build/tests/engine_statement_debug` passed
+(`sql-peer-differential-1796429253854918838`).
+
+### Malformed SQL and JSON diagnostic fidelity
+
+Malformed SQL reports `SYNTAX.INVALID_UTF8` with the first malformed
+sequence's byte span; a well-encoded NUL is still a SQL syntax error,
+not an encoding error. JSON errors retain all three TYPE subcodes
+through scalar and nested queries, evaluated defaults, generated
+columns, expression indexes, and trigger WHEN. Failed writes publish
+neither RETURNING rows nor any partial changes. `JSON_VALID` still
+returns FALSE for malformed documents, while a resource limit remains
+an error. The public malformed corpus checked all 352 seeded SQL
+cases, pointer and document errors, exact nesting and quota, and
+rollback. The static/shared C consumers, memory shell, current
+canonical image, detached schema preparation and ANALYZE fixtures
+passed in the same build (`canonical-image-1796430357720870889`).
+
+The public C test also rejects malformed UTF-8 in a TEXT bind without
+overwriting a prior binding, rejects an explicit malformed BLOB-to-TEXT
+cast, accepts the same bytes as BLOB, and reads back an embedded TEXT NUL.
+For stored data, the independent Python fixture edits one byte in each
+of three copies of the production SQL writer's image and reseals only
+the changed page. The Python decoder rejects each as invalid UTF-8.
+Real native read-only SELECT and FULL integrity both report
+`CORRUPT.INVALID_UTF8` for a table value, an index key, and an INCLUDE
+value. Image hashes remain unchanged and no sidecars are created.
+
+`make -k -j3 check-sql-malformed check-canonical-image check-public
+check-sql-peer-differential build/tests/table_schema_pool_debug
+build/tests/integrity_spill_debug CFLAGS='-O0'` passed. The four debug
+Goose units (`row_layout`, `generated_row`, `bindings`, `casts`), the
+pooled-schema binary and the isolated integrity spill fixture also
+passed. Evidence: `canonical-image-1796431166182098478` and
+`sql-peer-differential-1796431166462343794`. These checks do not imply
+native write or recovery qualification.
+
+The exact overlong U+002F encoding is covered at the SQL, bind, cast and
+stored TEXT boundaries. `make -k -j2 check-sql-malformed
+check-canonical-image CFLAGS='-O0'` passed; the independent decoder and
+native read-only SELECT/FULL integrity rejected the checksummed table,
+key, and INCLUDE variants (`canonical-image-1796433485856394522`).
+
+A public in-memory connection with no spill directory and a 2 MiB query
+ceiling now receives `LIMIT.QUERY_MEMORY` for actual JSON scratch admission
+failure. `make check-sql-malformed CFLAGS='-O0'` exercised both SELECT
+and a generated-column INSERT, with zero spill traffic and no leaked
+live query bytes, reservations or grants. The rejected write leaves
+zero rows, and the same document succeeds without the hard ceiling.
+The independent JSON nesting limit does not report query-memory pressure.
+
+### Physical binary join selection
+
+The SQL compiler previously emitted nested loops or indexed probes, but
+never selected the existing hash runtime. It now compares the three
+operator shapes for eligible binary joins. Plain cross-input equality
+conjuncts can form a composite hash key; the original ON expression is
+still the residual, and fallible, volatile or effectful predicates stay
+out of this optimization. The scan reference evaluates the original ON.
+An actual SQL FULL JOIN matched an independent bag/count oracle and the
+scan reference, including duplicate keys, NULL extensions and a residual.
+A 4096-byte operator grant exercised real partition I/O and cleanup.
+
+`make -k -j3 build/tests/engine_statement_debug build/tests/query_execute
+build/tests/query_compile_debug check-public check-shell-memory
+check-sql-peer-differential bench-native CFLAGS='-O0'` and the scoped
+compiler and executor binaries passed. The 180-row `join.equivalence.*`
+memory benchmark passed 16 paired cases against SQLite across two
+distributions and tuning/holdout seeds (`join-equality-1796431601337511756`).
+The equality plan's medians were 28.36–30.66 ms (1.79–1.81 million work
+units); the matched CASE-wrapped nested scans took 141.45–143.69 ms
+(7.09–7.10 million work units). Checksums agreed. This comparison does
+not calibrate the whole planner or qualify native execution.
+
+### Bounded connected join ordering
+
+For eligible inner equijoin components, the compiler now costs connected
+bushy subsets through ten inputs and a deterministic width-32 beam beyond
+that. It retains startup/total alternatives in the exact memo and
+considers parameterized index probes where the inner input is a base
+relation. The selected plan must beat the estimated original tree. The
+original remains executable by the scan reference, and the two roots
+retain identical bound field IDs and order. Outer joins, USING, opaque
+predicates, provider inputs, and scope/side-effect dependencies are
+barriers to this rewrite. Estimates use a documented independence
+assumption; neither the cost weights nor the supported join components
+constitute the complete §21 optimizer.
+
+The debug search unit compared its result with independently enumerated
+connected bushy trees, checked deterministic beam selection and fallback
+from the exact budget, and cancelled an active search. The memory shell
+selected connected DP for a three-input query and the beam for an
+eleven-input chain while retaining an outer-join fence. Its compiler and
+engine fixtures passed, including column ordering, bag rows, NULLs and
+the disabled optimizer. The three-interface peer campaign added FULL
+and three-way joins and passed (`sql-peer-differential-1796432148506767457`);
+the current canonical image also passed (`canonical-image-1796432155451843510`).
+
+The 180-row `join.enumeration.*` memory benchmark matched SQLite and the
+CASE-fenced original tree across all 16 paired tuning/holdout cases
+(`join-enumeration-1796432202941003319`). Reordered medians were
+20.83–21.77 ms versus 59.22–61.72 ms, with approximately 1.93 million
+versus 3.38–3.49 million work units. This is not a broad calibration
+or a native qualification result.
+
+The default execution frame limit now leaves headroom above the 64-input
+parser limit. The public memory shell executes a 64-input CROSS JOIN and
+rejects 65 at prepare; it also checks order-preserving SQL LIMIT/OFFSET.
+The bounded search checks startup-sensitive scoring independently from
+full output cost, and the compiler fixture checks a 32-unit search fallback.
+The debug `parser` and `query_join_search` units, compiled
+`query_compile_debug`, `engine_statement_debug` and `query_execute`
+fixtures, and `make check-shell-memory check-public
+check-sql-peer-differential CFLAGS='-O0'` passed for the runtime changes
+(`sql-peer-differential-1796433031011949597`). The same 180-row paired
+benchmark passed all 16 cases (`join-selection-1796433169323965910`);
+Goose medians were 20.54–20.97 ms reordered and 60.98–62.19 ms original.
+
+### Seeded transaction state differential
+
+`make -j2 check-sql-peer-differential check-inventory-format
+check-version-info CFLAGS='-O0'` passed. Four seeds checked 104 relational
+results against SQLite, DuckDB and PostgreSQL. The same seeds checked
+176 typed query results at nested savepoint checkpoints against both an
+independent Python state machine and SQLite. The latter campaign includes
+updates across partial expression-index membership, generated columns, FK
+update/delete cascades, trigger effects, duplicate savepoint names, release,
+and inner, outer and top-level rollback. Both campaigns run through the
+shell, C ABI and Goose API. Evidence: `sql-peer-differential-1796425481302103952`.
+
+The public shell reproduced a wrong result when `SUBSTRING(s,1,1)` matched
+an index on `SUBSTRING(s,1)`: one row instead of three. Expression-key
+lookup and partial-predicate implication now compare actual VM input arity
+as well as builtin ID and immediate arguments. The updated comparative run
+(`sql-peer-differential-1796426333889180875`) passed 112 relational and
+176 transaction queries across the three Goose interfaces.
+
+The current paired corpus includes indexed `BETWEEN`, negation, NULL
+endpoints, and a duplicate-preserving OR query. `check-sql-peer-differential`
+passed 128 relational and 176 transaction queries through all three
+Goose interfaces (`sql-peer-differential-1796427612731349584`).
+
+The Python scalar oracle now verifies all eight result types through
+the same shell, C, and Goose observers without comparing Goose-specific
+numeric and date rules to the peer SQL dialects. Four seeds cover exact
+decimal precision/scale and half-even ties, signed BIGINT remainder,
+widened SUM without intermediate overflow, finite/subnormal binary64
+bits and normalized zero, UTC microseconds, Unicode NUL, bytes and
+typed NULLs. It uses Python's [decimal](https://docs.python.org/3/library/decimal.html),
+[struct](https://docs.python.org/3/library/struct.html), and
+[datetime](https://docs.python.org/3/library/datetime.html) as independent
+oracles. `check-sql-peer-differential CFLAGS='-O0'` produced
+`sql-peer-differential-1796433538175225431`; all 20 scalar queries
+passed in addition to the relational and savepoint comparisons.
+
+### Mutation scratch sized by the rows in use
+
+UPSERT no longer scans the target table to size conflict-read scratch.
+Only a conflicting row that will be updated needs that buffer; the
+sealed mutation snapshots bound their own replay buffers exactly.
+UPDATE/DELETE discovery still uses the existing table-shape scan.
+
+`make -k -j3 build/tests/engine_mutation_debug build/tests/engine_statement_debug
+check-shell-memory check-sql-malformed check-public check-sql-peer-differential
+CFLAGS='-O0'` and the two isolated engine fixtures passed. The UPSERT
+fixture includes an unrelated wide row, an actual wide conflict,
+and the `DO NOTHING` arm. The unchanged public C microcase
+(`upsert-scratch-1796434151679667555`) fell from 1,510,722 to 539,496
+work units and from 1,860,096 to 901,120 peak retained bytes. It now
+succeeds under 750,000 work units, where the prior build returned LIMIT.
+The same typed peer corpus passed (`sql-peer-differential-1796434085216140847`).
+
+### Retrying catalog visibility without discarding a transaction
+
+After pager undo succeeds, catalog refresh can still exhaust the failed
+statement's meter. The public cleanup operation now retries only the
+refresh with a new caller-owned budget. It neither replays the write nor
+rolls back older statements in an explicit transaction. The status for
+catalog cleanup is distinct from a transaction that is rollback-only.
+Fixed-size counters remain readable after LIMIT or CANCELLED without
+spending execution work.
+
+The debug `memory`, `statement_metrics`, and `statement_observation`
+units, `engine_transaction_debug`, the isolated transaction and statement
+fixtures, and `make check-public check-shell-memory check-sql-malformed
+CFLAGS='-O0'` passed. The public C case covers auto-commit and explicit
+transactions, an insufficient retry budget, and a successful refresh
+that retains the earlier row while rejecting the failed mutation.
+
+### Diagnosing query and spill resource refusals
+
+An external sort without spill authorization reports `LIMIT.QUERY_MEMORY`.
+Row stores preserve `LIMIT.ROW_BYTES` for a hard encoded-row bound and
+report byte-quota and descriptor-quota refusals separately for authorized
+spill. Work exhaustion remains separate. JSON and sort workspaces now
+retain the broker's admission cause instead of treating a metadata
+refusal as query payload exhaustion.
+
+The debug memory and JSON units and `make -k -j3 check-query check-public
+check-shell-memory check-sql-malformed CFLAGS='-O0'` passed. The row-store
+fixture covers unauthorized spill, temporary byte and descriptor refusal,
+cleanup and work exhaustion. The independent C consumer rejects the
+180-row ordered query at a 4 KiB soft execution budget without a temp
+directory, then checks all 180 typed rows with the regular budget.
+
+The current independent error corpus (`sql-peer-differential-1796435207710738495`)
+also verified T04, T05, T09 and T12 through shell, C and Goose. The write
+case reported statement rollback rather than transaction rollback. Both
+API consumers committed the earlier write and read back exactly that row.
+
+### Join skew and transactional statistics freshness
+
+Reorderable equality joins compare fresh most-common-value lists using
+the same typed comparison as the executor. Matched frequencies contribute
+directly; only the uncovered mass uses a uniform estimate. Soft planning
+exhaustion keeps the original estimate, while cancellation propagates.
+DML marks persisted statistics stale for each physically changed table,
+including cascades and trigger bodies; savepoint rollback restores the
+counts and generation without invalidating semantic plans.
+
+The debug `statistics` unit and public memory shell compared 1,040
+aligned versus 256 opposed DECIMAL pairs with identical non-NULL NDV
+and checked observed rows, stale warnings and generations across commit
+and savepoint rollback. The debug engine statement fixture verified exact
+counts for a parent, cascaded child and audit trigger and zero for
+`ON CONFLICT DO NOTHING`. `make check-shell-memory check-public
+check-sql-peer-differential CFLAGS='-O0'` passed
+(`sql-peer-differential-1796436182249574930`).
+
+`check-public` also ran the real threaded dirty-write interruption (T27)
+through both C library forms: the mutation-byte counter proves a row was
+applied, no RETURNING row escaped, and cleanup retry let the explicit
+transaction commit just its earlier writes. The isolated engine query
+fixture in `tests/abi/query_fixtures.py` verified one changing provider
+snapshot across three rescans and an exactly-once `end(ERROR)` after
+spill (T46/T47); its private parent was empty after teardown.
+
+### Fixed-width catalog writes
+
+Row-ID issuance, table/index root pointers, and statistics counters now
+replace the affected byte range through the ordinary pager undo path.
+The storage fixture checked unchanged catalog root, page count and free
+list; byte-exact committed payloads; an inline/overflow split; an
+overflow/overflow split; and rollback after failure in the second half.
+
+The debug `storage` and `catalog` units, isolated query, statement and
+transaction fixtures, debug DDL/ANALYZE/mutation fixtures, and
+`make check-shell-memory check-public check-sql-peer-differential
+check-canonical-image CFLAGS='-O0'` passed
+(`sql-peer-differential-1796437115258674767`,
+`canonical-image-1796437116819688892`).
+
+`catalog-fixed-field-1796436268045064254` retains the two public shell
+inputs, builds, counters and byte-identical typed output. The 240-row
+insert used 21,799,366 → 16,485,037 work units and 589,156 → 552,036 peak
+retained bytes. Updating four rows after ANALYZE used 2,077,659 →
+1,908,281 work units and 879,616 → 842,496 peak retained bytes. These
+are scoped logical work and broker observations, not native timings.
+
+The 180-row memory benchmark passed 24 Goose SQL/SQLite comparisons over
+lookup, ten-row inserts and indexed update rollback, with three repetitions
+per case and separate tuning/holdout seeds for both distributions
+(`catalog-updates-holdout-1796437425266932992`). This is not evidence of
+million-row admission or native durability.
+
+`make check-cross-sdk CFLAGS='-O0'` linked both target SDKs and their
+assertion-enabled C consumers, with exactly 72 shared exports per target
+(`cross-sdk-1796437183043559823`). No Windows or macOS runtime was available.
+
+### Reusing verified statistics during preparation
+
+The compiler and inspection reader borrow distribution lists from the
+validated catalog instead of revalidating their sample values and group
+uniqueness each time. Raw statistics decoding and catalog loading still
+validate the complete payload and reject malformed input.
+
+The debug statistics unit, independent administrative EXPLAIN decoder,
+debug query compiler, and `make check-shell-memory check-sql-peer-differential
+check-canonical-image CFLAGS='-O0'` passed
+(`sql-peer-differential-1796437768405596891`,
+`canonical-image-1796437767549912280`). On the same three long-text-key
+EXPLAIN prepares, typical work went from 6,594,605 to 408,422 units, with
+byte-identical plans and typed result (`optimizer-validated-catalog-1796437247898190837`).
+
+### Query hash-directory interruption
+
+Hash directories charge slot inspection, cell growth and bucket reuse to
+the statement work meter. A cancelled or limited build publishes no usable
+handle; initialized capacity remains broker-accounted and can be reused
+by a later invocation. Only physical memory refusal can select an executor
+fallback; a work refusal or cancellation remains the statement's error.
+
+`make -k -j3 check-query check-public check-shell-memory
+check-sql-peer-differential build/tests/engine_statement_debug CFLAGS='-O0'`
+and `python3 tests/abi/query_fixtures.py build/tests/engine_statement_debug`
+passed. The hash-directory fixture stops after one admitted bucket chunk,
+then forces a work refusal and retries with a different shape, proving
+zero residual live charge and probing the reused directory. SQL coverage
+includes typed bags, NULL and composite residuals, outer joins, forced
+partition spill and a reference plan (`sql-peer-differential-1796438115219452144`).
+
+The scoped 120-row memory campaign then passed 40 Goose SQL/SQLite
+comparisons (equality join versus forced nested, grouped aggregate, bounded
+window and Top-K sort), with three repetitions and separate two-distribution
+tuning/holdout data (`hash-sort-analytic-holdout-1796438175793241737`).
+
+### NULL-aware and stale index estimates
+
+An `IS NULL` interval is not a singleton even on a UNIQUE index. Single
+leading-column NULL estimates use fresh observed column fractions, and
+only strict equality over a complete global UNIQUE key informs join
+uniqueness. A stale histogram or prefix census does not drive access
+selection; an ANALYZE or transactional rollback restores fresh estimates.
+The shell fixture proved 12 matching NULLs, one strict equality, a
+96-match skew after a savepoint write, restored estimates on rollback,
+and a table scan after refreshing skewed statistics. The compiler,
+administrative EXPLAIN decoder, engine statement and peer differential
+checks passed (`sql-peer-differential-1796438387580991169`).
+
+### Useful ordering in join enumeration
+
+The [PostgreSQL planner's path-list design](https://raw.githubusercontent.com/postgres/postgres/master/src/backend/optimizer/README)
+motivates retaining the startup and total winners separately for each
+useful ordering. Goose SQL tracks the requested same-relation ordering
+separately from unordered paths: at most 4,096 exact slots or two
+width-32 beams. Nested/indexed inner joins preserve outer order; hash
+does not promise it because partitioned execution can change it. Final
+cost compares a blocking sort (including possible spill) with a
+streaming ordered path, including LIMIT/OFFSET. Mixed-relation sort
+keys, incompatible NULL placement and fallible inputs keep the sort.
+
+The debug join-search unit, debug compiler, independent EXPLAIN
+decoder, engine statement runner, `check-shell-memory` and
+`check-sql-peer-differential` passed. The nullable two-key join returns
+the exact same selected rows as the forced reference, with fewer scans.
+Exact and beam cases both retain the ordered alternative; quantified
+baseline and holdout comparisons are separate from these correctness
+results (`sql-peer-differential-1796438905952139217`).
+
+At 180 rows, all 16 ordered-vs-forced-sort Goose SQL/SQLite memory
+comparisons matched the independent typed checksum across separate
+uniform/Zipf-like tuning and holdout seeds. Three-repetition median Goose
+latency was 7.71–8.09 ms ordered versus 25.35–26.12 ms with the blocking
+top-K sort. Scans fell from 99 to 21 and work from about 1.58 million to
+492,000 units (`join-ordering-1796439052912078419`).
+
+### Compound recovery faults in the deterministic filesystem
+
+The production commit/recovery protocol, driven through the modeled
+filesystem, now has direct tests of main sync plus rollback sync failure
+(F04), reappearance of an undurably unlinked committed journal (F07),
+interruption after both writes of a two-record undo (F08), and rejection
+of a foreign UUID or a sealed duplicate PageId (F09/F10). The tests check
+full file bytes and lengths, retirement, the distinction between
+acknowledgement and cleanup, and journal removal after successful
+recovery. Rejected journals and main files are left untouched.
+
+The pinned debug `testfs` and `recovery` units and the compiled optimized
+`build/tests/recovery` passed. These are model-driven engine results,
+not native writable SQL or physical power-loss qualification.
+
+## Conformance evidence map
+
+Evidence below distinguishes public or parsed SQL, independent byte
+checks, the production protocol on a modeled filesystem, and real
+native operations. A modeled or memory `COMMITTED` effect does not
+attest durable SQL. No writable native SQL vector is currently qualified.
+
+The most recent exact SQL additions passed through the independent
+shell, C and Goose observers: 18 typed result sets for 13 vectors
+(`sql-peer-differential-1796439476950274095`). `make -k -j2 public
+check-sql-peer-differential CFLAGS='-O0'` and
+`build/public/public_consumer-static` / `build/public/public_consumer-shared`
+passed, including composite PK NULL rejection, stale SELECT after DDL
+rollback, active-reader diagnostics, reset with unread RETURNING,
+deferred repair and stale-token rejection with a live successor.
+
+The optimized SDK was rebuilt with `CFLAGS='-O2 -march=native
+-mtune=native' sh tools/build_public.sh` and `make bench-native shell`;
+both independent C consumer links passed and the shared boundary had
+exactly 72 exports. The expanded `check-canonical-image` passed on that
+build (`canonical-image-1796439909753077829`), including split INCLUDE
+payloads read through an actual native read-only covering interval and
+checksum-valid malformed statistics rejected on open. The debug engine
+statement runner also matched every typed ordered FULL JOIN pair, not
+just aggregates, across in-memory hash, scan reference and partition
+spill, with temporary files removed.
+
+The strict `cc -std=c11 -O2 -Wall -Wextra -Werror -Iinclude` public
+fixtures passed: `malformed_sql` verified QUERY_MEMORY and WORK are
+errors rather than JSON FALSE, and `public_host_batch` passed under both
+static and shared linking. The latter checked DATE day zero and nullable
+BOOLEAN bitmaps on a moved SQL batch released by a foreign thread after
+connection close. `make build/abi/libfoundation.so build/model/libcodec.so
+CFLAGS='-O2'`, `python3 tests/model/foundation.py` and its `--seed
+0x20261115` run passed 1,548 typed pairs per seed through independent
+comparison, production keys, and predicate/grouping/unique equality.
+
+The expanded canonical-image audit independently reconstructs all raw
+table rows and ordered `(key, RowId, INCLUDE)` cells after seven mutation
+rounds with rollback and nested/reused savepoints. A Python transaction
+model and SQLite's independent ordering agree with the decoder for all
+three seeds (`canonical-image-1796440598372238633`). It is a memory
+writer with native read-only reopen, not an interrupted native writer.
+The same verification run passed the pinned debug `testfs` and
+`recovery` units with cancellation delivered during successful marker
+sync: commit was acknowledged, cancellation remained pending and was
+observed unmasked, and a modeled crash preserved the exact new image.
+
+### Packed Goose/native boundary
+
+The original fully instrumented Linux build stopped in all four
+fixtures on a native `uint64_t` store to a packed Goose field
+(`linux-public-sanitizers-1796440418240656137`). Private bridges now
+marshal fixed native, host and Arrow carriers through aligned C locals;
+large I/O, callback and Arrow buffers remain borrowed with their existing
+lifetimes. The public ABI and qualification gates are unchanged.
+
+`make -k -j3 check-native check-goose-native check-arrow-consumers
+CFLAGS='-O2'` and the debug Goose I/O fixture passed, including deliberate
+misalignment, in/out failure preservation, and both independent Arrow
+consumers (`packed-native-1796441009288872388`). The rebuilt shared
+library exposed the same 72 symbols. The generated engine, adapters and
+seven C fixtures all passed with `-fsanitize=address,undefined
+-fno-sanitize-recover=all` and leak detection enabled
+(`packed-sdk-sanitizers-1796441009289000944`).
+
+The strict static and shared `public_host_batch` consumers compare all
+three typed rows and the exact volatile callback count for CASE and
+COALESCE, including a NULL case condition. The first reached host error
+preserves its category, subcode, object and message; a failing Arrow
+batch publishes no partial result. This is evidence for row and Arrow
+APIs over the same scalar executor, not a masked vector interpreter.
+
+Zig 0.17.1 compiled `platform/{ffi,host,arrow,public_records}.c` for
+`x86_64-windows-gnu` and `x86_64-macos` with `-std=c11 -O2 -Wall -Wextra
+-Werror -Wpedantic -c`. Those are object compilation results, not
+shared-library export or execution results on either target.
+
+The public provider witness also cancels a live provider from a foreign
+thread while its moved Arrow batch is retained, then independently
+injects a subsequent provider read failure and an `end` failure.
+Both strict link forms preserve the original Arrow rows, report the exact
+primary and cleanup diagnostics, and end each snapshot exactly once.
+
+### Immutable expression validation
+
+The optimized query executor checks each reached expression's immutable
+program and literals once per pinned cursor. The reference executor
+continues checking every evaluation. Parameter values and reached row,
+subquery and host operands are checked in both paths. This removes
+repeated instruction/type and literal traversal, without pre-evaluating
+branches or increasing scratch capacity. A 240-row CASE/COALESCE scan
+returned the identical typed `[[240,13523]]`, with metered work falling
+from 2,436,150 to 2,423,488 units
+(`verified-expression-1796441247782992499`).
+
+Pinned debug `expression`/`expression_resolved`, `make -k -j2
+check-query check-public check-sql-peer-differential
+build/tests/engine_statement_debug CFLAGS='-O2 -march=native -mtune=native'`,
+and `python3 tests/abi/query_fixtures.py build/tests/engine_statement_debug`
+passed. Independent typed SQL evidence is
+`sql-peer-differential-1796441579980969075`.
+
+### Short journal staging write
+
+`make -k -j2 check-native-interrupt CFLAGS='-O2'` passed the Linux
+positioned transfer witness, the raw interruption campaign and both
+process-oracle unit files. The interposer actually wrote a 6-byte
+prefix, observed the resumed request at offset 4,102, then reported
+ENOSPC. The writer counted exactly six native and journal bytes and
+read back the exact prefix (`native-short-write-1796441746977582541`).
+The separate pinned debug `testfs`/`recovery` and compiled `recovery`
+witnesses confirmed no main write, publication, or byte change from
+the same fault class in every eligible staged write of the modeled
+commit (`journal-stage-enospc-1796441993439078969`). No writable native
+SQL or physical fault claim follows from these complementary checks.
+
+### One authenticated visit for scan advancement and read
+
+Table and index scans now advance and copy a cell through one pager
+visit on the current leaf. At a leaf boundary the neighbor is opened
+only on the next requested row and its backlink is validated in the
+same visit that reads the cell. No page authentication, checksum
+policy or buffer limit changed.
+
+The pinned debug `storage` fixture passed forward and reverse scans,
+EOF, stale cursors and an untouched undersized output retried with a
+2,000-byte cell. `make -k -j2 check-query check-canonical-image
+check-sql-peer-differential build/tests/engine_statement_debug
+CFLAGS='-O2 -march=native -mtune=native'` and the debug SQL statement
+fixture passed. Typed row images matched on three seeds
+(`canonical-image-1796442085394941499`); the 240-row scan returned the
+same typed `[240,28920]` and visited the same rows, while measured
+work fell from 2,347,658 to 1,314,736 units (44.0%).
+
+### Private state-page metadata
+
+The pager retains one typed state-page image per database without
+increasing the database charge. A raw write, typed write or frame
+reuse invalidates the association; a savepoint or thaw pointing to a
+different frame triggers decoding. Raw and committed page checks are
+unchanged. Pinned debug `storage`, `pager_frame_budget` and `recovery`
+passed, including rejection of a checksum-valid but malformed raw state
+after a typed cache hit. `make -k -j2 check-pager check-public
+check-canonical-image CFLAGS='-O2 -march=native -mtune=native'` also passed.
+Three alternating 240-row append comparisons returned byte-identical
+typed results. Median execution moved from 187 to 107 ms on the shared
+runner, with overlapping individual times; this is not a tail or pinned
+throughput claim (`pager-state-1796442247294840173`).
+
+### Million-row memory admission and shared benchmark preloads
+
+The frozen optimized C driver admitted the uniform 1,000,000-row dataset
+using the fixed per-128-row CSV policy and limits, without retries. Its
+six typed table streams matched the independently verified manifest, and
+the point result matched the SQLite typed oracle. The child took 2,954 s
+and peaked at 440,123,392 bytes RSS including import and validation.
+These are lifetime measurements for one admission, not comparative query
+timings (`million-uniform-memory-admission-1796439802548902539`).
+
+The same fixed-batch policy admitted the Zipf-like 1,000,000-row tuning
+dataset without retries. All six typed table streams matched the independent
+manifest. Existing/missing point lookups and a ten-row composite covering
+range matched independently computed SQLite answers. The child took 2,547 s
+and peaked at 439,832,576 bytes RSS (`million-zipf-memory-admission-1796442815429037876`).
+Neither one-load run establishes a holdout result or a comparative benchmark.
+
+A separate Zipf-like million-row holdout used seed `20261115`, the same fixed
+128-row/16 MiB construction policy, and a frozen optimized SDK. Its two
+point cases and two covering ranges (10 and 1,000 rows) matched independent
+read-only SQLite typed hashes. The child took 2,099 s and peaked at
+445,050,880 bytes RSS. This was a single measured sample per query after one
+load, not comparative performance evidence
+(`million-zipf-holdout-1796447243051018111`).
+
+The uniform holdout used the same distinct seed and fixed budgets. Existing
+and missing composite-key probes, a ten-row composite covering range,
+and a 1,000-row noncovering range matched the independent typed SQLite
+oracle. The frozen child took 2,114 s and peaked at 441,303,040 bytes RSS
+(`million-uniform-holdout-1796450148089347967`). This was admission evidence,
+not a comparative timing claim.
+
+`make bench-native CFLAGS='-O2 -march=native -mtune=native'` and
+`bench/run.py` passed 40 Goose SQL/SQLite memory cases over uniform and
+Zipf-like 180-row tuning and holdout inputs, with two measured repetitions.
+Four point cases shared each read-only process preload; INSERT stayed
+isolated. A deliberately wrong oracle prevented measurement and retained
+the failed preflight. Truncated raw evidence was rejected. Group memory
+figures are explicitly process-scoped (`memory-matrix-select-1796442776838901129`).
+
+The SQLite oracle now interrupts over-budget work, reuses a physically
+read-only connection for plain SELECTs, and keeps mutation fixtures isolated.
+The forced pairwise join comparisons use a seeded slice of at most 256 rows;
+the main large, skewed and outer joins still use the entire input. A running
+recursive query was interrupted at its 0.01 s oracle deadline and a subsequent
+query on that connection succeeded. `bench/run.py` then passed 40 exact typed
+Goose SQL/SQLite cases over both 600-row tuning sets and both holdouts, with
+both arms of each comparison matching (`benchmark-bounded-oracle-1796443699241038661`).
+The oracle preserves the first SQL or deadline failure when its private fixture
+is discarded; the focused SQLite check verified an invalid query with an
+invalid teardown, deadlines during measurement and teardown, and reuse after
+both interrupts.
+
+An 80-result scaled comparison passed with Goose SQL, SQLite, DuckDB and H2
+for the integer scan, selective and large joins, and two integer aggregates.
+Uniform and Zipf-like tuning and holdout input each used 180 rows and three
+measured repetitions. DuckDB and H2 timings include their frontends; this is
+partial memory evidence, not the native/full-scale benchmark gate
+(`all-peer-memory-core-1796445422485546190`).
+
+The scheduler groups the actual measured SQL, not the SQLite oracle's
+translation of driver directives. In 48 current Goose SQL/SQLite cases
+across the same four scaled inputs, point queries shared a validated preload;
+prepare, bind reuse, callback and row-copy measurements remained separate.
+Each engine's callback sample recorded one call per returned row
+(`bench-embedding-isolation-1796446695311452509`).
+
+The full portable memory subset of the corpus passed with the frozen
+optimized admission SDK: 78 workloads, 624 typed results across Goose
+SQL and SQLite, both distributions and both scaled tuning/holdout seeds.
+It included mutations, joins, grouping/sorting, windows, recursion and
+embedding. Native operations, cross-type non-comparables and million-row
+comparative timing were not part of this run
+(`portable-memory-corpus-1796446533653447002`).
+
+All four benchmark adapters now emit the timed row count and untimed replay
+hash for each sample. The audit rejected missing or divergent samples; the
+real scaled matrix passed 72 results across Goose SQL, SQLite, DuckDB and H2,
+including a real DuckDB column named `Count`. Eight bounded recursive cases
+passed with their expected work limit and no complete checksum
+(`benchmark-repetition-audit-1796449790270406987`).
+
+The scheduler lists inherently inapplicable pairs separately from attempted
+failures. A mixed run produced 28 valid results (including SQLite native
+backup), 42 non-comparable pairs and 10 actual failures on unqualified
+native Goose. Inapplicable-only selection was rejected with no timings
+(`benchmark-applicability-1796450245549546212`).
+
+### Provider streaming, source access and invalid tokens
+
+Unary provider queries without nested invocations no longer build a replay
+store. Four 1,300-byte TEXT values plus typed empty BLOBs streamed under a
+4 KiB soft operator budget with no spill directory. An early LIMIT ended the
+snapshot once without a subsequent provider `next` call. Correlated replay,
+provider spill and its cleanup faults remain independently exercised.
+
+`make -k -j2 check-source build/tests/engine_query_debug
+build/tests/engine_query build/tests/goose_facade
+CFLAGS='-O2 -march=native -mtune=native'` and the corresponding
+`tests/abi/query_fixtures.py` run passed (`indexed-join-mask-facade-1796444131617278095`).
+NULL probes on a nullable UNIQUE key no longer require that index to win a
+cost tie in the fixture. The two-row join checks typed rows without requiring
+an indexed plan; a separate 64-row LEFT JOIN now verifies real index probes
+and every matched/missing row against the scan-oriented reference.
+
+The independent C static/shared and Goose consumers reject all 128 single-bit
+changes of a live statement's runtime/object fields and a statement token used
+as a connection. The live row and output sentinels are preserved
+(`sql-dirty-admission-sdk-1796444363426199477`).
+
+### Checked provider filter lanes
+
+A single-pass provider's adjacent BIGINT/BOOLEAN filter can evaluate CASE,
+COALESCE and checked integer arithmetic in selected lanes. The debug and
+optimized source/query fixtures exercised source widths 256, 512, 1,024 and
+2,048 against the scalar reference, a whole rejected batch, a divide by zero
+excluded by CASE and a reached error after the two earlier rows. The provider
+ended exactly once with the corresponding terminal reason
+(`lane-errors-and-page-admission-1796444363427862447`). This is not a SIMD
+or table-scan/projection/callback batching claim.
+With a configured row cap below the format maximum, predicates still run
+after admission: an oversized provider row rejected by WHERE produced LIMIT
+and a single error-end in both optimized and scalar execution
+(`provider-configured-row-cap-1796444809004788346`).
+
+Plans with scalar host calls keep row-at-a-time filtering so work spent on
+later lanes cannot suppress an earlier callback. The pinned debug and
+optimized provider fixtures passed the calibrated first-row budget. In a
+public C probe, both the default and scalar-forcing control invoked the
+callback once and returned LIMIT at 1,081,274 work units; one more unit
+returned the exact TEXT `echo:`. Each closed the provider exactly once
+(`provider-callback-prefix-1796446196481282511`,
+`provider-work-callback-order-1796446140046071946/adjacent-controlled.log`).
+
+On a 2,053-row C provider probe, seven paired optimized runs per width
+returned the same typed rows. Median observed work was about 16% lower;
+elapsed time at 2,048 was 21.1 ms versus 24.5 ms, and reported statement
+workspace peaks were both 21,248 bytes. This is a microcase, not the comparative
+benchmark gate (`sql-dirty-admission-sdk-1796444363426199477`). The complete
+generated/native ASan+UBSan build ran the C consumer, dirty-cancel and host
+batch fixtures, malformed SQL and all four probe widths without a sanitizer
+finding (`byte-mask-dirty-sdk-sanitizers-1796444708930207718`).
+
+The later complete SDK instrumented build passed the C boundary, dirty-write,
+host-batch and eleven external-operator fixtures. Its empty-TEXT callback
+probe caught a zero-length C `memcpy` from NULL in the test host, not the
+SDK. After correcting that host copy, rerunning the instrumented probe
+passed at both adjacent work limits without a sanitizer finding
+(`final-leaf-spill-host-sanitizers-1796446677323577356`).
+
+### Dirty admission and physical generated values
+
+The public transaction memory error now reports the rejected dirty allocation's
+required and available bytes without replacing the initiating outcome with a
+cleanup diagnostic. `make check-public check-sql-malformed` passed with the
+optimized SDK. In both C linkage modes the sweep crossed 26 failing budget
+boundaries, including 11 with more partial mutation work. Each failure
+restored the same exact table and partial covering index rows, left earlier
+writes and the savepoint usable, and restored grants and pending reservations.
+The eventual successful update was also rolled back through the savepoint
+(`sql-dirty-admission-sdk-1796444363426199477`).
+
+On three seeded savepoint histories, the independent decoder compared every
+raw table row and index key/RowId/INCLUDE payload against an independent model.
+The model covered mixed STORED and VIRTUAL dependencies, omitted the virtual
+field from the table image, and used it in both index maintenance and a CHECK.
+Native read-only SQL returned matching typed rows and FULL integrity counts;
+the file digest did not change (`generated-dag-index-1796444645170321458`).
+
+The public C administration fixture measures the extra work of a reached
+`JSON_EXISTS` in a VIRTUAL column reused by a STORED dependent, two CHECKs,
+a partial covering index and RETURNING. With identical initial databases,
+an extra 14,336 input bytes cost about 14,300 units in both linkage modes.
+An independent extra JSON CHECK in a throwaway negative control cost
+28,634 units and failed the one-parse assertion
+(`generated-reuse-1796449567903229843`).
+
+`make check-cross-sdk` linked Windows x64 and macOS arm64 full SDKs and
+independent assertion-enabled C consumers with exactly 72 exports each
+(`cross-sdk-1796446257473901972`). No target binary was executed.
+
+### Authenticated spill blocks and typed external execution
+
+Seekable spools reuse only the checked index/data blocks already resident in
+their charged slabs. Buffer release/detachment and rewind discard reader
+state; a failed load cannot leave prior bytes marked as checked. The debug
+spill fixture checked adjacent exact rows without native I/O, then verified
+that cold reads still report I/O exhaustion or corruption. `make check-query
+check-goose-native` also passed (`checked-spool-block-reuse-1796445105158392002`).
+
+`validation/model/sql_differential.py --peer-tools build/tools/benchmark-peers`
+passed with current public C/Goose and shell consumers. At a 4 KiB operator
+grant versus 2 MiB, eleven SQL cases matched independent typed SQLite rows:
+ordered sort and Top K, DISTINCT, grouping and DISTINCT aggregate, UNION,
+INTERSECT, EXCEPT, windows, and materialized and recursive CTEs. The test
+requires actual spill reads/writes at the small grant, zero spill at the
+larger grant, and an empty temporary parent after close. Ordinary grouped
+aggregation read 1,558,152 spill bytes, down from 74,599,108 in the identical
+baseline; the baseline exceeded its normal work limit on the subsequent
+wide DISTINCT aggregate. No limits were raised to obtain a passing case
+(`external-typed-matrix-1796444922948480205`,
+`current-spill-public-1796445105158414300/matrix`).
+
+Rows already encoded in live engine-owned slabs are copied directly into the
+spill buffer. Temporary-file bytes still pass framing, integrity and typed
+validation before reuse. The debug fixture exhausted work after copying one
+chunk: no row or native write was published. The paired optimized SQL
+differential retained all eleven typed results for both seeds; external sort
+used 6.1% less work on each, and wide DISTINCT aggregation 4.8% less.
+`make check-query check-goose-native` and the ASan/UBSan public SDK spill
+matrix passed (`owned-row-spill-fixtures-1796447570448063101`,
+`owned-row-spill-paired-1796447570448133917`,
+`owned-spill-instrumented-1796447894825956180`).
+
+### Single-visit point lookups
+
+An exact B-tree lookup now copies the match from the leaf where its key was
+found and validated. The debug storage fixture checks a 2,000-byte index cell,
+an unchanged undersized output, and an unchanged output on a miss. Two
+distinct mutation reads now use the same lookup. Three-sample scaled runs for
+existing/missing points and indexed UPDATE/DELETE matched SQLite's results
+and retained scan/probe counts. Existing-point work fell from 32,366 to
+28,167 units; miss work was unchanged. UPDATE and DELETE used about 7% less
+work in these cases (`point-lookup-paired-1796445620701076527`).
+The inherited workspace fixture was still allocating eleven byte regions
+after the production workspace moved to ten. Aligning its setup restored
+the original recursive-region, work exhaustion, and cleanup assertions.
+Both debug and optimized mutation, SQL statement and transaction consumers
+passed via `tests/abi/query_fixtures.py`
+(`mutation-workspace-fixture-1796446359323816906`).
+
+When the caller has room, scans now encode directly into its buffer.
+Short-buffer negotiation still owns one encoded row, and a second short
+request neither writes the output nor spends work to decode the row again.
+Debug/release source and engine-query fixtures, `make check-public
+check-canonical-image check-sql-peer-differential`, and paired SQLite
+comparisons passed. The integer scan consumed 637,092 work units rather
+than 641,061 at the same measured peak. The wide retry case returned the
+exact typed 6,600-byte TEXT value
+(`direct-scan-delivery-1796450348188779801`).
+
+### True, false and unknown predicate partitions
+
+Six deterministic predicate shapes were partitioned on four seeds. The
+TRUE, FALSE and UNKNOWN selections and the recombined `UNION ALL` matched
+the original typed rows across C, Goose and shell consumers, SQLite,
+PostgreSQL and DuckDB. The checked arms contained 264 TRUE, 360 FALSE and
+144 UNKNOWN rows in total (`predicate-partition-matrix-1796450960939584636`).
+
+The rebuilt SDK also matched all three peer engines for zero-offset LEAD,
+TEXT LAG defaults, NULL-sensitive dense rank, whole-partition COUNT and
+filtered/trailing empty frames (`sql-peer-differential-1796453598935490679`).
+
+### Read-only overflow validation and public fuzzing
+
+A checksummed image with one nonzero unused overflow byte previously passed
+QUICK and FULL integrity and returned the original 12,400-byte SQL result.
+The same image is now rejected as CORRUPT at the affected page by both
+integrity modes and by SQL before returning a row. Its bytes and journal
+namespace remain unchanged. The independent decoder agreed. `make
+check-canonical-image check-public check-model` and the debug `pages`,
+`page_cache`, `storage`, `recovery` and `integrity` fixtures passed
+(`overflow-padding-1796454407724226678`, `canonical-image-1796454720890352083`).
+
+`make check-fuzz-public-sql` ran 2,400 SQL prepare, 791 SQL lifecycle,
+and 2,400 JSON/JSON Pointer inputs. `make check-fuzz-formats` ran 2,400
+inputs each through typed row, page, journal-envelope, stored-expression
+and spill-block decoders. `make check-fuzz-embedding` ran 202 provider inputs
+and 2,400 Arrow ownership inputs, checking typed rows, rejected batches,
+snapshot cleanup, moved parents and detached children. All three runs used
+ASan and UBSan without findings. Lifecycle and provider reached their time
+bounds, not their input-count bounds. Journal fuzzing exercises the in-memory
+envelope decoder, not streaming recovery or native durability
+(`fuzz-public-sql-1796460204767597249`, `fuzz-formats-1796460137399192607`,
+`fuzz-embedding-1796460434972124612`).
+
+The later `make check-fuzz-formats` added the production streaming recovery
+validator and passed all six campaigns at 2,400 inputs each. The streaming
+case compared prepared/committed classification with the envelope decoder,
+checked authenticated but contradictory before-state metadata, and refused
+short or cancelled reads and a multiply linked journal. It did not restore
+or publish a native file (`fuzz-formats-1796464304933076725`).
+
+### Unchanged unary rows
+
+A filter, limit or sort satisfied by its input order now transfers ownership
+of the encoded row when the physical field IDs and their order match.
+Reordered, narrowed and empty outputs still materialize their own layout;
+reference execution retains its independent row path. Debug and optimized
+fixtures checked typed NULL versus empty TEXT, OFFSET, reset and no extra
+source pulls. The public C and SQL peer checks passed. In the paired scaled
+SQLite comparisons, ten-row composite covering ranges used 80,975 instead
+of 83,789 work units on both distributions, with the same typed checksums
+and scan counts. These are scaled observations, not full performance
+acceptance (`unary-row-fixture-1796460588490724338`,
+`unary-rows-check-1796460884241519676`, `sql-peer-differential-1796460848234896189`).
+
+### Projected durable fields
+
+Table scans check the complete physical row directory but decode only needed
+scalars, including dependencies of referenced VIRTUAL columns. The native
+read-only fixture forced a table scan over a checksummed row with invalid
+unreferenced TEXT and returned `[2,4]`. Referencing that TEXT directly or
+through a VIRTUAL column still returned CORRUPT, as did FULL integrity.
+A malformed unselected offset still fails. On eight wide rows, the projected
+sum used 159,061 instead of 224,621 work units at identical native reads and
+retained memory. The control query that referenced the TEXT did the same work
+as before. Debug decoder/source fixtures, native read-only images, public
+C, SQL peers, and debug/optimized statement mutation passed
+(`projected-durable-rows-sdk-1796461334802744762`,
+`projected-durable-rows-confirmed-1796460960465331883`).
+
+The executor then reused the directory it had already validated for each
+output row. Encoded rows carry their known shape; copied replay rows still
+validate on first use, and the reference path validates independently.
+Debug/optimized executor fixtures, `make check-sql-differential check-public`
+and an independent 24-row, 34-column native read-only comparison passed.
+The query used 382,824 instead of 670,104 work units with identical typed
+rows, native reads, decoded bytes and retained workspace
+(`row-directory-baseline-1796461623434150632`,
+`row-directory-reuse-1796461685412436940`).
+
+### Leaf-local table scans
+
+An optimized memory table scan uses the current leaf's authenticated frame
+only while the pager view generation matches. No page copy, new workspace or
+pin is retained. Mutations and rollbacks invalidate the view; raw integrity,
+scalar reference execution and native cache reads still use their own checks.
+Short output retries did not scan again. A native read-only scan stopped
+before a checksummed leaf with a bad back-link at `LIMIT n`, and returned
+CORRUPT when `LIMIT n+1` needed that leaf.
+
+`make check-source check-pager check-integrity check-canonical-image
+check-sql-differential check-public` passed. A 96-row memory projection used
+78,162 instead of 495,760 work units with the same typed rows, decode bytes and
+retained memory. Single-row, short `LIMIT`, overflow and warm native read-only
+comparisons also matched; native statement work was unchanged. An earlier
+full-page-copy experiment increased work for small and native scans and was
+replaced (`table-leaf-batches-1796462386127138953`,
+`table-leaf-view-1796462876173600435`). These measurements precede the
+typed table filter below.
+
+### Typed table filter windows
+
+Eligible single-pass table filters use the same BIGINT/BOOLEAN mask VM as
+providers. A block holds at most 32 rows from one authenticated leaf; the
+numeric columns and bitmaps are owned, not page pins. Overflow is followed
+only when its row reaches the front. LIMIT, host callbacks, tighter row byte
+caps, and plans outside the supported shape retain row-demand execution.
+Window storage is proportional to the required columns and its bounded
+row count, independent of table size. These filter measurements precede
+the computed projection path below.
+
+The 64-row selective query returns the same six typed rows as the same
+physical plan with masking off and as the reference executor. It reads an
+overflow row and a historical-layout default. The optimized fixture spent
+38,046 versus 47,634 work units in memory and 33,768 versus 43,534 on native
+read-only storage; decoded bytes fell from 2,824 to 817 in each case.
+Reached arithmetic errors follow the first row, LIMIT 1 avoids the error
+that LIMIT 2 reaches, and cancellation releases the remaining window.
+A separately checksummed native image with a damaged BOOLEAN in the same
+leaf emitted the preceding typed row and then reported execute-time
+CORRUPT; LIMIT 1 succeeded. Source, FULL integrity, canonical-image,
+public C and SQL differential checks plus both engine-query binaries passed
+(`typed-table-filter-1796467204496486221`,
+`canonical-image-1796468401018513145`, `sql-differential-1796468401018517842`).
+
+The Linux SDK and shell also passed the native-image checks and public
+row, provider, Arrow and cancellation consumers with AddressSanitizer
+and UndefinedBehaviorSanitizer enabled. Windows x64 and macOS arm64
+cross-linked the SDK and assertion-enabled consumers with 72 exact
+exports each; neither ran on its target (`typed-window-sdk-1796468483599736109`,
+`cross-sdk-1796468483706407270`).
+
+### Typed fixed-width projections
+
+Eligible BIGINT/BOOLEAN projections over a table or provider consume the
+ordered selection from WHERE, or all lanes when there is no WHERE. One
+interpreter handles both filter and projection branches. Projection never
+evaluates a rejected lane, and a later output expression can report an
+earlier row's failure before an error in the first expression or the filter.
+The scalar path still handles programs that are not eligible for batching.
+
+Memory and native read-only table fixtures and real provider callbacks
+matched reference execution for typed NULLs, sparse selections, eliminated
+divide-by-zero, and ordered reached failures. Exact SQL differential,
+public C, source and canonical-image checks passed. A separate public C
+measurement verified each result independently: on 96 input rows, dense
+projection used 59,125 versus 69,532 work units; selecting 24 of the 96 used
+46,092 versus 56,746. Both pairs scanned exactly 96 rows
+(`typed-lane-projection-1796469223352990484`,
+`sql-differential-1796469704688823302`).
+
+The same interpreter and table decoder now cover all six fixed-width
+domains. Reference and optimized executions on memory and native
+read-only images matched exact DECIMAL scale/coefficient, DATE and
+TIMESTAMP values, typed NULLs and the binary64 subnormal result. They
+also agreed on the valid prefix before a reached DOUBLE overflow and
+on its absence when the row is rejected by WHERE. Debug and optimized
+engine-query fixtures, source, canonical-image, SQL differential and
+public C checks passed (`fixed-scalar-lanes-1796469960477080163`).
+
+### Provider TEXT and BLOB projections
+
+Eligible predicates and projections borrow TEXT and BLOB from the validated
+provider batch or from SQL constants. They keep the original physical lane
+through selection and copy bytes only when materializing results. The
+production provider fixture sliced sparse results with embedded NULs,
+empty and NULL values, constant and source operands, and one snapshot end.
+First-step counters distinguished the three-lane window from reference row
+demand. Debug and optimized engine-query fixtures, source, canonical-image,
+SQL differential and public C checks passed
+(`provider-byte-lanes-1796470722889694897`).
+
+### Stored TEXT and BLOB windows
+
+Table windows also cover TEXT and BLOB. They retain only the required
+inline bytes from one authenticated leaf and release the page view before
+running the VM. The retained overflow row supplies its own byte spans;
+large values are not copied into a second arena. Historical defaults
+share a single prefix, with row-demand execution for large defaults.
+
+The 8,800-byte BLOB test grew the byte arena past its initial capacity,
+preserved both old-layout and current TEXT, and agreed with scalar memory
+and native read-only results. A checksummed invalid stored TEXT yielded
+the preceding result before `CORRUPT`; `LIMIT 1` succeeded. The row-layout
+fixture, debug and optimized engine-query fixtures, source, public C,
+canonical-image and SQL differential checks passed
+(`table-byte-lanes-1796471416447799976`).
+
+The public Arrow fixture retained both selected TEXT batches through
+statement reset and finalize, then checked the original bytes, generated
+fallback, and NULL bitmap before releasing the results. Static/shared C,
+Linux ASan/UBSan with leak checking, cancellation and separately decoded
+native read-only images passed. macOS arm64 and Windows x64 cross-linked
+with 72 exact exports each; neither ran on its target
+(`typed-byte-sdk-1796471955366706311`, `cross-sdk-1796471956687364544`).
+
+For eligible table and provider windows, casts that do not allocate output
+bytes use the same semantics as scalar evaluation. The tests cover borrowed
+TEXT/BLOB conversions, cast filtering, and an early invalid UTF-8 failure
+before a later range error. An already returned Arrow batch survives the
+following range failure and statement finalization. Debug and optimized query
+fixtures plus source, public C, canonical-image, SQL differential and
+malformed-input checks passed (`vector-cast-1796474214722024950`).
+
+### Statement row ceilings
+
+The public C test now accepts a stored row and a projection at exactly 4,096
+bytes, then checks `GS_LIMIT` / `GS_SUBCODE_LIMIT_ROW_BYTES` with
+required=4,097 and available=4,096. It resets and repeats the failed table
+scan. `RETURNING` cannot emit even its first small row when a later output
+exceeds that ceiling; the statement rolls back both writes and keeps an
+earlier write in the explicit transaction. Static/shared `make check-public`
+and debug/optimized provider, statement and spool fixtures passed
+(`row-limit-diagnostics-1796463427333149947`). The reference provider
+includes an unused empty BLOB in its input row, so its reported encoding
+requires four more directory bytes than the projected optimized input.
+
+The same SQL byte counts survive Arrow stepping. The C fixtures test a
+published one-row prefix and a two-row request that publishes nothing
+because its second row is refused; a failing `RETURNING` spool likewise
+publishes nothing and rolls back. Separately, a too-small Arrow output cap
+reports nine required bytes (BIGINT plus validity) against one available
+byte and preserves an already committed `RETURNING` write.
+Static/shared `make check-public` passed
+(`arrow-byte-diagnostic-1796465638042349456`).
+
+Executor row-slab allocation now preserves the broker's query-memory
+receipt, distinct from the SQL row-size cap. A two-mebibyte bound BLOB
+tested refusal both on initial allocation and while preserving an earlier
+field. The available count matched public memory statistics with no
+pending allocation or grant. Reset and named rebinding then returned the
+exact smaller BLOB; an unknown name was reported in BIND rather than
+returning the cleared execution meter's LIMIT.
+Static/shared public C, SQL differential, malformed-input and independent
+Goose fixtures passed (`query-memory-and-named-bind-1796473183181284357`).
+
+Stored overflow rows now preserve that same broker receipt on both the
+typed-window and row-demand paths. After a valid first row, the C fixture
+tightened the live connection to zero query headroom and received an
+execute-time query-memory refusal before the 131,073-byte BLOB. Restoring
+the budget returned the exact stored bytes. Under a refused cross-owner
+transfer, the allocator also finds an already charged free vector in the
+same size class rather than rejecting reusable capacity. Independent
+static/shared C, allocator, source, statement-pool and SQL differential
+checks passed (`vector-memory-receipts-1796474042343722686`).
+
+### Demand-bounded typed windows
+
+An outer `LIMIT` now caps candidate waves below a pure streaming scan by
+the remaining output plus the unconsumed `OFFSET`. A filtered candidate can
+satisfy at most one output row. Host effects, nondefault source-row ceilings
+and nested limits keep their existing execution paths. Debug and optimized
+fixtures stopped before a later divide-by-zero in both a table and a provider
+batch, and reported it when one more row was demanded. The native read-only
+fixture likewise stopped at the selected leaf rather than touching its
+checksummed sibling with a bad link.
+
+On a 2,048-row memory table, 20 interleaved samples per arm compared
+`SELECT -n,-(n+2) ... WHERE CASE WHEN n%3=1 THEN TRUE ELSE FALSE END`
+with limits 1, 2, 8, 32 and 256 and offsets 0 and 2. The scalar arm changed
+only the row ceiling to the unchanged expression grant; every tested row
+fit. Plans returned identical typed rows and inspected the same candidate
+prefix. At `LIMIT 256 OFFSET 2`, work was 269,065 scalar versus 200,667
+typed. Raw results and passing `make check-source check-canonical-image
+check-public check-sql-differential` plus focused executor/query fixtures are
+in `vector-limit-demand-1796479658825137113`. This is scaled evidence, not
+the full relational batch or benchmark gate.
+
+Executor frames now carry this demand through composed unary pipelines.
+Two nested limits with offsets returned the same typed rows as the scalar
+reference and stopped at row seven. Increasing the outer limit reached
+the fault at row nine; exhausting the inner limit while skipping for the
+outer offset produced no rows and did not reach the next fault.
+Debug/optimized query/source fixtures, `check-public`, `check-canonical-image`
+and `check-sql-differential` passed (`composed-limit-demand-1796480642750055809`).
+
+### Arrow conversion workspace
+
+Arrow measurement and packing read spans in the same owned cells accumulated
+by batch stepping. There is no second allocated matrix of reconstructed SQL
+values; the independent native export still owns all published buffers. The
+debug and optimized Arrow fixtures passed for both byte orders, including a
+cancellation during variable-byte packing. `make check-arrow-consumers
+check-public` passed with PyArrow, nanoarrow and static/shared public SQL
+consumers (`arrow-owned-cells-1796480370636456151`).
+
+The scratch pools also retain the broker's LIMIT subcode and byte receipt.
+The public test tightened query memory after publishing a batch, separately
+refused growth of cells, variable data and conversion buffers, and still read
+the earlier Arrow buffers after reset. A calibrated budget exhausted during
+conversion after a successful SQL ROW reported WORK and published nothing.
+The pre-change SDK failed the first diagnostic assertion. Both allocator
+builds, static/shared public fixtures and independent Arrow consumers passed
+(`arrow-scratch-receipts-1796481260442188111`).
+
+A pure root projection now lends its typed selection directly to Arrow.
+The table fixture consumed three rows in one advance; the provider fixture
+retained a suffix across an Arrow byte ceiling and an interleaved statement.
+A one-row request inspected just one candidate before a later provider
+conversion error. `check-public`, `check-source`, `check-arrow-consumers`,
+the focused executor fixtures and independent Goose facade all passed.
+
+On a 768-row memory table, both SDKs returned 256 exact typed rows with
+identical Arrow batch counts under each cap. With 64 rows and 65,536 bytes
+per request, median timed drain fell from 2.71 to 1.74 ms and work from
+235,904 to 193,309. One-row requests did less work but took 4.94 ms versus
+4.36 ms in the earlier SDK, which evaluated larger source windows ahead
+of demand. Twenty samples per arm and cap are in
+`arrow-projection-waves-1796481576979955336`. This is not the full
+operator-batch or performance gate.
+
+The direct path now agrees with row stepping for provider binary64 `-0.0`,
+the minimum positive subnormal and a negative finite value. The pre-fix SDK
+failed the exact-bit witness; the rebuilt static/shared and Goose consumers,
+PyArrow and nanoarrow passed. Combining row-size validation with Arrow
+accounting reduced the 64-row median further (1.67 to 1.65 ms in the paired
+rerun). Single-row requests remained slower than the original prefetching
+baseline. Raw paired samples: `arrow-binary64-parity-1796482670791015124`.
+
+Exact `LIMIT/OFFSET` chains now forward eligible Arrow projection waves.
+Skipped rows still get SQL row-size validation, including overflow-backed
+inputs. Public cases covered nested limits, zero limit, offset to end of
+stream, faults inside and beyond the demand bound, and a provider suffix
+held across a byte ceiling. Blocking operators and projections outside
+this path still adapt canonical rows.
+
+Both SDKs scanned 289 rows and returned the same 256 typed rows from a
+768-row memory table. At 64 rows/request, measured drain fell from 2.39 to
+1.06 ms, work from 117,201 to 68,744 and peak live bytes from 91,136 to
+73,728. At one row/request, the median went from 4.50 to 4.36 ms. Twenty
+samples per arm/cap, passing static/shared, Arrow, source and executor
+fixtures, and differential logs: `arrow-limit-wave-1796484163295271797`.
+
+Copy-only table and provider projections now retain input columns and a
+selection instead of constructing another value/validity bank. Tests
+checked aliases, reordered and repeated fields, NULL/empty TEXT, a retained
+provider suffix, and both pre-row source and post-row Arrow memory refusals.
+The previous SDK failed the direct-batch trace assertion; the intermediate
+SDK lost the broker receipt on typed selection growth. Both paths passed
+after the fix, along with debug/release source and independent Arrow checks
+(`arrow-copy-projection-1796485351705484126/verified.log`).
+
+### ROWS frame boundaries
+
+`MIN` and `MAX` previously returned a resource error for
+`UNBOUNDED PRECEDING` through a finite preceding or following bound. The
+frame grows monotonically; the executor now advances its aggregate only
+through newly included rows, without a deque. The pure window tests run
+these prefixes with no deque storage. An independent position-membership
+oracle passes all 13 legal and 12 illegal endpoint category pairs, eight
+edge frames and all three shorthand shapes via shell, C and Goose.
+The static/shared C fixture also binds `0` and `INT64_MAX`, and checks
+that negative and NULL values in either frame or LAG/LEAD offset fail
+before scanning or returning rows. See `rows-frame-matrix-1796486104310035949`
+and `sql-differential-1796486865867361633/evidence.json`.
+
+`SELECT DISTINCT` now distinguishes opposite `ROWS` bound directions in
+an `ORDER BY` expression with the same offset literal. Before the fix it
+accepted a sort expression not in the result and silently substituted the
+other frame. Compiler debug/optimized checks, the public static/shared
+consumer and the typed differential all passed, including hidden sort
+expressions without DISTINCT and ordering by the correct selected frame
+(`sql-differential-1796487241423544811/evidence.json`).
+
+### Recursive execution budgets
+
+The three-row recursive CTE succeeds at exactly three produced rows and
+three recursive invocations (the third discovers the empty frontier). A
+zero-row anchor budget, two-row budget, two-iteration budget and a one-frame
+nesting cap each return `GS_LIMIT` / `GS_SUBCODE_LIMIT_RECURSION` with no
+emitted rows, no byte counts and clean reset. Reference and optimized
+executor fixtures agree, including after reset. Static/shared `check-public`,
+`check-sql-malformed`, and both executor binaries via
+`tests/abi/query_fixtures.py` passed (`recursive-limits-1796466262259438062`).
+
+### Malformed persisted definitions
+
+Two checksummed native images had valid record framing but a malformed view
+query or an unbound trigger target. The previous read-only open returned user
+SQL categories SYNTAX and NAME, respectively. The corrected SDK returns
+CORRUPT in OPEN before emitting results, with no database or journal changes.
+`make check-canonical-image check-sql-malformed check-inventory-format
+check-public` and both schema-verifier binaries passed; work exhaustion,
+cancellation and exact format mismatch retained their distinct categories
+(`persisted-schema-category-baseline-1796464436561034408`,
+`persisted-schema-classification-1796464574099062136`).
+
+Live FULL and unpublished-image verification now share the canonical
+catalog rebind. A checksummed malformed definition in a borrowed file is
+reported as CATALOG corruption on the exact object before any row check;
+the verifier neither publishes nor closes the caller's descriptor. The
+modeled compactor still preserves eight rows, four index entries and two
+historical layouts, independently decoded from its output.
+`make check-integrity check-compaction-image check-canonical-image
+check-public` passed (`shared-full-integrity-1796464991969063020`).
+
+### Current native gate
+
+On this Linux/Btrfs workstation, `make check-native-interrupt` passed the
+real short-write/ENOSPC prefix case and the process-only probe.
+`make check-backup` passed modeled publication and independent manifest
+checks, plus real I/O and native qualification refusal. A separate public
+shell `--create` returned UNSUPPORTED (category 1002) and exit status 3;
+no database, lock or journal appeared in its fresh parent
+(`current-native-create-gate-1796446953326941519`). The adapter still
+reports zero durable qualification and zero qualified primitives.
+
+### Coverage by acceptance vector
+
+| Vectors | Executed evidence and remaining scope |
+| --- | --- |
+| T01–T03, T11, T13–T15, T17–T19, T31, T42, T44 | `validation/model/sql_differential.py::conformance_examples`: specified SQL, typed NULL/boolean/results, partial membership transitions through index-shaped and forced-scan SQL. |
+| T04–T10, T12 | `scalar_model` and `scalar_errors` in the same harness: specified operands, overflow/cast/cardinality diagnostics, and exact surviving rows on failed T05 DML. |
+| T16, T20, T22–T23, T38, T41 | `tests/abi/public_consumer.c::statement_lifecycle`: public C memory effects; T38 proves preservation after reset, not persistent native reopen. |
+| T21 | `tests/unit/engine_statement.goose` checks a SELECT prepared before ALTER fails with `SCHEMA_CHANGED`. |
+| T24 | Real same-file lock contention in `tests/abi/native.c`, but writable SQL open is refused before lock qualification. |
+| T25–T27, T29 | `check-sql-malformed`, `check-canonical-image`, `public_administration` and `public_cancel`: exact UTF-8/key/memory boundaries and actual cancellation after the first SQL write on memory storage. |
+| T28, T30, T39 | `recovery` verifies pending cancellation during successful marker sync and exact durable modeled bytes, completed-journal replay, and unknown marker outcome/retirement. Native timing, writable reopen and native RETURNING publication remain unverified. |
+| T32–T34 | `engine_statement` checks partial UNIQUE rollback and 2,000/2,001-byte cell behavior; `check-canonical-image` verifies a payload-only update through split, native read-only covering reopen and FULL integrity. Native writable reopen remains unqualified. |
+| T35–T37, T40 | `engine_ddl`, `engine_statement`, `public_administration`: generated cycle, explicit assignment refusal, CHECK/index/cascade agreement and direct-vs-AFTER RETURNING. The public work slope distinguishes a single generated evaluation from a deliberate duplicate parse. |
+| T43, T45 | `malformed_sql` and the JSON unit verify escaped duplicate names and public depth, work and memory refusal rather than FALSE. |
+| T46–T47 | `engine_query` with a changing provider, actual spill, single begin/end and empty scratch parent on close/error. |
+| T48–T49 | Raw Arrow fixtures and public SQL batches check the same DATE/BOOLEAN bits and one-time release of moved parent and detached child buffers on a foreign thread after connection close. |
+| T50 | `check-backup` modeled publication/pinning, separate engine guard assertions. Public native pause, write refusal and cancellation not admitted. |
+| T51–T52 | Exact native read-only identity/digest rejection plus C ABI mismatch; cross-thread CANCELLED/COMMITTED from a memory RETURNING spool. Neither proves writable recovery or returned rows surviving native reopen. |
+| F01–F03, F05–F06 | Real Linux short-write/ENOSPC transfer and exact unchanged main bytes under modeled staging, rename/sync ordering, sampled page/marker tears, exhaustive marker-length codec and committed cleanup-pending. Full native SQL fault matrix remains open. |
+| F04, F07–F10 | `recovery`: compound sync fault, undurable unlink, repeated two-record undo, foreign and duplicate journals; whole-file and namespace checks under the model. |
+| F11–F12 | `check-backup` verifies modeled opposite-direction contention; no admitted two-process native backup. Runtime same-slot reuse and public old-token rejection with a live valid successor are verified. |
+| I01–I03 | Modeled commit/recovery trace ordering and independently decoded journals; all physical durability transitions remain unqualified. |
+| I04–I06 | Independent canonical structure, typed order/equality/hash property and engine integrity checks; randomized crash-image index-equivalence remains unverified. |
+| I07–I09 | Seeded typed SQL, physical savepoint undo, dirty admission/cancellation and runtime/ABI stale tokens; dirty budget sweep and all 128 single-bit statement changes exercised. Exhaustive failure at every individual reservation remains open. |
+| I10–I11 | Exact row/Arrow CASE and COALESCE values, callback and reached-error traces, eligible typed table/provider filters and projections versus scalar reference, and epoch/token invalidation. Effectful callbacks retain row-demand execution. |
+| I12–I13 | Typed small/large-grant differentials for 11 external SQL cases, actual spilled FULL JOIN/provider paths, and independent audit of raw index entries after three seeded mutation/savepoint histories. Replayed native crash images were not used. |
+| I14–I16 | Public moved Arrow batches survive provider cancellation and dual provider/cleanup failures, with one end and release; memory mutation/RETURNING and modeled backup pins are verified. Native fault/RETURNING and public native backup pins remain open. |

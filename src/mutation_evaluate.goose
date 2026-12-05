@@ -45,7 +45,9 @@ fn construct_metered<C,Poll>(compiled: const gs_mutation_compile::Prepared&, sto
         for i in compiled.assignments {
             if !gs_work::spend(meter,context,1,Poll) { return gs_mutation_schema::Result { status: meter.status }; }
             let assignment = storage.assignments[i]; if assignment.upsert != upsert { continue; }
-            if assignment.request < 0 { new[assignment.column] = table.storage.defaults[assignment.column]; }
+            if assignment.request < 0 {
+                if storage.columns[assignment.column].generated == 0 { new[assignment.column] = table.storage.defaults[assignment.column]; }
+            }
             else {
                 let assigned = gs_cast::assign_metered(evaluated[assignment.request],table.storage.bindings[assignment.column].descriptor,meter,context,Poll);
                 if assigned.status != 0 { return gs_mutation_schema::Result { status: assigned.status, object: table.object }; } new[assignment.column] = assigned.value;

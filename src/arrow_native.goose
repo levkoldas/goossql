@@ -41,13 +41,14 @@ struct Array {
     children: u64 = 0, dictionary: u64 = 0, release: u64 = 0, private_data: u64 = 0
 }
 extern fn context_required() -> u64 = "gs_arrow_context_required";
-extern fn create(cap: u64, admitted: u64, retained_ceiling: u64, out: u64&, error: gs_native::Error&) -> i32 = "gs_arrow_context_create";
-extern fn destroy(context: u64&, error: gs_native::Error&) -> i32 = "gs_arrow_context_destroy";
-extern fn set_cap(context: u64, cap: u64, error: gs_native::Error&) -> i32 = "gs_arrow_set_cap";
-extern fn stats(context: u64, out: Stats&, error: gs_native::Error&) -> i32 = "gs_arrow_memory_stats";
-extern fn required(batch: const Batch&, out: Capacity&, error: gs_native::Error&) -> i32 = "gs_arrow_required";
+extern fn create(cap: u64, admitted: u64, retained_ceiling: u64, out: u64&, error: gs_native::Error&) -> i32 = "goose_sql_arrow_context_create";
+extern fn destroy(context: u64&, error: gs_native::Error&) -> i32 = "goose_sql_arrow_context_destroy";
+extern fn set_cap(context: u64, cap: u64, error: gs_native::Error&) -> i32 = "goose_sql_arrow_set_cap";
+extern fn stats(context: u64, out: Stats&, error: gs_native::Error&) -> i32 = "goose_sql_arrow_memory_stats";
+extern fn required(batch: const Batch&, out: Capacity&, error: gs_native::Error&) -> i32 = "goose_sql_arrow_required";
 extern fn export_reserved(context: u64, batch: const Batch&, admitted: u64, retained_ceiling: u64,
-    schema: Schema&, array: Array&, error: gs_native::Error&) -> i32 = "gs_arrow_export";
+    schema: Schema&, array: Array&, error: gs_native::Error&) -> i32 = "goose_sql_arrow_export";
+extern fn release_export(schema: Schema&, array: Array&) -> i32 = "goose_sql_arrow_release_export";
 
 fn span(source: gs_arrow::Span, payload: const u8[:]) -> gs_ffi::Bytes {
     return gs_ffi::bytes(payload[source.offset..source.offset + source.length]);

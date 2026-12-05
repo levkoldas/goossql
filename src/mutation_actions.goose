@@ -26,7 +26,7 @@ struct Stack { frames: Frame[:], depth: i64 = 0, generated: u64 = 0, action_limi
 struct Pushed { status: i32 = 0, identical: bool = false }
 fn push_metered<C,Poll>(stack: Stack&, frame: Frame, meter: gs_work::Meter&, context: C&) -> Pushed {
     if stack.depth < 0 || stack.depth > stack.frames.len || stack.depth_limit < 1 || stack.depth_limit > stack.frames.len ||
-       !gs_catalog::object_id(frame.table) || !gs_tree_page::valid_row_id(frame.row) || frame.kind < 1 || frame.kind > 3 { return Pushed { status: gs_memory::MISUSE }; }
+       !gs_page::valid_object_id(frame.table) || !gs_tree_page::valid_row_id(frame.row) || frame.kind < 1 || frame.kind > 3 { return Pushed { status: gs_memory::MISUSE }; }
     for i in stack.depth {
         if !gs_work::spend(meter,context,1,Poll) { return Pushed { status: meter.status }; }
         let active = stack.frames[i];
@@ -120,7 +120,7 @@ fn children_metered<C,Poll>(view: const gs_catalog::View&, db: i64, action: Acti
     }
     fn leave_storage() { gs_query_index::leave(pager,db,meter); io = gs_pager::operation(pager,db).io; }
     let entered = enter_storage(); if entered != 0 { return gs_temporary::Result { status: entered }; }
-    var found = gs_query_index::seek(pager,broker,loaded.tree,prefix); leave_storage(); var cell: u8[2048] = [0;2048];
+    var found = gs_query_index::seek(pager,broker,loaded.tree,prefix,false); leave_storage(); var cell: u8[2048] = [0;2048];
     while found.status == 0 {
         if !gs_work::spend(meter,context,1,Poll) { return gs_temporary::Result { status: meter.status }; }
         let entered = enter_storage(); if entered != 0 { return gs_temporary::Result { status: entered }; }
@@ -167,7 +167,7 @@ fn cascade_metered<C,Poll>(action: Action, parent_kind: u16, parent: const gs_ta
 fn when_metered<C,Poll>(trigger: const gs_mutation_schema::Trigger&, table: const gs_table_schema::Descriptor&, kind: u16,
     old: const gs_value::Value[:], new: const gs_value::Value[:], transition: gs_value::Value[:],
     programs: gs_schema_program::Pool&, broker: gs_memory::Broker&, registers: gs_value::Value[:], defined: bool[:], arena: u8[:],
-    json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> gs_expression::Result {
+    json: gs_json::Budget?, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> gs_expression::Result {
     if trigger.event != kind { return gs_expression::Result { value: gs_value::Value { descriptor: gs_expression::boolean_type(), is_null: false, integer: 0 } }; }
     let columns = table.storage.bindings.len;
     if transition.len != columns * 2 || (kind != gs_mutation_compile::INSERT && old.len != columns) ||
@@ -180,7 +180,7 @@ fn when_metered<C,Poll>(trigger: const gs_mutation_schema::Trigger&, table: cons
     if trigger.when.pool == 0 { return gs_expression::Result { value: gs_value::Value { descriptor: gs_expression::boolean_type(), is_null: false, integer: 1 } }; }
     return gs_mutation_schema::execute_metered(programs,broker,trigger.when,transition,registers,defined,arena,json,clock,meter,context,Poll);
 }
-struct Triggered { status: i32 = 0, index: i64 = -1 }
+struct Triggered { status: i32 = 0, index: i64 = -1, subcode: u32 = 0 }
 // A successful index is an execution request, NOT successful firing: keep the
 // parent frame suspended until the real compiled body executor completes all
 // body statements and their nested frames. On resumption, cursor preserves
@@ -188,14 +188,14 @@ struct Triggered { status: i32 = 0, index: i64 = -1 }
 fn next_trigger_metered<C,Poll>(prepared: const gs_mutation_schema::Prepared&, table: const gs_table_schema::Descriptor&, kind: u16,
     old: const gs_value::Value[:], new: const gs_value::Value[:], transition: gs_value::Value[:], cursor: i64&,
     programs: gs_schema_program::Pool&, broker: gs_memory::Broker&, registers: gs_value::Value[:], defined: bool[:], arena: u8[:],
-    json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Triggered {
+    json: gs_json::Budget?, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Triggered {
     if !prepared.ready || prepared.table != table.object || cursor < 0 || cursor > prepared.triggers { return Triggered { status: gs_memory::MISUSE }; }
     while cursor < prepared.triggers {
         if !gs_work::spend(meter,context,1,Poll) { return Triggered { status: meter.status }; }
         let at = cursor; cursor += 1;
         let trigger: const gs_mutation_schema::Trigger& = prepared.storage.triggers[at]; if trigger.event != kind { continue; }
         let predicate = when_metered(trigger,table,kind,old,new,transition,programs,broker,registers,defined,arena,json,clock,meter,context,Poll);
-        if predicate.status != 0 { return Triggered { status: predicate.status }; }
+        if predicate.status != 0 { return Triggered { status: predicate.status, subcode: predicate.subcode }; }
         if !predicate.value.is_null && predicate.value.integer != 0 { return Triggered { index: at }; }
     }
     return Triggered {};

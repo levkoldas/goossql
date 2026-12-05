@@ -1,0 +1,30 @@
+diff --git a/src/ast.h b/src/ast.h
+--- a/src/ast.h
++++ b/src/ast.h
+@@ -2515,1 +2515,1 @@
+-    vector<string> csources, cincludes, cheaders;     // Absolute.
++    vector<string> csources, cdependencies, cincludes, cheaders;  // Absolute.
+diff --git a/src/packages.h b/src/packages.h
+--- a/src/packages.h
++++ b/src/packages.h
+@@ -144,2 +144,2 @@ inline void LoadSidecar(Package &pkg, bool isprogram) {
+-    const char *lists[] = { "c_sources", "c_include", "c_headers", "c_defines", "c_flags_cc",
+-                            "c_flags_msvc", "c_libs", "dylibs" };
++    const char *lists[] = { "c_sources", "c_dependencies", "c_include", "c_headers", "c_defines",
++                            "c_flags_cc", "c_flags_msvc", "c_libs", "dylibs" };
+@@ -166,2 +166,3 @@ inline void LoadSidecar(Package &pkg, bool isprogram) {
+     pkg.csources = list("c_sources", true);
++    pkg.cdependencies = list("c_dependencies", true);
+     pkg.cincludes = list("c_include", true);
+diff --git a/src/native.h b/src/native.h
+--- a/src/native.h
++++ b/src/native.h
+@@ -473,2 +473,8 @@ inline bool BuildNativePart(const Ast &ast, int pkg, const string &rootfile,
+     auto inputs = p.csources;
++    // Native-only headers affect object freshness without being injected into
++    // generated Goose C, where C and Goose carrier layouts need not match.
++    for (auto &path : p.cdependencies) {
++        if (!PathExists(path)) throw CompileError { cat(p.sidecar, ": missing C dependency ", path) };
++        inputs.push_back(path);
++    }
+     inputs.push_back(ForwardSlashes(AbsolutePath(p.sidecar)));

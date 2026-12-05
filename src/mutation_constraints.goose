@@ -11,7 +11,7 @@ namespace gs_mutation_constraints;
 const IMMEDIATE: u8 = 0;
 const DEFERRED: u8 = 1;
 const ALL: u8 = 2;
-struct Probe { status: i32 = 0, found: bool = false, row: u64 = 0 }
+struct Probe { status: i32 = 0, found: bool = false, row: u64 = 0, subcode: u32 = 0 }
 fn tree<C,Poll>(view: const gs_catalog::View&, db: i64, object: u64, meter: gs_work::Meter&, context: C&) -> gs_btree::TreeResult {
     let bytes = gs_catalog::lookup_id(view,object); if bytes.len == 0 { return gs_btree::TreeResult { status: gs_catalog::CORRUPT }; }
     let record = gs_query_catalog::record_view(bytes,meter,context,Poll); if record.status != 0 { return gs_btree::TreeResult { status: record.status }; }
@@ -23,7 +23,7 @@ fn tree<C,Poll>(view: const gs_catalog::View&, db: i64, object: u64, meter: gs_w
 fn prefix_probe<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, tree: gs_btree::Tree,
     prefix: const u8[:], except_row: u64, meter: gs_work::Meter&, context: C&) -> Probe {
     let entered = gs_query_index::enter(pager,tree.db,meter); if entered != 0 { return Probe { status: entered }; }
-    var found = gs_query_index::seek(pager,broker,tree,prefix); gs_query_index::leave(pager,tree.db,meter);
+    var found = gs_query_index::seek(pager,broker,tree,prefix,false); gs_query_index::leave(pager,tree.db,meter);
     var cell: u8[2048] = [0;2048];
     let cell_header = gs_btree::probe_header(tree);
     while found.status == 0 {

@@ -48,10 +48,12 @@ fn exercise(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budg
     assert(gs_query_rows::seal(b,slab,tracker,run,quota,rows,left,meter,context,io,poll).status == 0);
     assert(gs_query_rows::seal(b,slab,tracker,run,quota,rows,right,meter,context,io,poll).status == 0);
     var pool = gs_query_join::HashIndex {};
-    let opened = gs_query_join::open(b,pool,options.owner,options.runtime,options.invocation,6,1,options.key0,options.key1,gs_equivalence::PREDICATE);
+    let opened = gs_query_join::open(b,pool,options.owner,options.runtime,options.invocation,6,1,options.key0,options.key1,
+        gs_equivalence::PREDICATE,meter,context,poll);
     assert(opened.status == 0); var h = opened.handle;
     // Simultaneous active handles must have disjoint directories and chains.
-    var other = gs_query_join::open(b,pool,options.owner,options.runtime,options.invocation,6,1,options.key0,options.key1,gs_equivalence::GROUPING).handle;
+    var other = gs_query_join::open(b,pool,options.owner,options.runtime,options.invocation,6,1,options.key0,options.key1,
+        gs_equivalence::GROUPING,meter,context,poll).handle;
     assert(other.index != h.index && other.runtime != 0);
     var values: gs_value::Value[2] = [gs_value::Value {};2]; var scratch: gs_value::Value[1] = [gs_value::Value {}];
     for i in 6 {
@@ -90,13 +92,42 @@ fn exercise(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budg
     let null_match = gs_query_join::next(b,slab,run,rows,pool,other,left,cursor,nil,TYPES,TYPES,COLUMN,COLUMN,meter,context,io,poll);
     assert(null_match.status == 0 && !null_match.end && null_match.ordinal == 3);
     assert(gs_query_join::next(b,slab,run,rows,pool,other,left,cursor,nil,TYPES,TYPES,COLUMN,COLUMN,meter,context,io,poll).end);
+    // An interrupted move into a new directory cannot hide any rows in
+    // the still-active original. The fresh generation can then be reused.
+    let fresh = gs_query_join::open(b,pool,options.owner,options.runtime,options.invocation,12,32,
+        options.key0,options.key1,gs_equivalence::GROUPING,meter,context,poll);
+    assert(fresh.status == 0); var resized = fresh.handle;
+    var capped = gs_work::Meter { remaining: 1 };
+    assert(gs_query_join::rehash(pool,other,resized,capped,context,poll) == gs_query_join::LIMIT);
+    cursor = gs_query_join::begin(pool,other,nil,TYPES,COLUMN,scratch,meter,context,poll);
+    let after_limit = gs_query_join::next(b,slab,run,rows,pool,other,left,cursor,nil,TYPES,TYPES,COLUMN,COLUMN,meter,context,io,poll);
+    assert(after_limit.status == 0 && !after_limit.end && after_limit.ordinal == 3);
+    assert(gs_query_join::close(b,pool,resized) == 0);
+    resized = gs_query_join::open(b,pool,options.owner,options.runtime,options.invocation,12,32,
+        options.key0,options.key1,gs_equivalence::GROUPING,meter,context,poll).handle;
+    assert(gs_query_join::rehash(pool,other,resized,meter,context,poll) == 0);
+    cursor = gs_query_join::begin(pool,resized,nil,TYPES,COLUMN,scratch,meter,context,poll);
+    let after_grow = gs_query_join::next(b,slab,run,rows,pool,resized,left,cursor,nil,TYPES,TYPES,COLUMN,COLUMN,meter,context,io,poll);
+    assert(after_grow.status == 0 && !after_grow.end && after_grow.ordinal == 3);
+    assert(gs_query_join::next(b,slab,run,rows,pool,resized,left,cursor,nil,TYPES,TYPES,COLUMN,COLUMN,meter,context,io,poll).end);
+    let duplicate_probe = encode(7,false,bytes);
+    cursor = gs_query_join::begin(pool,resized,duplicate_probe,TYPES,COLUMN,scratch,meter,context,poll);
+    seen = [false;6]; count = 0;
+    while true {
+        let found = gs_query_join::next(b,slab,run,rows,pool,resized,left,cursor,duplicate_probe,TYPES,TYPES,COLUMN,COLUMN,meter,context,io,poll);
+        assert(found.status == 0); if found.end { break; }
+        assert(found.ordinal == 0 || found.ordinal == 2);
+        assert(!seen[found.ordinal as i64]); seen[found.ordinal as i64] = true; count += 1;
+    }
+    assert(count == 2 && gs_query_join::close(b,pool,resized) == 0);
     // LIMIT leaves an existing index usable. Cancellation never blocks close.
     let extra = encode(11,false,bytes);
     assert(gs_query_join::insert(pool,other,extra,8,TYPES,COLUMN,scratch,meter,context,poll) == gs_query_join::LIMIT);
     let stale = h; meter.status = gs_work::CANCELLED;
     assert(gs_query_join::close(b,pool,h) == 0 && gs_query_join::close(b,pool,other) == 0);
     let retained = b.retained; meter = gs_work::unlimited();
-    h = gs_query_join::open(b,pool,options.owner,options.runtime,options.invocation + 1,6,1,options.key0,options.key1,gs_equivalence::PREDICATE).handle;
+    h = gs_query_join::open(b,pool,options.owner,options.runtime,options.invocation + 1,6,1,options.key0,options.key1,
+        gs_equivalence::PREDICATE,meter,context,poll).handle;
     assert(h.runtime != 0 && h.index == stale.index && h.generation != stale.generation && b.retained == retained);
     assert(gs_query_join::begin(pool,stale,extra,TYPES,COLUMN,scratch,meter,context,poll).status == gs_query_join::MISUSE);
     assert(gs_query_join::close(b,pool,h) == 0);
@@ -177,18 +208,56 @@ fn exercise(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budg
     if options.parent == 0 { assert(!run.active && quota.used == 0 && io.calls_left == initial_calls); }
     else { assert(run.active && quota.used > 0 && io.calls_left < initial_calls); }
 }
+
+struct Construction { polls: i64 = 0 }
+fn stop_growth(c: Construction&) -> i32 {
+    c.polls += 1; return if c.polls == 3 { gs_work::CANCELLED } else { 0 };
+}
+fn interrupted_directory() {
+    var b = gs_memory::Broker {}; assert(gs_memory::init(b,2491,0) == 0);
+    let owner = gs_memory::open(b,gs_memory::Limits {}).handle;
+    var pool = gs_query_join::HashIndex {};
+    var signal = Construction {};
+    var meter = gs_work::Meter { remaining: 65536, interval: 1 };
+    let stopped = gs_query_join::open(b,pool,owner,2492,1,2048,4096,19,23,
+        gs_equivalence::GROUPING,meter,signal,stop_growth);
+    let counters .= gs_memory::account(b,owner).counters[gs_memory::QUERY];
+    let retained = counters.retained;
+    assert(stopped.status == gs_work::CANCELLED && stopped.handle.runtime == 0 && stopped.cleanup_status == 0 &&
+        signal.polls == 3 && counters.live == 0 && retained == 256 + 1024 * 8);
+
+    // Retry with a different layout; the existing partial extent stays
+    // accounted for and is reusable without reaching the refused capacity.
+    var context = Context {};
+    meter = gs_work::Meter { remaining: 64 };
+    let limited = gs_query_join::open(b,pool,owner,2492,2,2,512,19,23,gs_equivalence::GROUPING,meter,context,poll);
+    assert(limited.status == gs_work::LIMIT && meter.status == gs_work::LIMIT && limited.handle.runtime == 0 && counters.live == 0);
+    meter = gs_work::unlimited();
+    var h = gs_query_join::open(b,pool,owner,2492,3,2,512,19,23,gs_equivalence::GROUPING,meter,context,poll).handle;
+    assert(h.runtime != 0 && counters.retained == retained + 48);
+    var bytes: u8[64] = [0;64]; var scratch: gs_value::Value[1] = [gs_value::Value {}];
+    let key = encode(13,false,bytes);
+    let empty = gs_query_join::begin(pool,h,key,TYPES,COLUMN,scratch,meter,context,poll);
+    assert(empty.status == 0 && empty.next == -1);
+    assert(gs_query_join::insert(pool,h,key,7,TYPES,COLUMN,scratch,meter,context,poll) == 0);
+    let hit = gs_query_join::begin(pool,h,key,TYPES,COLUMN,scratch,meter,context,poll);
+    assert(hit.status == 0 && hit.next >= 0);
+    assert(gs_query_join::close(b,pool,h) == 0 && counters.live == 0 && gs_memory::close(b,owner) == 0);
+}
+
 fn normalized() {
     var b = gs_memory::Broker {}; assert(gs_memory::init(b,2471,0) == 0);
     var owner = gs_memory::open(b,gs_memory::Limits {}).handle;
     var pool = gs_query_join::HashIndex {};
-    var h = gs_query_join::open(b,pool,owner,2472,1,2,1,19,23,gs_equivalence::PREDICATE).handle;
+    var meter = gs_work::unlimited(); var context = Context {};
+    var h = gs_query_join::open(b,pool,owner,2472,1,2,1,19,23,gs_equivalence::PREDICATE,meter,context,poll).handle;
     let lt: gs_value::Type[1] = [gs_value::Type { tag: gs_value::DECIMAL, precision: 3, scale: 1 }];
     let rt: gs_value::Type[1] = [gs_value::Type { tag: gs_value::DECIMAL, precision: 4, scale: 2 }];
     let lv: gs_value::Value[1] = [gs_value::Value { descriptor: lt[0], integer: 12, is_null: false }];
     let rv: gs_value::Value[1] = [gs_value::Value { descriptor: rt[0], integer: 120, is_null: false }];
     var left: u8[25] = [0;25]; var right: u8[25] = [0;25];
     assert(gs_value::encode_row(lv,left) == 0 && gs_value::encode_row(rv,right) == 0);
-    var scratch: gs_value::Value[1] = [gs_value::Value {}]; var meter = gs_work::unlimited(); var context = Context {};
+    var scratch: gs_value::Value[1] = [gs_value::Value {}];
     assert(gs_query_join::insert(pool,h,left,0,lt,COLUMN,scratch,meter,context,poll) == 0);
     let cursor = gs_query_join::begin(pool,h,right,rt,COLUMN,scratch,meter,context,poll);
     assert(cursor.status == 0 && cursor.next == 0 && cursor.hash == pool.entries[0].hash);
@@ -214,7 +283,7 @@ fn wide_keys() {
     let equal = gs_query_join::compare(left[..size.bytes],right[..size.bytes],types,types,columns,columns,meter,context,poll);
     assert(equal.status == 0 && equal.order == 0);
     var pool = gs_query_join::HashIndex {};
-    var h = gs_query_join::open(b,pool,owner,2482,1,1,1,19,23,gs_equivalence::PREDICATE).handle;
+    var h = gs_query_join::open(b,pool,owner,2482,1,1,1,19,23,gs_equivalence::PREDICATE,meter,context,poll).handle;
     assert(h.runtime != 0);
     assert(gs_query_join::insert(pool,h,left[..size.bytes],0,types,columns,scratch,meter,context,poll) == 0);
     let cursor = gs_query_join::begin(pool,h,right[..size.bytes],types,columns,scratch,meter,context,poll);
@@ -230,7 +299,7 @@ fn wide_keys() {
 
 fn run() {
     let arguments = args(); assert(arguments.len == 2);
-    normalized(); wide_keys();
+    normalized(); wide_keys(); interrupted_directory();
     var b = gs_memory::Broker {}; assert(gs_memory::init(b,2461,0) == 0);
     var owner = gs_memory::open(b,gs_memory::Limits {}).handle;
     var native_owner = gs_memory::open(b,gs_memory::Limits {}).handle;

@@ -1,6 +1,6 @@
 import .runtime;
 import .connection_io;
-import .query_source;
+import .vector_pool;
 import .host_pool;
 import .schema_verify;
 import .temporary;
@@ -142,10 +142,10 @@ fn capacity_metered<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, han
     let index = connection_index(p,b,handle);
     if index < 0 || entries < 0 || bytes < 0 || p.contexts[index].retiring || a.slots.retired || a.slots.closed { return gs_memory::MISUSE; }
     let entry_vector = gs_vector_pool::vector(gs_vector_pool::lane(p.entry_storage,p.entry_index,p.entry_registry),handle.owner,p.slots[index].entries);
-    var status = gs_query_source::resize_metered(entry_vector,a.entries,b,entries,gs_catalog::Entry {},meter,context,Poll);
+    var status = gs_vector_pool::resize_metered(entry_vector,a.entries,b,entries,gs_catalog::Entry {},meter,context,Poll);
     refresh_cache(p,index); if status != 0 { return status; }
     let byte_vector = gs_vector_pool::vector(gs_vector_pool::lane(p.byte_storage,p.byte_index,p.byte_registry),handle.owner,p.slots[index].bytes);
-    status = gs_query_source::resize_metered(byte_vector,a.bytes,b,bytes,0 as u8,meter,context,Poll);
+    status = gs_vector_pool::resize_metered(byte_vector,a.bytes,b,bytes,0 as u8,meter,context,Poll);
     refresh_cache(p,index); return status;
 }
 fn lease(p: const Pool&, b: const gs_memory::Broker&, handle: Handle) -> gs_host::Lease {

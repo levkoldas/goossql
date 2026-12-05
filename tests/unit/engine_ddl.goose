@@ -10,7 +10,7 @@ fn prepare(connection: gs_connection_pool::Handle, sql: const u8[:]) -> gs_ddl_s
     var lease = gs_host::Lease {}; assert(gs_host::admit(gs_engine_runtime::broker,connection.owner,gs_memory::METADATA,8388608,lease).status == 0);
     var handle = gs_ddl_store::Handle {};
     {
-        var ast = gs_parser::Ast {}; var json = gs_json::JsonWorkspace {}; var blueprint = gs_schema_ddl::Blueprint {};
+        var ast = gs_parser::Ast {}; let json: gs_json::Budget? = null; var blueprint = gs_schema_ddl::Blueprint {};
         assert(gs_parser::parse_metered(sql,ast,gs_parser::ParseLimits {},c.work,c.polling,gs_polling::poll).status == 0);
         var pool: u8[131072] = [0;131072]; var records: u8[131072] = [0;131072]; var offsets: i64[65] = [0;65];
         var columns: gs_schema_ddl::Column[16] = [gs_schema_ddl::Column {};16]; var constraints: gs_schema_ddl::Constraint[16] = [gs_schema_ddl::Constraint {};16];
@@ -82,7 +82,8 @@ fn restored(connection: gs_connection_pool::Handle) {
 fn execute(connection: gs_connection_pool::Handle, sql: const u8[:]) -> u64 {
     let c .= gs_engine_runtime::connections.contexts[connection.index]; begin(connection);
     var blueprint = prepare(connection,sql); statement(connection); let clock = gs_builtin::StatementClock {};
-    let result = gs_engine_ddl::execute(connection,blueprint,c.work,c.polling,c.io,clock);
+    var spill = gs_schema_migrate::IndexSpill {};
+    let result = gs_engine_ddl::execute(connection,blueprint,c.work,c.polling,c.io,clock,spill);
     if result.status != 0 { print(sql," status=",result.status," object=",result.object," constraint=",result.constraint); }
     assert(result.status == 0 && result.cleanup_status == 0 && result.effects == 1);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,blueprint) == 0);
@@ -91,9 +92,9 @@ fn execute(connection: gs_connection_pool::Handle, sql: const u8[:]) -> u64 {
 fn integer(value: i64) -> gs_value::Value { return gs_value::Value { descriptor: gs_value::Type { tag: gs_value::BIGINT }, is_null: false, integer: value }; }
 fn rows(connection: gs_connection_pool::Handle, table: u64) {
     let c .= gs_engine_runtime::connections.contexts[connection.index]; begin(connection); statement(connection);
-    var metadata: u8[131072] = [0;131072]; var encoded: u8[8192] = [0;8192]; var cell: u8[2048] = [0;2048]; var payload: u8[5000] = ['x';5000];
+    var encoded: u8[8192] = [0;8192]; var cell: u8[2048] = [0;2048]; var payload: u8[5000] = ['x';5000];
     for i in 3 {
-        let id = gs_catalog::allocate_row_id(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,table,metadata); assert(id.status == 0 && id.id == (i + 1) as u64);
+        let id = gs_catalog::allocate_row_id(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,table); assert(id.status == 0 && id.id == (i + 1) as u64);
         let schema = gs_catalog::view(c.cache); var pure = gs_work::Pure {};
         var local = gs_work::Meter { remaining: 1000000 };
         let loaded = gs_mutation_constraints::tree(schema,c.database,table,local,pure,gs_work::uninterrupted); assert(loaded.status == 0);
@@ -106,7 +107,7 @@ fn rows(connection: gs_connection_pool::Handle, table: u64) {
         let read_bytes, read = gs_btree::read_row(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,cell[..length],roundtrip);
         assert(read == 0 && read_bytes == size.bytes && gs_catalog::equal(roundtrip[..read_bytes],encoded[..size.bytes]));
         assert(gs_engine_runtime::pager.databases[c.database].work.remaining <= work_before - read_bytes as u64);
-        assert(gs_catalog::update_physical_root(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,table,root,metadata) == 0);
+        assert(gs_catalog::update_physical_root(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,table,root) == 0);
     }
     gs_engine_connection::copy_operation(c); committed(connection);
 }
@@ -114,12 +115,13 @@ fn independent(connection: gs_connection_pool::Handle, table: u64, expected_layo
     let c .= gs_engine_runtime::connections.contexts[connection.index]; begin(connection); assert(gs_engine_connection::set_operation(c) == 0);
     let schema = gs_catalog::view(c.cache); let bytes = gs_catalog::lookup_id(schema,table); let record = gs_catalog::decode(bytes);
     assert(record.status == 0 && gs_page::read_u64(gs_catalog::data(bytes,record,101),0) == 4 && gs_page::read_u32(gs_catalog::data(bytes,record,102),0) == expected_layout);
-    var context = gs_engine_ddl::Context { epoch: c.session.schema_epoch, verify: c.verify };
+    var context = gs_engine_ddl::Context { connection: connection, epoch: c.session.schema_epoch, verify: c.verify };
     // The same production validator is exercised outside publish with genuine
     // stored rows; no attestation bit or permissive callback participates.
     assert(gs_pager::begin(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database) == 0);
     assert(gs_pager::begin_statement(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database) == 0);
     assert(gs_engine_ddl::validate(context,gs_engine_runtime::pager,gs_engine_runtime::broker,c.database,schema,bytes[..0],bytes,gs_catalog::VALIDATE_ROWS) == 0);
+    assert(gs_engine_ddl::close_spill(connection,context.spill,c.io).status == 0);
     assert(gs_pager::rollback_statement(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database) == 0);
     assert(gs_pager::rollback(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database) == 0);
     gs_engine_connection::copy_operation(c);
@@ -142,10 +144,29 @@ fn corrupt_index(connection: gs_connection_pool::Handle, table: u64, object: u64
         let first = gs_btree::edge(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,false); assert(first.status == 0);
         var cell: u8[2048] = [0;2048]; let current = gs_btree::current(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,first.cursor,cell); assert(current.status == 0);
         let erased, root = gs_btree::erase(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,cell[..current.length]); assert(erased == 0 && root == loaded.tree.root);
-        let bytes = gs_catalog::lookup_id(schema,table); var context = gs_engine_ddl::Context { epoch: c.session.schema_epoch, verify: c.verify };
+        let bytes = gs_catalog::lookup_id(schema,table);
+        var context = gs_engine_ddl::Context { connection: connection, epoch: c.session.schema_epoch, verify: c.verify };
         assert(gs_engine_ddl::validate(context,gs_engine_runtime::pager,gs_engine_runtime::broker,c.database,schema,bytes[..0],bytes,gs_catalog::VALIDATE_ROWS) == gs_catalog::CORRUPT);
+        assert(gs_engine_ddl::close_spill(connection,context.spill,c.io).status == 0);
     }
     restored(connection);
+}
+fn late_rewrite_failure(connection: gs_connection_pool::Handle, table: u64) {
+    let c .= gs_engine_runtime::connections.contexts[connection.index];
+    begin(connection);
+    var ddl = prepare(connection,"ALTER TABLE t ADD COLUMN calc BIGINT GENERATED ALWAYS AS(CASE WHEN a=3 THEN 1/(a-3) ELSE b*2 END) STORED");
+    statement(connection);
+    let before = gs_pager::state(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database); assert(before.status == 0);
+    var spill = gs_schema_migrate::IndexSpill {}; let clock = gs_builtin::StatementClock {};
+    let failed = gs_engine_ddl::execute(connection,ddl,c.work,c.polling,c.io,clock,spill);
+    assert(failed.status == gs_expression::RANGE && failed.subcode == gs_error::DIVIDE_BY_ZERO && failed.cleanup_status == 0 && failed.row == 3);
+    let staged = gs_pager::state(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database);
+    assert(staged.status == 0 && staged.state.page_count > before.state.page_count);
+    assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,ddl) == 0);
+    restored(connection);
+    let after = gs_pager::state(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database);
+    assert(after.status == 0 && after.state.page_count == before.state.page_count && after.state.free_head == before.state.free_head);
+    independent(connection,table,1);
 }
 fn main() {
     assert(gs_engine_runtime::initialize().status == 0);
@@ -158,6 +179,7 @@ fn main() {
     let index_id = execute(connection,"CREATE INDEX expr ON t((a+2) DESC) INCLUDE(b) WHERE a>1"); assert(index_id > table);
     independent(connection,table,1);
     corrupt_index(connection,table,index_id); independent(connection,table,1);
+    late_rewrite_failure(connection,table);
     execute(connection,"ALTER TABLE t ADD COLUMN calc BIGINT GENERATED ALWAYS AS(b*2) STORED"); independent(connection,table,2);
     execute(connection,"ALTER TABLE t RENAME COLUMN a TO renamed"); independent(connection,table,2);
     execute(connection,"ALTER TABLE t DROP COLUMN spare"); independent(connection,table,3);
@@ -184,17 +206,18 @@ fn main() {
     let child = execute(connection,"CREATE TABLE child(a BIGINT REFERENCES parent(a))"); assert(child > parent);
     begin(connection); var blocked_drop = prepare(connection,"ALTER TABLE parent DROP CONSTRAINT pk"); statement(connection);
     let blocked_clock = gs_builtin::StatementClock {};
-    assert(gs_engine_ddl::execute(connection,blocked_drop,c.work,c.polling,c.io,blocked_clock).status == gs_catalog::NAME);
+    var spill = gs_schema_migrate::IndexSpill {};
+    assert(gs_engine_ddl::execute(connection,blocked_drop,c.work,c.polling,c.io,blocked_clock,spill).status == gs_catalog::NAME);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,blocked_drop) == 0); restored(connection);
     { let schema = gs_catalog::view(c.cache); assert(gs_catalog::resolve_name(schema,gs_catalog::Name { bytes: "pk" },gs_catalog::CONSTRAINT_OBJECT,parent).status == 0); }
     begin(connection); var stale = prepare(connection,"CREATE TABLE stale(a BIGINT)");
     execute(connection,"CREATE TABLE epoch_change(a BIGINT)"); statement(connection);
     let clock = gs_builtin::StatementClock {}; let before = gs_pager::state(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database);
-    let rejected = gs_engine_ddl::execute(connection,stale,c.work,c.polling,c.io,clock); assert(rejected.status == gs_schema_ddl::SCHEMA_CHANGED);
+    let rejected = gs_engine_ddl::execute(connection,stale,c.work,c.polling,c.io,clock,spill); assert(rejected.status == gs_schema_ddl::SCHEMA_CHANGED);
     let after = gs_pager::state(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database); assert(after.state.page_count == before.state.page_count && after.state.next_object_id == before.state.next_object_id);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,stale) == 0); restored(connection);
     begin(connection); var invalid = prepare(connection,"ALTER TABLE t ADD COLUMN required BIGINT NOT NULL"); statement(connection);
-    let failed = gs_engine_ddl::execute(connection,invalid,c.work,c.polling,c.io,clock);
+    let failed = gs_engine_ddl::execute(connection,invalid,c.work,c.polling,c.io,clock,spill);
     assert(failed.status == gs_catalog::CONSTRAINT && failed.subcode == gs_error::NOT_NULL && failed.object == table && failed.constraint != 0 && failed.row != 0);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,invalid) == 0); restored(connection); independent(connection,table,3);
     let invalid_sql = ["CREATE UNIQUE INDEX duplicates ON t((renamed-renamed))","ALTER TABLE t ADD CONSTRAINT impossible CHECK(renamed<0)",
@@ -202,7 +225,7 @@ fn main() {
     let invalid_subcodes = [gs_error::UNIQUE,gs_error::CHECK,gs_error::FOREIGN_KEY];
     for i in invalid_sql.len {
         begin(connection); var blueprint = prepare(connection,invalid_sql[i]); statement(connection);
-        let diagnostic = gs_engine_ddl::execute(connection,blueprint,c.work,c.polling,c.io,clock);
+        let diagnostic = gs_engine_ddl::execute(connection,blueprint,c.work,c.polling,c.io,clock,spill);
         assert(diagnostic.status == gs_catalog::CONSTRAINT && diagnostic.subcode == invalid_subcodes[i] && diagnostic.object != 0 && diagnostic.row != 0);
         if i != 0 { assert(diagnostic.object == table && diagnostic.constraint != 0 && diagnostic.object != diagnostic.constraint); }
         else { assert(diagnostic.constraint == 0 && diagnostic.object != table); }
@@ -210,17 +233,17 @@ fn main() {
     }
     begin(connection); var cyclic = prepare(connection,"CREATE TABLE cyclic(a BIGINT GENERATED ALWAYS AS(b+1) STORED,b BIGINT GENERATED ALWAYS AS(a+1) STORED)");
     statement(connection);
-    let cycle = gs_engine_ddl::execute(connection,cyclic,c.work,c.polling,c.io,clock);
+    let cycle = gs_engine_ddl::execute(connection,cyclic,c.work,c.polling,c.io,clock,spill);
     assert(cycle.status == gs_catalog::CONSTRAINT && cycle.subcode == gs_error::GENERATED_CYCLE && cycle.object != 0 && cycle.constraint == 0 && cycle.row == 0);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,cyclic) == 0); restored(connection);
     begin(connection); var cancelled = prepare(connection,"CREATE TABLE cancelled(a BIGINT)"); statement(connection); c.work.remaining = 0;
-    assert(gs_engine_ddl::execute(connection,cancelled,c.work,c.polling,c.io,clock).status == gs_work::LIMIT);
+    assert(gs_engine_ddl::execute(connection,cancelled,c.work,c.polling,c.io,clock,spill).status == gs_work::LIMIT);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,cancelled) == 0); restored(connection);
     begin(connection); var denied = prepare(connection,"CREATE TABLE denied(a BIGINT)"); statement(connection);
     let available = gs_memory::available(gs_engine_runtime::broker,connection.owner,gs_memory::METADATA);
     assert(available > 1048576); var blocked = gs_host::Lease {};
     assert(gs_host::admit(gs_engine_runtime::broker,connection.owner,gs_memory::METADATA,available - 1024,blocked).status == 0);
-    assert(gs_engine_ddl::execute(connection,denied,c.work,c.polling,c.io,clock).status == gs_memory::LIMIT);
+    assert(gs_engine_ddl::execute(connection,denied,c.work,c.polling,c.io,clock,spill).status == gs_memory::LIMIT);
     assert(gs_host::release(gs_engine_runtime::broker,blocked) == 0);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,denied) == 0); restored(connection);
     var token: u64 = 0; var generation: u64 = 0; var error = gs_native::Error {};
@@ -228,7 +251,7 @@ fn main() {
     assert(gs_engine_connection::begin(c,gs_operation::Options { cancel_token: token }) == 0);
     var interrupted = prepare(connection,"CREATE TABLE interrupted(a BIGINT)"); statement(connection);
     assert(gs_native::cancel_generation(token,generation,error) == 0); gs_native::cancel_request(token,generation);
-    assert(gs_engine_ddl::execute(connection,interrupted,c.work,c.polling,c.io,clock).status == gs_work::CANCELLED);
+    assert(gs_engine_ddl::execute(connection,interrupted,c.work,c.polling,c.io,clock,spill).status == gs_work::CANCELLED);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,interrupted) == 0); restored(connection);
     assert(gs_native_budget::cancel_destroy(gs_engine_runtime::broker,gs_engine_runtime::tracker,token).status == 0);
     begin(connection); statement(connection); c.native.cursors = 1;

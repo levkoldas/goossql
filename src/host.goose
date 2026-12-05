@@ -195,7 +195,7 @@ fn register(r: Registry&, b: gs_memory::Broker&, tracker: gs_native_budget::Trac
     if guarded != 0 { return Result { status: guarded }; }
     if r.identity == 0 || r.closed || gs_memory::connection_index(b,r.owner) < 0 { return Result { status: MISUSE }; }
     if busy(activity) { return Result { status: BUSY }; }
-    if definition.struct_size != 160 || definition.abi_revision != 1 || definition.reserved != 0 { return Result { status: MISUSE }; }
+    if definition.struct_size != 160 || definition.abi_revision != gs_ffi::ABI_REVISION || definition.reserved != 0 { return Result { status: MISUSE }; }
     if r.next_object == 18446744073709551615 || r.epoch == 18446744073709551615 { return Result { status: LIMIT }; }
     var required: u64 = 0;
     let measured = gs_host_native::metadata_required(definition.metadata,required);
@@ -505,8 +505,8 @@ fn dense<C,Poll>(raw: gs_host_native::BatchResult, buffer: const u8[:],
     vectors: gs_batch::Vector[:], integers: i64[:], reals: f64[:], spans: gs_batch::Span[:],
     meter: gs_work::Meter&, context: C&) -> DenseResult {
     let empty = gs_batch::Batch { columns: vectors[..0] };
-    if raw.struct_size != 48 || raw.abi_revision != 1 || raw.batch.struct_size != 32 ||
-        raw.batch.abi_revision != 1 || raw.required_bytes > buffer.len as u64 ||
+    if raw.struct_size != 48 || raw.abi_revision != gs_ffi::ABI_REVISION || raw.batch.struct_size != 32 ||
+        raw.batch.abi_revision != gs_ffi::ABI_REVISION || raw.required_bytes > buffer.len as u64 ||
         raw.batch.rows > gs_batch::MAX_ROWS as u64 || raw.batch.column_count > gs_batch::MAX_COLUMNS as u64 ||
         raw.batch.column_count != vectors.len as u64 { return DenseResult { status: MISUSE, batch: empty }; }
     let rows = raw.batch.rows as i64;

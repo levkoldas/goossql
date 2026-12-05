@@ -52,6 +52,7 @@ fn owned(h: gs_statement_pool::Handle, sql: const u8[:], options: gs_statement_o
     lease: gs_host::Lease) -> gs_binder::Diagnostic {
     let s .= gs_engine_runtime::statements.contexts[h.index]; let c .= gs_engine_runtime::connections.contexts[s.connection.index];
     var configured = options.query;
+    configured.join_search.memory_bytes = options.execution.memory_bytes as u64;
     configured.scalar.hash_key0 = gs_engine_runtime::runtime.key0; configured.scalar.hash_key1 = gs_engine_runtime::runtime.key1;
     configured.schema_epoch = c.session.schema_epoch;
     var syntax = gs_parser::Ast {}; var workspace = gs_query_compile::Workspace {}; var scalar = gs_binder::Plan {};
@@ -111,7 +112,7 @@ fn owned(h: gs_statement_pool::Handle, sql: const u8[:], options: gs_statement_o
     }
     if s.kind == gs_parser::CREATE_TABLE || s.kind == gs_parser::CREATE_INDEX || s.kind == gs_parser::CREATE_VIEW ||
        s.kind == gs_parser::CREATE_TRIGGER || s.kind == gs_parser::ALTER || s.kind == gs_parser::DROP {
-        return gs_engine_schema_prepare::prepare_parsed(h,sql,hosts,syntax,workspace,scalar,plan,compilation,configured);
+        return gs_engine_schema_prepare::prepare_parsed(h,sql,hosts,syntax,compilation,configured);
     }
     return error(gs_parser::MISUSE);
 }

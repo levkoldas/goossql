@@ -349,6 +349,19 @@ fn validated_search_checks() {
     assert(gs_page::write_u64(page,slot.offset,2) == 0 && gs_page::seal_page(page) == 0);
     assert(gs_tree_page::lower_bound(page,cell[..length],h).status == gs_page::CORRUPT);
 }
+fn catalog_key_boundary() {
+    var page: u8[4096] = [0;4096];
+    for phase in 2 {
+        let h = header(gs_page::TREE_CATALOG,phase == 1);
+        fixture(page,h,1,if phase == 0 { 1 } else { 0 },1);
+        let slot = gs_tree_page::slot_at(page,0);
+        let at = slot.offset + (if phase == 1 { 12 } else { 0 });
+        assert(gs_page::write_u64(page,at,gs_page::OBJECT_ID_EXHAUSTED - 1) == 0 && gs_page::seal_page(page) == 0);
+        assert(gs_tree_page::validate_page(page,h.page_id,h.sequence,h.flags,h.owner_id).status == 0);
+        assert(gs_page::write_u64(page,at,gs_page::OBJECT_ID_EXHAUSTED) == 0 && gs_page::seal_page(page) == 0);
+        assert(gs_tree_page::validate_page(page,h.page_id,h.sequence,h.flags,h.owner_id).status == gs_page::CORRUPT);
+    }
+}
 fn main() {
     all_positions();
     envelope_and_comparator_checks();
@@ -357,5 +370,6 @@ fn main() {
     variable_occupancy_checks();
     physical_repack_checks();
     validated_search_checks();
+    catalog_key_boundary();
     print("typed slotted-page envelope, order, mutation, routing and split checks passed");
 }

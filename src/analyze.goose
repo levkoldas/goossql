@@ -15,7 +15,7 @@ const READONLY: i32 = 1008;
 struct Guard { readonly: bool = false, active_cursors: u64 = 0, schema_epoch: u64 = 0 }
 struct Result {
     status: i32 = 0, cleanup_status: i32 = 0, object: u64 = 0, required: i64 = 0,
-    statistics_generation: u64 = 0, summary: gs_statistics::Summary = gs_statistics::Summary {}
+    statistics_generation: u64 = 0, summary: gs_statistics::Summary = gs_statistics::Summary {}, subcode: u32 = 0
 }
 struct Scratch { cell: u8[:], row: u8[:], arena: u8[:], defined: bool[:] }
 fn validate_operation(pager: gs_pager::Store&, db: i64, policy: Guard, statement: bool) -> i32 {
@@ -79,7 +79,7 @@ fn scratch_bytes(columns: i64, registers: i64, s: Scratch) -> u64 {
 fn scan<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, sample: gs_slab::Pool&,
     programs: gs_schema_program::Pool&, table: const gs_table_schema::Descriptor&, c: gs_statistics::Collector&,
     policy: Guard, scratch: Scratch, values: gs_value::Value[:], selected: gs_value::Value[:], registers: gs_value::Value[:],
-    json: gs_json::JsonWorkspace&, lease: gs_host::Lease, meter: gs_work::Meter&, context: C&) -> Result {
+    json: gs_json::Budget?, lease: gs_host::Lease, meter: gs_work::Meter&, context: C&) -> Result {
     let checked = validate_operation(pager,table.db,policy,true); if checked != 0 { return Result { status: checked }; }
     let columns = table.storage.bindings.len;
     let charge = scratch_bytes(columns,table.registers,scratch);
@@ -132,10 +132,10 @@ fn scan<C,Poll>(pager: gs_pager::Store&, broker: gs_memory::Broker&, sample: gs_
             bindings: table.storage.bindings, defaults: table.storage.defaults,
             ordinals: table.storage.ordinals[physical.start..physical.start + columns] };
         let decoded = gs_row_layout::decode_metered(layout,scratch.row[..length],values,meter,context,Poll);
-        if decoded != 0 { return Result { status: decoded }; }
+        if decoded.status != 0 { return Result { status: decoded.status, subcode: decoded.subcode, object: table.object }; }
         let generated = gs_generated_row::evaluate_metered(programs,broker,table.storage.targets,table.storage.order,
             values,registers,scratch.defined,scratch.arena,json,clock,meter,context,Poll);
-        if generated.status != 0 { return Result { status: generated.status }; }
+        if generated.status != 0 { return Result { status: generated.status, subcode: generated.subcode, object: table.object }; }
         var position: i64 = 0;
         for i in columns {
             if !gs_work::spend(meter,context,1,Poll) { return Result { status: meter.status }; }
@@ -271,7 +271,7 @@ fn record<C,Poll>(id: u64, table: u64, sequence: u64, payload: const u8[:], body
     meter: gs_work::Meter&, context: C&) -> Result {
     if !gs_work::poll(meter,context,Poll) { return Result { status: meter.status }; }
     let prefix: i64 = 81; let required = 16 + 9 * 8 + prefix + payload.len;
-    if !gs_catalog::object_id(id) || !gs_catalog::object_id(table) || payload.len > gs_catalog::MAX_RECORD_BYTES - 16 - 9 * 8 - prefix {
+    if !gs_page::valid_object_id(id) || !gs_page::valid_object_id(table) || payload.len > gs_catalog::MAX_RECORD_BYTES - 16 - 9 * 8 - prefix {
         return Result { status: gs_catalog::LIMIT };
     }
     if body.len < prefix + payload.len || output.len < required { return Result { status: gs_catalog::LIMIT, required: required }; }
@@ -344,20 +344,4 @@ fn persist<C,Poll,Validate,Verify>(pager: gs_pager::Store&, broker: gs_memory::B
     let released = gs_slab::release(destination,broker,handle);
     if result.status == 0 { result.status = released; } else { result.cleanup_status = released; }
     return result;
-}
-// DML calls this on a copied record and publishes it in its own statement.
-// The original borrowed cache is never changed; generation is catalog-owned.
-fn change_record<C,Poll>(bytes: const u8[:], changes: u64, output: u8[:], meter: gs_work::Meter&, context: C&) -> Result {
-    let record = gs_query_catalog::record_view(bytes,meter,context,Poll);
-    if record.status != 0 || record.kind != gs_catalog::STATISTICS {
-        return Result { status: if record.status != 0 { record.status } else { gs_catalog::MISUSE } };
-    }
-    if output.len < bytes.len { return Result { status: gs_catalog::LIMIT, required: bytes.len }; }
-    if gs_bytes::overlaps_metered(output,bytes,meter,context,Poll) { return Result { status: gs_catalog::MISUSE }; }
-    if meter.status != 0 { return Result { status: meter.status }; }
-    let copied = gs_catalog::copy_metered(output[..bytes.len],bytes,meter,context,Poll);
-    if copied != 0 { return Result { status: copied }; }
-    let span = gs_catalog::field(record,153);
-    let status = gs_statistics::account_payload_changes(output[span.offset..span.offset + span.length],changes,meter,context,Poll);
-    return Result { status: status, object: record.id, required: bytes.len };
 }

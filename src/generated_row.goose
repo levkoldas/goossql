@@ -11,7 +11,7 @@ const CONSTRAINT: i32 = 1006;
 struct Target { column: i64 = -1, program: gs_schema_program::Handle = gs_schema_program::Handle {} }
 struct Node { program: i64 = -1, parent: i64 = -1, instruction: i64 = 0, colour: u8 = 0 }
 struct Prepared { status: i32 = 0, subcode: u32 = 0, target: i64 = -1, registers: i64 = 0 }
-struct Evaluation { status: i32 = 0, target: i64 = -1, bytes_used: i64 = 0 }
+struct Evaluation { status: i32 = 0, target: i64 = -1, bytes_used: i64 = 0, subcode: u32 = 0 }
 fn order_metered<C,Poll>(pool: gs_schema_program::Pool&, broker: gs_memory::Broker&, targets: const Target[:], columns: i64,
     mapping: i64[:], nodes: Node[:], order: i64[:], meter: gs_work::Meter&, context: C&) -> Prepared {
     if !gs_work::poll(meter,context,Poll) { return Prepared { status: meter.status }; }
@@ -61,7 +61,7 @@ fn order_metered<C,Poll>(pool: gs_schema_program::Pool&, broker: gs_memory::Brok
 // Earlier expression bytes occupy arena prefixes; later VMs receive only the
 // remaining tail, so dependencies never overwrite a prior generated value.
 fn evaluate_metered<C,Poll>(pool: gs_schema_program::Pool&, broker: gs_memory::Broker&, targets: const Target[:], order: const i64[:],
-    row: gs_value::Value[:], registers: gs_value::Value[:], defined: bool[:], arena: u8[:], json: gs_json::JsonWorkspace&,
+    row: gs_value::Value[:], registers: gs_value::Value[:], defined: bool[:], arena: u8[:], json: gs_json::Budget?,
     clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Evaluation {
     if !gs_work::poll(meter,context,Poll) { return Evaluation { status: meter.status }; }
     if order.len != targets.len { return Evaluation { status: gs_memory::MISUSE }; }
@@ -78,7 +78,7 @@ fn evaluate_metered<C,Poll>(pool: gs_schema_program::Pool&, broker: gs_memory::B
         }
         let result = gs_expression::execute_metered(code,row,parameters,registers[..code.register_types.len],defined[..code.register_types.len],
             arena[used..],meter,context,json,clock,Poll);
-        if result.status != 0 { return Evaluation { status: result.status, target: index }; }
+        if result.status != 0 { return Evaluation { status: result.status, target: index, subcode: result.subcode }; }
         if !gs_cast::identical(result.value.descriptor,code.column_types[target.column]) { return Evaluation { status: gs_memory::MISUSE, target: index }; }
         used += result.bytes_used; row[target.column] = result.value;
     }

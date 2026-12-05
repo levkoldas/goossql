@@ -94,7 +94,9 @@ fn reservation_failures() {
     limits = gs_memory::Limits { metadata: gs_memory::ACCOUNT_CHARGE };
     assert(gs_memory::set_limits(b,h,limits) == 0);
     let metadata_before = snapshot(b,h);
-    assert(gs_memory::reserve(b,h,gs_memory::QUERY,1,1).status == gs_memory::LIMIT);
+    let overhead = gs_memory::reserve(b,h,gs_memory::QUERY,1,1);
+    assert(overhead.status == gs_memory::LIMIT && overhead.subcode == gs_error::METADATA &&
+        overhead.required == gs_memory::RESERVATION_CHARGE && overhead.available == 0);
     unchanged(b,h,metadata_before);
     assert(gs_memory::set_limits(b,h,gs_memory::Limits {}) == 0);
     assert(gs_memory::set_runtime_limit(b,b.retained) == 0);

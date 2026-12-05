@@ -917,6 +917,171 @@ int32_t gs_host_test_snapshot_generation(uint64_t id, uint64_t snapshot, uint32_
 }
 #endif
 
+/* Only fixed carriers are marshalled. The already aligned callback arguments,
+ * definition members and batch workspaces keep their existing borrowed lifetime. */
+#define FROM_GOOSE(type, name) type name; memcpy(&name, goose_##name, sizeof(name))
+#define TO_GOOSE(name) memcpy(goose_##name, &name, sizeof(name))
+
+int32_t goose_sql_host_allocation_size(const void *goose_config, void *goose_bytes)
+{
+    FROM_GOOSE(gs_host_config, config);
+    FROM_GOOSE(uint64_t, bytes);
+    int32_t status = gs_host_allocation_size(&config, &bytes);
+    TO_GOOSE(bytes);
+    return status;
+}
+
+int32_t goose_sql_host_create(const void *goose_config, void *goose_id, void *goose_error)
+{
+    FROM_GOOSE(gs_host_config, config);
+    FROM_GOOSE(uint64_t, id);
+    FROM_GOOSE(gs_native_error, error);
+    int32_t status = gs_host_create(&config, &id, &error);
+    TO_GOOSE(id);
+    TO_GOOSE(error);
+    return status;
+}
+
+int32_t goose_sql_host_destroy(void *goose_id)
+{
+    FROM_GOOSE(uint64_t, id);
+    int32_t status = gs_host_destroy(&id);
+    if (status == GS_OK) TO_GOOSE(id);
+    return status;
+}
+
+int32_t goose_sql_host_get_stats(uint64_t id, void *goose_out)
+{
+    FROM_GOOSE(gs_host_stats, out);
+    int32_t status = gs_host_get_stats(id, &out);
+    if (status == GS_OK) TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_host_epoch(uint64_t id, void *goose_epoch)
+{
+    uint64_t epoch;
+    int32_t status = gs_host_epoch(id, &epoch);
+    if (status == GS_OK) TO_GOOSE(epoch);
+    return status;
+}
+
+int32_t goose_sql_host_register(uint64_t id, const void *goose_definition, void *goose_out)
+{
+    FROM_GOOSE(gs_host_definition, definition);
+    uint64_t out;
+    int32_t status = gs_host_register(id, &definition, &out);
+    if (status == GS_OK) TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_host_lookup(uint64_t id, uint32_t kind, gs_bytes name, uint64_t count,
+    uint64_t args, void *goose_out)
+{
+    FROM_GOOSE(uint64_t, out);
+    int32_t status = gs_host_lookup(id, kind, name, count, (const gs_type *)(uintptr_t)args, &out);
+    TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_host_describe(uint64_t id, uint64_t registration, void *goose_out)
+{
+    FROM_GOOSE(gs_host_metadata, out);
+    int32_t status = gs_host_describe(id, registration, &out);
+    if (status == GS_OK) TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_host_metadata_required(const void *goose_metadata, void *goose_bytes)
+{
+    FROM_GOOSE(gs_host_metadata, metadata);
+    FROM_GOOSE(uint64_t, bytes);
+    int32_t status = gs_host_metadata_required(&metadata, &bytes);
+    TO_GOOSE(bytes);
+    return status;
+}
+
+int32_t goose_sql_host_describe_copy(uint64_t id, uint64_t registration,
+    const void *goose_storage, void *goose_out, void *goose_required)
+{
+    FROM_GOOSE(gs_host_storage, storage);
+    FROM_GOOSE(gs_host_metadata, out);
+    FROM_GOOSE(uint64_t, required);
+    int32_t status = gs_host_describe_copy(id, registration, &storage, &out, &required);
+    TO_GOOSE(required);
+    if (status == GS_OK) TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_host_check_call(uint64_t id, uint64_t registration, uint32_t kind,
+    uint64_t count, uint64_t args, const void *goose_policy, void *goose_out)
+{
+    FROM_GOOSE(gs_host_policy, policy);
+    FROM_GOOSE(gs_host_metadata, out);
+    int32_t status = gs_host_check_call(id, registration, kind, count,
+        (const gs_value *)(uintptr_t)args, &policy, &out);
+    if (status == GS_OK) TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_host_invoke(uint64_t id, uint64_t registration, uint64_t count,
+    uint64_t args, const void *goose_policy, const void *goose_storage, void *goose_out)
+{
+    FROM_GOOSE(gs_host_policy, policy);
+    FROM_GOOSE(gs_host_storage, storage);
+    FROM_GOOSE(gs_host_result, out);
+    int32_t status = gs_host_invoke(id, registration, count, (const gs_value *)(uintptr_t)args,
+        &policy, &storage, &out);
+    TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_host_snapshot_begin(uint64_t id, uint64_t provider, uint64_t count,
+    uint64_t args, const void *goose_policy, const void *goose_storage, void *goose_out, void *goose_snapshot)
+{
+    FROM_GOOSE(gs_host_policy, policy);
+    FROM_GOOSE(gs_host_storage, storage);
+    FROM_GOOSE(gs_host_result, out);
+    FROM_GOOSE(uint64_t, snapshot);
+    int32_t status = gs_host_snapshot_begin(id, provider, count, (const gs_value *)(uintptr_t)args,
+        &policy, &storage, &out, &snapshot);
+    TO_GOOSE(out);
+    TO_GOOSE(snapshot);
+    return status;
+}
+
+int32_t goose_sql_host_snapshot_next(uint64_t id, uint64_t snapshot, uint64_t max_rows,
+    uint64_t budget, const void *goose_policy, const void *goose_storage, void *goose_batch,
+    const void *goose_error_storage, void *goose_out)
+{
+    FROM_GOOSE(gs_host_policy, policy);
+    FROM_GOOSE(gs_host_storage, storage);
+    FROM_GOOSE(gs_host_storage, error_storage);
+    FROM_GOOSE(gs_host_batch_result, batch);
+    FROM_GOOSE(gs_host_result, out);
+    int32_t status = gs_host_snapshot_next(id, snapshot, max_rows, budget,
+        &policy, &storage, &batch, &error_storage, &out);
+    TO_GOOSE(batch);
+    TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_host_snapshot_end(uint64_t id, void *goose_snapshot, uint32_t reason,
+    int32_t primary, const void *goose_policy, const void *goose_storage, void *goose_out)
+{
+    FROM_GOOSE(gs_host_policy, policy);
+    FROM_GOOSE(gs_host_storage, storage);
+    FROM_GOOSE(gs_host_result, out);
+    FROM_GOOSE(uint64_t, snapshot);
+    int32_t status = gs_host_snapshot_end(id, &snapshot, reason, primary, &policy, &storage, &out);
+    TO_GOOSE(out);
+    TO_GOOSE(snapshot);
+    return status;
+}
+
+#undef FROM_GOOSE
+#undef TO_GOOSE
+
 /* Sources informing the ownership boundary (not imported implementations):
  * https://sqlite.org/c3ref/result_blob.html -- transient results copied before
  * setter returns; here missing/repeated setters are errors rather than NULL.

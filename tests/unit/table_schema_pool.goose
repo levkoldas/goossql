@@ -53,10 +53,10 @@ fn consume(pager: gs_pager::Store&, broker: gs_memory::Broker&, programs: gs_sch
     let layout = gs_row_layout::Layout { version: physical.version, stored_fields: physical.fields, bindings: table.storage.bindings,
         defaults: table.storage.defaults, ordinals: table.storage.ordinals[physical.start..physical.start + table.storage.bindings.len] };
     var row: gs_value::Value[7] = [gs_value::Value {};7];
-    assert(gs_row_layout::decode_metered(layout,payload[..size],row,meter,pure,gs_work::uninterrupted) == 0);
+    assert(gs_row_layout::decode_metered(layout,payload[..size],row,meter,pure,gs_work::uninterrupted).status == 0);
     assert(!row[0].is_null && row[0].integer == 1 && row[5].is_null && !row[6].is_null && row[6].integer == 7);
     var registers: gs_value::Value[64] = [gs_value::Value {};64]; var defined: bool[64] = [false;64]; var arena: u8[8192] = [0;8192];
-    var json = gs_json::JsonWorkspace {}; let clock = gs_builtin::StatementClock {};
+    let json: gs_json::Budget? = null; let clock = gs_builtin::StatementClock {};
     assert(gs_generated_row::evaluate_metered(programs,broker,table.storage.targets,table.storage.order,row,registers,defined,arena,json,clock,meter,pure,gs_work::uninterrupted).status == 0);
     assert(!row[5].is_null && row[5].integer == -1 && row[6].integer == 7);
     for i in table.storage.bindings.len { assert(table.storage.bindings[i].column_id == (i + 1) as u64); }

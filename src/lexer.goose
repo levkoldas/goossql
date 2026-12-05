@@ -1,5 +1,6 @@
 import .work;
 import .unicode;
+import .error;
 namespace gs_lexer;
 
 const END: i32 = 0;
@@ -25,7 +26,8 @@ struct Token { kind: i32, decoded_bytes: i32, start: i64, end: i64 }
 struct LexResult {
     status: i32 = 0,
     start: i64 = 0,
-    end: i64 = 0
+    end: i64 = 0,
+    subcode: u32 = 0
 }
 struct LexLimits {
     sql_bytes: i64 = 1048576,
@@ -62,7 +64,9 @@ fn lex_metered<C,Poll>(source: const u8[:], tokens: Token[>..]&, limits: LexLimi
     if source.len > limits.sql_bytes { return LexResult { status: LIMIT, end: source.len }; }
     let valid = goossql::utf8_validate_metered(source,meter,context,Poll);
     if valid.status != 0 {
-        return LexResult { if meter.status != 0 { meter.status } else { SYNTAX }, valid.offset, valid.offset + 1 };
+        return LexResult { status: if meter.status != 0 { meter.status } else { SYNTAX },
+            start: valid.offset, end: valid.offset + 1,
+            subcode: if meter.status == 0 { gs_error::SYNTAX_INVALID_UTF8 } else { 0 } };
     }
     var position: i64 = 0;
     while position < source.len {

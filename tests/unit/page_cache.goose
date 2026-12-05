@@ -22,6 +22,9 @@ fn load<Poll>(source: Source&, page_id: u64, output: u8[:], meter: gs_work::Mete
         gs_page::Header { type_id: gs_page::LEAF, page_id: page_id, sequence: source.sequence,
             owner_id: 16, flags: gs_page::TREE_TABLE, lower: if source.mode == 7 { 68 } else { 64 },
             upper: if source.mode == 7 { 4064 } else { 4096 }, item_count: if source.mode == 7 { 1 } else { 0 } }
+    } else if source.mode == 8 {
+        gs_page::Header { type_id: gs_page::OVERFLOW, page_id: page_id, sequence: source.sequence,
+            owner_id: 16, item_count: 4031, auxiliary_one: 1 }
     } else { gs_page::Header { page_id: if source.mode == 4 { page_id + 1 } else { page_id }, sequence: source.sequence } };
     assert(gs_page::encode_common_header(output,header) == 0);
     if source.mode == 2 { output[4095] ^= 1; }
@@ -142,6 +145,10 @@ fn bad_fills_and_limits() {
         assert(first.status == expected && c.control.count == 0 && c.control.pin_count == 0);
         assert(fetch(c,b,source,20,false).status == expected && source.calls == before + 2);
     }
+    source.mode = 8; // A valid CRC covers the nonzero final padding byte.
+    let before = source.calls;
+    assert(fetch(c,b,source,20,false).status == 1013 && c.control.count == 0 && c.control.pin_count == 0);
+    assert(fetch(c,b,source,20,false).status == 1013 && source.calls == before + 2);
     source.mode = 0; source.sequence = 8;
     assert(fetch(c,b,source,20,false).status == 1013 && c.control.count == 0);
     source.sequence = 7;

@@ -23,7 +23,7 @@ fn scalar_copy(result: gs_expression::Result) -> gs_expression::Result {
         bytes_used: result.bytes_used, value: gs_value::Value {
             descriptor: result.value.descriptor, is_null: result.value.is_null,
             integer: result.value.integer, real: result.value.real
-        } };
+        }, subcode: result.subcode };
 }
 fn evaluate(instruction: gs_expression::Instruction, a: gs_value::Value, b: gs_value::Value, c: gs_value::Value,
             arena: u8[:]) -> gs_expression::Result {
@@ -48,7 +48,7 @@ fn evaluate(instruction: gs_expression::Instruction, a: gs_value::Value, b: gs_v
     var execution = gs_expression::Execution { remaining: 10000000, generation: 7, poll_interval: 1 };
     let cancellation = gs_expression::Cancellation { generation: 7 };
     let clock = gs_builtin::StatementClock { initialized: true, utc_micros: 1234567 };
-    var json_workspace = gs_json::JsonWorkspace {};
+    let json_workspace: gs_json::Budget? = null;
     let borrowed = gs_expression::execute(program,EMPTY_VALUES,EMPTY_VALUES,registers,defined,arena,execution,cancellation,json_workspace,clock);
     var copied = scalar_copy(borrowed);
     if borrowed.status == 0 && !borrowed.value.is_null &&
@@ -106,8 +106,10 @@ fn integer_oracle() {
                 expect_integer(binary(gs_expression::DIVIDE,integer(a),integer(b),target),quotient);
                 expect_integer(binary(gs_expression::REMAINDER,integer(a),integer(b),target),a - quotient * b);
             } else {
-                assert(binary(gs_expression::DIVIDE,integer(a),integer(b),target).status == 1005);
-                assert(binary(gs_expression::REMAINDER,integer(a),integer(b),target).status == 1005);
+                for op in [gs_expression::DIVIDE,gs_expression::REMAINDER] {
+                    let failure = binary(op,integer(a),integer(b),target);
+                    assert(failure.status == 1005 && failure.subcode == gs_error::DIVIDE_BY_ZERO);
+                }
             }
         }
         expect_integer(binary(gs_expression::NEGATE,integer(a),integer(0),target),-a);
@@ -118,9 +120,11 @@ fn integer_oracle() {
     assert(binary(gs_expression::SUBTRACT,integer(lo),integer(1),target).status == 1005);
     assert(binary(gs_expression::MULTIPLY,integer(hi),integer(2),target).status == 1005);
     assert(binary(gs_expression::NEGATE,integer(lo),integer(0),target).status == 1005);
-    assert(binary(gs_expression::DIVIDE,integer(lo),integer(-1),target).status == 1005);
+    let overflow = binary(gs_expression::DIVIDE,integer(lo),integer(-1),target);
+    assert(overflow.status == 1005 && overflow.subcode == 0);
     expect_integer(binary(gs_expression::REMAINDER,integer(lo),integer(-1),target),0);
-    assert(binary(gs_expression::DIVIDE,gs_value::Value {},integer(0),target).value.is_null);
+    let null_result = binary(gs_expression::DIVIDE,gs_value::Value {},integer(0),target);
+    assert(null_result.status == 0 && null_result.value.is_null);
     assert(binary(gs_expression::ADD,integer(1),real(1.0),target).status == 1004);
 }
 fn decimal_oracle() {
@@ -242,7 +246,7 @@ fn lazy_case_and_coalesce() {
     let program = gs_expression::Program { instructions: ops, register_types: types, constants: constants, column_types: EMPTY_TYPES, parameter_types: parameter_types };
     let cancel = gs_expression::Cancellation {};
     let clock = gs_builtin::StatementClock {};
-    var json_workspace = gs_json::JsonWorkspace {};
+    let json_workspace: gs_json::Budget? = null;
     for state in 3 {
         let parameters = [truth(if state == 0 { 1 } else if state == 1 { 0 } else { -1 })];
         var registers: gs_value::Value[4] = [gs_value::Value {};4];
@@ -286,7 +290,7 @@ fn validation_and_limits() {
     var defined: bool[1] = [true];
     var arena: u8[16] = [0xa5;16];
     let clock = gs_builtin::StatementClock {};
-    var json_workspace = gs_json::JsonWorkspace {};
+    let json_workspace: gs_json::Budget? = null;
     var cancel = gs_expression::Cancellation { generation: 3 };
     var execution = gs_expression::Execution { remaining: 1000, generation: 3 };
     let program = gs_expression::Program { instructions: ops, register_types: types, constants: constants, column_types: EMPTY_TYPES, parameter_types: EMPTY_TYPES };
@@ -358,7 +362,7 @@ fn arena_lifetimes() {
     var execution = gs_expression::Execution { remaining: 100000 };
     let cancellation = gs_expression::Cancellation {};
     let clock = gs_builtin::StatementClock {};
-    var json_workspace = gs_json::JsonWorkspace {};
+    let json_workspace: gs_json::Budget? = null;
     let result = gs_expression::execute(program,EMPTY_VALUES,EMPTY_VALUES,registers,defined,arena,execution,cancellation,json_workspace,clock);
     assert(result.status == 0 && result.value.bytes == "1234" && result.bytes_used == 8);
     assert(registers[1].bytes == "12" && registers[3].bytes == "34");
@@ -381,7 +385,7 @@ fn json_workspace_lifetimes() {
     var registers: gs_value::Value[7] = [gs_value::Value {};7];
     var defined: bool[7] = [false;7];
     var arena: u8[22] = [0;22];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     let cancellation = gs_expression::Cancellation {};
     let clock = gs_builtin::StatementClock {};
     for invocation in 2 {

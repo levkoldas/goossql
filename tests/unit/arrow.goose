@@ -10,16 +10,17 @@ fn stop(context: Stop&) -> i32 {
 }
 fn formats(little: bool) {
     var fields: gs_arrow::Field[8] = [gs_arrow::Field { descriptor: gs_value::Type {}, name: "" };8];
-    var values: gs_value::Value[32] = [gs_value::Value {};32];
-    let blob: u8[2] = [255,0];
-    gs_arrow_fixture::fill(fields,values,blob);
+    var cells: gs_arrow::Cell[32] = [gs_arrow::Cell {};32];
+    let data: u8[10] = [97,0,206,187,240,159,153,130,255,0];
+    gs_arrow_fixture::fill(fields,cells,4);
+    let input = gs_arrow::Input { cells: cells, data: data };
     var columns: gs_arrow::Column[8] = [gs_arrow::Column {};8];
     var meter = gs_work::Meter { remaining: 1000000 };
     var context = gs_work::Pure {};
-    let layout = gs_arrow::measure(fields,values,4,columns,1024,meter,context,gs_work::uninterrupted);
+    let layout = gs_arrow::measure(fields,input,4,columns,1024,meter,context,gs_work::uninterrupted);
     assert(layout.status == 0 && layout.rows == 4 && layout.fields == 8);
     var buffer: u8[1024] = [170;1024];
-    assert(gs_arrow::pack(layout,columns,values,buffer[..layout.bytes],little,meter,context,gs_work::uninterrupted) == 0);
+    assert(gs_arrow::pack(layout,columns,input,buffer[..layout.bytes],little,meter,context,gs_work::uninterrupted) == 0);
     for column in columns { assert(column.null_count == 1 && buffer[column.validity.offset] == 13); }
     assert(buffer[columns[0].data.offset] == 9);
     let ints = buffer[columns[1].data.offset..];
@@ -45,26 +46,27 @@ fn formats(little: bool) {
     assert((if little { binary::u64le(timestamps,0) } else { binary::u64be(timestamps,0) }) as! i64 == -62135596800000000);
     assert((if little { binary::u64le(timestamps,16) } else { binary::u64be(timestamps,16) }) == 253402300799999999);
     fields[0].nullable = false;
-    assert(gs_arrow::measure(fields,values,4,columns,1024,meter,context,gs_work::uninterrupted).status == 1016);
+    assert(gs_arrow::measure(fields,input,4,columns,1024,meter,context,gs_work::uninterrupted).status == 1016);
     fields[0].nullable = true;
-    assert(gs_arrow::measure(fields,values,4,columns,1,meter,context,gs_work::uninterrupted).status == 1011);
-    values[0].integer = 2;
-    assert(gs_arrow::measure(fields,values,4,columns,1024,meter,context,gs_work::uninterrupted).status == 1005);
+    assert(gs_arrow::measure(fields,input,4,columns,1,meter,context,gs_work::uninterrupted).status == 1011);
+    cells[0].integer = 2;
+    assert(gs_arrow::measure(fields,gs_arrow::Input { cells: cells, data: data },4,columns,1024,meter,context,gs_work::uninterrupted).status == 1005);
 }
 fn cancellation() {
     let descriptor = gs_value::Type { tag: gs_value::BLOB };
     let fields = [gs_arrow::Field { descriptor: descriptor, name: "payload" }];
     let bytes: u8[8193] = [42;8193];
-    let values = [gs_value::Value { descriptor: descriptor, is_null: false, bytes: bytes }];
+    let cells = [gs_arrow::Cell { descriptor: descriptor, is_null: false, count: bytes.len }];
+    let input = gs_arrow::Input { cells: cells, data: bytes };
     var columns: gs_arrow::Column[1] = [gs_arrow::Column {};1];
     var meter = gs_work::Meter { remaining: 1000000 };
     var pure = gs_work::Pure {};
-    let layout = gs_arrow::measure(fields,values,1,columns,10000,meter,pure,gs_work::uninterrupted);
+    let layout = gs_arrow::measure(fields,input,1,columns,10000,meter,pure,gs_work::uninterrupted);
     assert(layout.status == 0);
     var buffer: u8[10000] = [170;10000];
     meter = gs_work::Meter { remaining: 1000000 };
     var context = Stop {};
-    assert(gs_arrow::pack(layout,columns,values,buffer[..layout.bytes],true,meter,context,stop) == 1010);
+    assert(gs_arrow::pack(layout,columns,input,buffer[..layout.bytes],true,meter,context,stop) == 1010);
     assert(context.polls == 3 && meter.remaining > 0);
     assert(buffer[columns[0].data.offset] == 42 && buffer[columns[0].data.offset + 1024] == 170);
 }

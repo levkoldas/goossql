@@ -40,6 +40,9 @@ const SYNC_PARTIAL: i32 = 5;
 const PUBLISH_UNCERTAIN: i32 = 6;
 const DIRECTORY_UNCERTAIN: i32 = 7;
 const CANCEL: i32 = 8;
+const CANCEL_AT_SYNC: i32 = 9;
+const SHORT_THEN_ENOSPC: i32 = 10;
+const LINUX_ENOSPC: u32 = 28;
 
 struct Inode {
     used: bool = false, identity: u64 = 0, owned_temp: bool = false,
@@ -53,7 +56,7 @@ struct Event {
     actual: u64 = 0, status: i32 = 0, seed: u64 = 0, crash: u64 = 0,
     ordinal: u64 = 0, fault: i32 = 0
 }
-struct Fault { at: u64 = 0, operation: i32 = 0, mode: i32 = 0, prefix: u64 = 0, file: u64 = 0 }
+struct Fault { at: u64 = 0, operation: i32 = 0, mode: i32 = 0, prefix: u64 = 0, file: u64 = 0, remaining: u64 = 0 }
 root struct VirtualFS {
     files: Inode[MAX_FILES] = [Inode {};MAX_FILES],
     entries: Entry[MAX_ENTRIES] = [Entry {};MAX_ENTRIES],
@@ -63,6 +66,7 @@ root struct VirtualFS {
     trace_overflow: bool = false, operations: u64 = 0, crashes: u64 = 0,
     seed: u64 = 1, random_state: u64 = 1, next_handle: u64 = 2,
     next_inode: u64 = 1, next_temp: u64 = 1, masked: bool = false,
+    cancel_pending: bool = false,
     fault: Fault = Fault {},
     io: gs_native::IOBudget = gs_native::IOBudget {}
 }
@@ -124,20 +128,23 @@ fn initialize_inode(fs: VirtualFS&, index: i64, owned: bool) {
     fs.files[index].length = 0; fs.files[index].durable_length = 0;
 }
 // after=0 targets the next matching operation; nonmatching operations still
-// advance the ordinal. One-shot faults survive crashes until consumed/disarmed.
-fn arm(fs: VirtualFS&, after: u64, operation: i32, mode: i32, prefix: u64) -> i32 {
-    if operation < 0 || operation > OP_RANDOM || mode < FAIL_BEFORE || mode > CANCEL { return gs_native::INVALID; }
+// advance the ordinal. Repeated matching faults survive until consumed/disarmed.
+fn arm(fs: VirtualFS&, after: u64, operation: i32, mode: i32, prefix: u64, times: u64 = 1) -> i32 {
+    if operation < 0 || operation > OP_RANDOM || mode < FAIL_BEFORE || mode > SHORT_THEN_ENOSPC || times == 0 { return gs_native::INVALID; }
     if after >= 18446744073709551615 - fs.operations { return gs_native::RANGE; }
-    if mode == PARTIAL_WRITE || mode == ZERO_WRITE { if operation != OP_WRITE { return gs_native::INVALID; } }
+    if mode == PARTIAL_WRITE || mode == ZERO_WRITE || mode == SHORT_THEN_ENOSPC {
+        if operation != OP_WRITE { return gs_native::INVALID; }
+    }
     if mode == SYNC_PARTIAL && operation != OP_SYNC_FILE { return gs_native::INVALID; }
     if mode == PUBLISH_UNCERTAIN && operation != OP_PUBLISH { return gs_native::INVALID; }
     if mode == DIRECTORY_UNCERTAIN && operation != OP_SYNC_DIRECTORY { return gs_native::INVALID; }
     if mode == CANCEL && operation != OP_READ && operation != OP_WRITE { return gs_native::INVALID; }
-    fs.fault = Fault { at: fs.operations + after + 1, operation: operation, mode: mode, prefix: prefix };
+    if mode == CANCEL_AT_SYNC && operation != OP_SYNC_FILE { return gs_native::INVALID; }
+    fs.fault = Fault { at: fs.operations + after + 1, operation: operation, mode: mode, prefix: prefix, remaining: times };
     return gs_native::OK;
 }
-fn arm_file(fs: VirtualFS&, after: u64, operation: i32, file: u64, mode: i32, prefix: u64) -> i32 {
-    let status = arm(fs,after,operation,mode,prefix);
+fn arm_file(fs: VirtualFS&, after: u64, operation: i32, file: u64, mode: i32, prefix: u64, times: u64 = 1) -> i32 {
+    let status = arm(fs,after,operation,mode,prefix,times);
     if status == gs_native::OK { fs.fault.file = file; }
     return status;
 }
@@ -151,7 +158,8 @@ fn begin(fs: VirtualFS&, operation: i32, file: u64, offset: u64, length: u64) ->
     if operation <= OP_RANDOM && fs.fault.at != 0 && fs.operations >= fs.fault.at &&
         (fs.fault.operation == 0 || fs.fault.operation == operation) &&
         (fs.fault.file == 0 || fs.fault.file == file) && !(fs.fault.mode == CANCEL && fs.masked) {
-        mode = fs.fault.mode; fs.fault.at = 0;
+        mode = fs.fault.mode; fs.fault.remaining -= 1;
+        if fs.fault.remaining == 0 { fs.fault.at = 0; }
     }
     fs.trace[fs.trace_length] = Event { operation, file, offset, length, 0, 0, fs.seed, fs.crashes, fs.operations, mode };
     fs.trace_length += 1;
@@ -227,7 +235,7 @@ fn read(fs: VirtualFS&, token: u64, output: u8[:], offset: u64) -> gs_native::Tr
     if h < 0 { result.status = gs_native::INVALID; }
     else if offset > MAX_BYTES as u64 || output.len as u64 > MAX_BYTES as u64 - offset { result.status = gs_native::RANGE; }
     else if mode == FAIL_BEFORE { result.status = gs_native::IO; }
-    else if mode == CANCEL { result.status = gs_native::INTERRUPTED; result.cancelled = true; }
+    else if mode == CANCEL || (fs.cancel_pending && !fs.masked) { result.status = gs_native::INTERRUPTED; result.cancelled = true; }
     else {
         let inode = fs.handles[h].inode;
         if offset < fs.files[inode].length {
@@ -248,10 +256,12 @@ fn write(fs: VirtualFS&, token: u64, input: const u8[:], offset: u64) -> gs_nati
     else if !fs.handles[h].writable { result.status = gs_native::INVALID; }
     else if offset > MAX_BYTES as u64 || input.len as u64 > MAX_BYTES as u64 - offset { result.status = gs_native::RANGE; }
     else if mode == FAIL_BEFORE || mode == ZERO_WRITE { result.status = gs_native::IO; }
-    else if mode == CANCEL { result.status = gs_native::INTERRUPTED; result.cancelled = true; }
+    else if mode == CANCEL || (fs.cancel_pending && !fs.masked) { result.status = gs_native::INTERRUPTED; result.cancelled = true; }
     else {
         let inode = fs.handles[h].inode; result.bytes = input.len as u64;
-        if mode == PARTIAL_WRITE && fs.fault.prefix < result.bytes { result.bytes = fs.fault.prefix; }
+        if (mode == PARTIAL_WRITE || mode == SHORT_THEN_ENOSPC) && fs.fault.prefix < result.bytes {
+            result.bytes = fs.fault.prefix;
+        }
         if result.bytes != 0 {
             var gap = fs.files[inode].length;
             while gap < offset { fs.files[inode].bytes[gap as i64] = 0; gap += 1; }
@@ -261,7 +271,11 @@ fn write(fs: VirtualFS&, token: u64, input: const u8[:], offset: u64) -> gs_nati
         if mode != 0 { result.status = gs_native::IO; }
     }
     gs_work::count(fs.io.native_write_bytes,result.bytes);
-    result.status = finish(fs,result.status,result.bytes); set_error(result.error,result.status); return result;
+    result.status = finish(fs,result.status,result.bytes); set_error(result.error,result.status);
+    // The adapter observes the combined result of its positioned loop; the
+    // Linux interposer separately checks the two native transfer boundaries.
+    if result.status == gs_native::IO && mode == SHORT_THEN_ENOSPC { result.error.platform_code = LINUX_ENOSPC; }
+    return result;
 }
 fn write_journal(fs: VirtualFS&, token: u64, input: const u8[:], offset: u64) -> gs_native::TransferResult {
     let transfer = write(fs,token,input,offset);
@@ -295,8 +309,11 @@ fn sync_file(fs: VirtualFS&, token: u64, error: gs_native::Error&) -> i32 {
     if h < 0 { status = gs_native::INVALID; }
     else if mode == FAIL_BEFORE { status = gs_native::IO; }
     else {
+        // The positioned transfer would observe the request when unmasked;
+        // file sync itself does not translate it into an I/O failure.
+        if mode == CANCEL_AT_SYNC { fs.cancel_pending = true; }
         commit_file(fs,fs.handles[h].inode,if mode == SYNC_PARTIAL { fs.fault.prefix } else { MAX_BYTES as u64 });
-        if mode != 0 { status = gs_native::IO; }
+        if mode != 0 && mode != CANCEL_AT_SYNC { status = gs_native::IO; }
     }
     return set_error(error,finish(fs,status,0));
 }
@@ -446,7 +463,7 @@ fn crash(fs: VirtualFS&, retain_bytes: u64, retain_directory: bool) -> i32 {
         fs.entries[i] = fs.durable_entries[i];
     }
     for &h in fs.handles { h.token = 0; }
-    fs.masked = false;
+    fs.masked = false; fs.cancel_pending = false;
     if mode < 0 { return gs_native::EXHAUSTED; }
     return finish(fs,gs_native::OK,0);
 }

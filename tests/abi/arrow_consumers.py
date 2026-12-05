@@ -91,7 +91,7 @@ def checked(status, operation):
 
 
 def stats(context):
-    result = Stats(struct_size=C.sizeof(Stats), abi_revision=1)
+    result = Stats(struct_size=C.sizeof(Stats), abi_revision=2)
     checked(lib.gs_arrow_memory_stats(context, C.byref(result), C.byref(error)), "stats")
     return result
 

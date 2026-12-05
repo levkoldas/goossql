@@ -14,7 +14,7 @@ struct Chunk { start: i64 = 0, capacity: i64 = 0, length: i64 = 0, active: bool 
 struct Storage<T> { values: T[>..] = [] }
 struct Index { entries: Chunk[>..] = [] }
 struct Frame {
-    bytes: Region[11] = [Region {};11], values: Region[10] = [Region {};10],
+    bytes: Region[10] = [Region {};10], values: Region[10] = [Region {};10],
     defined: Region = Region {}, terms: Region = Region {}
 }
 root struct Workspace {
@@ -101,7 +101,7 @@ fn fill<T>(storage: Storage<T>&, index: Index&, region: Region&, a: Accounting&,
 }
 fn enter(w: Workspace&, a: Accounting&, b: gs_memory::Broker&, bytes: const i64[:], values: const i64[:], defined: i64,
     meter: gs_work::Meter&, polling: gs_polling::Native&) -> i64, i32 {
-    if bytes.len != 11 || values.len != 10 || w.retired || !a.payload.active { return -1,gs_memory::MISUSE; }
+    if bytes.len != 10 || values.len != 10 || w.retired || !a.payload.active { return -1,gs_memory::MISUSE; }
     let frame = w.depth;
     if frame == w.frames.len {
         let status = charge(b,a.frames,FRAME_CHARGE); if status != 0 { return -1,status; }
@@ -163,7 +163,7 @@ fn leave(w: Workspace&, b: gs_memory::Broker&, frame: i64) -> i32 {
     for i in 10 { release(w.value_storage,w.value_index,w.frames[frame].values[i],gs_value::Value {}); }
     release(w.term_storage,w.term_index,w.frames[frame].terms,gs_key::Term { value: gs_value::Value {} });
     release(w.defined_storage,w.defined_index,w.frames[frame].defined,false);
-    for i in 11 { release(w.byte_storage,w.byte_index,w.frames[frame].bytes[i],0 as u8); }
+    for i in 10 { release(w.byte_storage,w.byte_index,w.frames[frame].bytes[i],0 as u8); }
     w.depth -= 1; return 0;
 }
 fn clear<T>(storage: Storage<T>&, index: Index&, initial: T) {

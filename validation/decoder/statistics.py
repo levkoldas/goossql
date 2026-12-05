@@ -12,9 +12,9 @@ import struct
 import subprocess
 import sys
 
-from .page import (BIGINT, BLOB, BIGINT_MAX, TypeDescriptor, _require, _span,
-                   _unpack, decode_row, decode_row_directory, decode_scalar,
-                   decode_type_descriptor)
+from .page import (BIGINT, BLOB, BIGINT_MAX, FORMAT_UNSUPPORTED, TypeDescriptor,
+                   _require, _span, _unpack, decode_row, decode_row_directory, valid_object_id)
+from .schema_expression import decode_default, decode_descriptor
 
 
 def items(data, maximum):
@@ -38,20 +38,15 @@ def cardinality(sample, distinct, singletons):
 
 
 def typed_default(data, expected):
-    _require(len(data) >= 24, "typed default header")
-    descriptor = decode_type_descriptor(data[:8])
-    null = data[8]
-    length, = _unpack("<Q", data, 16)
-    _require(descriptor == expected and null == 0 and data[9:16] == bytes(7),
-             "nonnull matching typed default")
-    _require(length == len(data) - 24, "typed default length")
-    return decode_scalar(data[24:], descriptor)
+    _, value = decode_default(data, expected)
+    _require(value is not None, "nonnull statistics value")
+    return value
 
 
 def column(data, sampled):
     _require(len(data) >= 64, "column statistics header")
     identity, = _unpack("<Q", data)
-    descriptor = decode_type_descriptor(data[8:16])
+    descriptor = decode_descriptor(data[8:16])
     nulls, distinct, singletons = _unpack("<QQQ", data, 16)
     _require(0 < identity < (1 << 64) - 1 and nulls <= sampled and
              cardinality(sampled - nulls, distinct, singletons), "column counts")
@@ -65,9 +60,8 @@ def column(data, sampled):
     _require(offset == len(data), "column trailing bytes")
     minimum = typed_default(parts[0], descriptor) if parts[0] else None
     maximum = typed_default(parts[1], descriptor) if parts[1] else None
-    _require((minimum is None) == (maximum is None), "paired bounds")
-    _require((distinct == 0) == (minimum is None), "empty distinct bounds")
-    if minimum is not None:
+    _require(distinct != 0 or minimum is None and maximum is None, "empty distinct bounds")
+    if minimum is not None and maximum is not None:
         _require(minimum <= maximum, "ordered bounds")
     common = []
     frequency_sum = 0
@@ -97,7 +91,8 @@ def decode_statistics(data):
     _require(0 <= sampled <= total, "table population")
     header = _unpack("<8sIIQQQQQII", metadata)
     magic, sampling, reserved, capacity, seed, logical, leaves, changes, count, zero = header
-    _require(magic == b"GSSTAT02" and sampling == 1, "current statistics revision")
+    _require(magic == b"GSSTAT02", "statistics magic")
+    _require(sampling == 1, "sampling revision", FORMAT_UNSUPPORTED)
     _require(reserved == zero == 0 and capacity > 0 and sampled == min(total, capacity),
              "sampling metadata")
     _require(count <= 32768 and len(metadata) == 64 + count * 72 and
@@ -109,7 +104,7 @@ def decode_statistics(data):
     for index in range(count):
         (identity, terms, exact, population, sample, distinct, nulls, singletons,
          pages, byte_count) = _unpack("<QIIQQQQQQQ", metadata, 64 + index * 72)
-        _require(16 <= identity < (1 << 64) - 1 and 1 <= terms <= 32 and exact in (0, 1),
+        _require(valid_object_id(identity) and 1 <= terms <= 32 and exact in (0, 1),
                  "prefix identity/flags")
         _require(sample <= population <= BIGINT_MAX and exact == (sample == population) and
                  nulls <= sample and cardinality(sample, distinct, singletons) and

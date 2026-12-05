@@ -76,7 +76,7 @@ fn valid_state(state: const State&) -> bool {
     return state.page_count >= 3 && state.page_count <= 2251799813685247 &&
         state.catalog_root >= 2 && state.catalog_root < state.page_count &&
         (state.free_head == gs_page::NULL_PAGE || (state.free_head >= 2 && state.free_head < state.page_count)) &&
-        state.next_object_id >= 16 && state.next_object_id != gs_page::NULL_PAGE;
+        gs_page::valid_next_object_id(state.next_object_id);
 }
 fn encode_state(output: u8[:], state: const State&) -> i32 {
     if output.len != 4096 { return 1016; }

@@ -7,7 +7,7 @@ import goossql.ddl_store;
 fn prepare(schema: gs_catalog::View, session: const gs_catalog::Session&, output: gs_schema_ddl::Blueprint&,
     broker: gs_memory::Broker&, lease: gs_host::Lease) {
     let sql = "CREATE TABLE readonly_prepared(a BIGINT DEFAULT 3, b BIGINT GENERATED ALWAYS AS(a+1) STORED, CHECK(b>0), UNIQUE(a))";
-    var ast = gs_parser::Ast {}; var json = gs_json::JsonWorkspace {};
+    var ast = gs_parser::Ast {}; let json: gs_json::Budget? = null;
     var meter = gs_work::unlimited(); var context = gs_work::Pure {};
     assert(gs_parser::parse_metered(sql,ast,gs_parser::ParseLimits {},meter,context,gs_work::uninterrupted).status == 0);
     var pool: u8[32768] = [0;32768]; var records: u8[32768] = [0;32768]; var offsets: i64[17] = [0;17];

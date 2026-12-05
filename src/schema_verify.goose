@@ -381,7 +381,8 @@ fn verify_ddl_metered<C,Poll>(bytes: const u8[:], schema: const gs_catalog::View
                 var nodes: gs_schema_expression::Node[4096] = [gs_schema_expression::Node {};4096]; var edges: u32[4095] = [0;4095];
                 var atoms = filled_metered(need.pool,0 as u8,meter,context,Poll); var children: u32[4096] = [0;4096];
                 var literal = filled_metered(need.values,0 as u8,meter,context,Poll);
-                var records: u8[0] = []; var offsets: i64[0] = []; var json = gs_json::JsonWorkspace {};
+                var records: u8[0] = []; var offsets: i64[0] = [];
+                var json = gs_json::Budget { broker,owner };
                 var c = gs_schema_ddl::Compiler { sql: sql, ast: ast, json: json, schema: schema, object: need.table, options: config.options.scalar,
                     scratch: gs_schema_ddl::Scratch { pool: pool, records: records, offsets: offsets, columns: columns, constraints: constraints,
                         indexes: indexes, dependencies: dependencies, bindings: bindings, names: names, defined: defined, arena: arena,
@@ -434,17 +435,25 @@ fn verify_metered<C,Poll>(bytes: const u8[:], schema: const gs_catalog::View&, h
     if kind == gs_catalog::VIEW || kind == gs_catalog::TRIGGER { return verify_binding_metered(bytes,schema,hosts,config,need,broker,owner,meter,context,Poll); }
     return verify_ddl_metered(bytes,schema,config,need,broker,owner,meter,context,Poll);
 }
-// Ready-made catalog hook. Context contains options only. Persisted definitions
-// cannot reference host functions: the ordinary binder gets an empty, local
-// typed Hosts root. Readonly opens need no write statement or physical tree.
+// An invalid canonical definition is damaged catalog data, not a user SQL
+// error. Preserve operational failures and exact wire-format mismatch codes.
+// Persisted code cannot reference hosts; give the binder an empty registry.
+fn verify_persisted_metered<C,Poll>(bytes: const u8[:], schema: const gs_catalog::View&, config: Config,
+    broker: gs_memory::Broker&, owner: gs_memory::Handle, meter: gs_work::Meter&, context: C&) -> gs_binder::Diagnostic {
+    var hosts = gs_query_catalog::Hosts {};
+    var checked = verify_metered(bytes,schema,hosts,config,broker,owner,meter,context,Poll);
+    if checked.status == gs_lexer::SYNTAX || checked.status == gs_parser::UNSUPPORTED ||
+       checked.status == gs_binder::NAME || checked.status == gs_binder::TYPE ||
+       checked.status == gs_expression::RANGE || checked.status == gs_catalog::CONSTRAINT {
+        checked.status = gs_catalog::CORRUPT; checked.subcode = 0;
+    }
+    return checked;
+}
 fn verify(context: Context&, pager: gs_pager::Store&, broker: gs_memory::Broker&, db: i64,
     schema: const gs_catalog::View&, bytes: const u8[:]) -> i32 {
     if !gs_pager::valid(pager,db) { return gs_catalog::MISUSE; }
     let operation .= pager.databases[db];
     var poller = gs_pager::Loader { file: operation.file, budget: operation.budget, polling: operation.polling,
         native_status: operation.native_status, native_error: operation.native_error };
-    var hosts = gs_query_catalog::Hosts {};
-    // The catalog Verify callback is the numeric-status consumer; structured
-    // verify_metered callers retain the producer's diagnostic unchanged.
-    return verify_metered(bytes,schema,hosts,context.config,broker,operation.owner,operation.work,poller,gs_pager::poll_loader).status;
+    return verify_persisted_metered(bytes,schema,context.config,broker,operation.owner,operation.work,poller,gs_pager::poll_loader).status;
 }

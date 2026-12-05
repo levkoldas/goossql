@@ -238,7 +238,7 @@ fn object<C,Poll>(writer: gs_administrative_output::Writer&, bytes: const u8[:],
         if table.len != 8 || sequence.len != 8 { writer.status = gs_catalog::CORRUPT; return; }
         number(writer,",\"table_id\":",gs_page::read_u64(table,0),meter,context,Poll);
         gs_administrative_output::raw(writer,",\"summary\":",meter,context,Poll);
-        let stored = gs_statistics::decode(gs_catalog::data(bytes,record,153),gs_page::read_u64(sequence,0),meter,context,Poll);
+        let stored = gs_statistics::decode_view(gs_catalog::data(bytes,record,153),gs_page::read_u64(sequence,0),meter,context,Poll);
         summary(writer,stored,meter,context,Poll);
     }
     gs_administrative_output::raw(writer,"}",meter,context,Poll);

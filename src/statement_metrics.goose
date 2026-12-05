@@ -161,11 +161,3 @@ fn reset(carrier: Carrier&) {
     carrier = Carrier { workspace_live: carrier.workspace_live, workspace_retained: carrier.workspace_retained };
     carrier.value.epoch = epoch;
 }
-
-// Fixed structured retrieval: no JSON encoding, variable output, SQL text,
-// buffer allocation, or partial output. Caller admits one bounded copy through
-// the shared work meter. On failure the returned value is not a snapshot.
-fn snapshot<C,F>(carrier: Carrier&, meter: gs_work::Meter&, context: C&) -> SnapshotResult {
-    if !gs_work::spend(meter,context,1,F) { return SnapshotResult { status: meter.status }; }
-    return SnapshotResult { value: carrier.value };
-}

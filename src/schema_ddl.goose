@@ -44,7 +44,7 @@ struct Scratch {
     defined: bool[:], arena: u8[:], lower: gs_schema_lower::Scratch
 }
 struct Compiler {
-    sql: const u8[:], ast: gs_parser::Ast&, json: gs_json::JsonWorkspace&,
+    sql: const u8[:], ast: gs_parser::Ast&, json: gs_json::Budget?,
     schema: gs_catalog::View, scratch: Scratch, options: gs_binder::Options,
     used: i64 = 0, written: i64 = 0, record_count: i64 = 0,
     column_count: i64 = 0, constraint_count: i64 = 0, index_count: i64 = 0,
@@ -101,9 +101,9 @@ fn child(ast: const gs_parser::Ast&, parent: i64, ordinal: i64) -> i64 {
     for i in ordinal { if edge < 0 { return -1; } edge = ast.edges[edge].next; }
     return if edge < 0 { -1 } else { ast.edges[edge].child };
 }
-fn fail(c: Compiler&, status: i32, node: i64 = -1, constraint: u64 = 0) {
+fn fail(c: Compiler&, status: i32, node: i64 = -1, constraint: u64 = 0, subcode: u32 = 0) {
     if c.diagnostic.status != 0 { return; }
-    c.diagnostic = Result { status: status, node: node, object: c.object, constraint: constraint };
+    c.diagnostic = Result { status: status, node: node, object: c.object, constraint: constraint, subcode: subcode };
     if node >= 0 && node < c.ast.nodes.len { c.diagnostic.start = c.ast.nodes[node].start; c.diagnostic.end = c.ast.nodes[node].end; }
 }
 fn bytes(pool: const u8[:], span: gs_catalog::Span) -> const u8[:] { return pool[span.offset..span.offset + span.length]; }
@@ -154,7 +154,7 @@ fn implicit_name<C,Poll>(c: Compiler&, prefix: const u8[:], id: u64, meter: gs_w
     for i in count { c.scratch.pool[span.offset + prefix.len + i] = digits[count - i - 1]; } return span;
 }
 fn issue(c: Compiler&) -> u64 {
-    if c.next_object >= gs_catalog::MAX_ID - 1 { fail(c,gs_catalog::LIMIT); return 0; }
+    if c.next_object == gs_page::OBJECT_ID_EXHAUSTED { fail(c,gs_catalog::LIMIT); return 0; }
     let id = c.next_object; c.next_object += 1; return id;
 }
 fn descriptor<C,Poll>(c: Compiler&, node: i64, meter: gs_work::Meter&, context: C&) -> gs_value::Type {
@@ -224,7 +224,7 @@ fn expression<C,Poll>(c: Compiler&, node: i64, target: gs_value::Type, is_defaul
         if materialized != 0 { fail(c,materialized,node); return gs_catalog::Span {}; }
         let clock = gs_builtin::StatementClock {};
         let value = gs_expression::execute_metered(program,constants[..0],constants[..0],registers,c.scratch.defined[..plan.register_types.len],c.scratch.arena,meter,context,c.json,clock,Poll);
-        if value.status != 0 { fail(c,value.status,node); return gs_catalog::Span {}; }
+        if value.status != 0 { fail(c,value.status,node,0,value.subcode); return gs_catalog::Span {}; }
         let size = gs_schema_expression::default_size_metered(value.value,meter,context,Poll);
         if size.status != 0 { fail(c,size.status,node); return gs_catalog::Span {}; }
         let span = reserve(c,size.bytes,meter,context,Poll);
@@ -612,7 +612,7 @@ fn prepare_requirements(c: const Compiler&) -> u64 {
 fn admitted(c: Compiler&, broker: gs_memory::Broker&, lease: gs_host::Lease) -> bool {
     if c.ast.statement < 0 || c.ast.statement >= c.ast.nodes.len || c.sql.len < 1 || c.sql.len > 1048576 ||
        c.ast.nodes.len > 262144 || c.used != 0 || c.written != 0 || c.column_count != 0 || c.constraint_count != 0 ||
-       c.index_count != 0 || c.record_count != 0 || c.diagnostic.status != 0 || !gs_catalog::object_id(c.next_object) {
+       c.index_count != 0 || c.record_count != 0 || c.diagnostic.status != 0 || !gs_page::valid_next_object_id(c.next_object) {
         fail(c,gs_catalog::MISUSE); return false;
     }
     if lease.category != gs_memory::METADATA || !gs_host::lease_valid(broker,lease,requirements(c)) { fail(c,gs_catalog::LIMIT); return false; }
@@ -1008,7 +1008,7 @@ fn prepare_metered<C,Poll>(c: Compiler&, output: Blueprint&, session: const gs_c
 // rollback its statement on ANY error after allocation; publication and real
 // row/backfill Validate remain separate, under that same statement.
 fn materialize_metered<C,Poll>(input: View, session: const gs_catalog::Session&, schema: const gs_catalog::View&,
-    pager: gs_pager::Store&, broker: gs_memory::Broker&, scratch: Scratch, json: gs_json::JsonWorkspace&,
+    pager: gs_pager::Store&, broker: gs_memory::Broker&, scratch: Scratch, json: gs_json::Budget?,
     lease: gs_host::Lease, meter: gs_work::Meter&, context: C&) -> Result {
     if !input.ready { return Result { status: gs_catalog::MISUSE }; }
     if !session.initialized || session.visibility_dirty || session.db != input.session.db ||
@@ -1110,7 +1110,7 @@ fn materialize_metadata_metered<C,Poll>(input: View, session: const gs_catalog::
        !session.initialized || session.visibility_dirty || session.db != input.session.db ||
        session.schema_epoch != input.session.schema_epoch || session.generation != input.session.generation { return Result { status: SCHEMA_CHANGED }; }
     let source = bytes(input.pool,input.metadata);
-    if source.len > records.len || offsets.len < 2 || session.next_object >= gs_catalog::MAX_ID - 1 { return Result { status: gs_catalog::LIMIT }; }
+    if source.len > records.len || offsets.len < 2 || session.next_object == gs_page::OBJECT_ID_EXHAUSTED { return Result { status: gs_catalog::LIMIT }; }
     let copied = gs_catalog::copy_metered(records[..source.len],source,meter,context,Poll); if copied != 0 { return Result { status: copied }; }
     let encoded = records[..source.len];
     let record = gs_catalog::decode_metered(encoded,meter,context,Poll); if record.status != 0 { return Result { status: record.status }; }
@@ -1203,7 +1203,7 @@ fn encode_view_metered<C,Poll>(c: Compiler&, definition: gs_schema_binding::Resu
        definition.dependency_bytes < 4 || definition.dependency_bytes > buffers.dependencies.len { return Result { status: gs_catalog::MISUSE }; }
     let id = if existing == 0 { issue(c) } else { existing }; c.object = id; var fields: gs_catalog::Field[8] = [gs_catalog::Field {};8];
     if c.diagnostic.status != 0 { return c.diagnostic; }
-    if !gs_catalog::object_id(id) { return Result { status: gs_catalog::MISUSE }; }
+    if !gs_page::valid_object_id(id) { return Result { status: gs_catalog::MISUSE }; }
     field(fields,0,1,append(c,buffers.name[..definition.name_bytes],meter,context,Poll)); field(fields,1,2,number(c,id - 15,8,meter,context,Poll));
     field(fields,2,3,number(c,1,4,meter,context,Poll)); field(fields,3,4,append(c,buffers.sql[..definition.sql_bytes],meter,context,Poll));
     field(fields,4,5,append(c,buffers.dependencies[..definition.dependency_bytes],meter,context,Poll));
@@ -1220,7 +1220,7 @@ fn encode_trigger_metered<C,Poll>(c: Compiler&, definition: gs_schema_binding::T
        !gs_page::contains(canonical.sql,definition.body_start,definition.body_bytes) || definition.body_bytes == 0 { return Result { status: gs_catalog::MISUSE }; }
     let id = if existing == 0 { issue(c) } else { existing }; c.object = id; var fields: gs_catalog::Field[10] = [gs_catalog::Field {};10];
     if c.diagnostic.status != 0 { return c.diagnostic; }
-    if !gs_catalog::object_id(id) { return Result { status: gs_catalog::MISUSE }; }
+    if !gs_page::valid_object_id(id) { return Result { status: gs_catalog::MISUSE }; }
     field(fields,0,1,append(c,buffers.name[..definition.name_bytes],meter,context,Poll)); field(fields,1,2,number(c,id - 15,8,meter,context,Poll));
     field(fields,2,3,number(c,1,4,meter,context,Poll)); field(fields,3,4,append(c,canonical.sql,meter,context,Poll));
     field(fields,4,5,append(c,buffers.dependencies[..definition.dependency_bytes],meter,context,Poll));

@@ -15,6 +15,7 @@ cases remain separately identified; this is not full-engine verification.
 import argparse
 import ctypes as C
 from dataclasses import astuple, replace
+from fractions import Fraction
 import hashlib
 import math
 from pathlib import Path
@@ -80,6 +81,7 @@ class Native:
                 "intervals": ([Slice], C.c_int32),
                 "encode_row": ([Slice, Slice, Slice], C.c_int32),
                 "encode_key": ([Slice, Slice, Slice], C.c_int32),
+                "compare_pair": ([Slice, Slice, Slice, Slice, Slice], C.c_int32),
                 "decode_row_field": ([Slice, C.c_int64] + descriptor + projected, C.c_int32),
                 "decode_key_term": ([Slice, C.c_int64] + descriptor + [C.c_uint8] +
                                     projected + [C.POINTER(C.c_int64)], C.c_int32),
@@ -264,7 +266,7 @@ def slotted_fixture(rng, kind, flags, count):
 def check_pages(codec, rng):
     headers = [p.Header(), p.Header(p.IDENTITY, 0), p.Header(p.STATE, 1, sequence=9),
                p.Header(p.OVERFLOW, 8, 16, 9, item_count=4032, auxiliary_one=p.BIGINT_MAX),
-               p.Header(p.OVERFLOW, 8, 1, 9, item_count=1, auxiliary_one=p.NULL_PAGE - 1),
+               p.Header(p.OVERFLOW, 8, 1, 9, item_count=1, auxiliary_one=p.OBJECT_ID_EXHAUSTED - 1),
                p.Header(p.FREE_TRUNK, 9, sequence=9, item_count=504, auxiliary_zero=10)]
     fixtures = [(header, bytes(4032)) for header in headers]
     for kind in (p.INTERNAL, p.LEAF):
@@ -282,7 +284,7 @@ def check_pages(codec, rng):
         for offset, fmt, values in [
                 (4, "<H", (0, 8, 65535)), (6, "<H", (0, 63, 65)),
                 (8, "<Q", (0, 1, 2, p.NULL_PAGE)),
-                (16, "<Q", (0, 1, 15, 16, p.NULL_PAGE)),
+                (16, "<Q", (0, 1, 15, 16, p.OBJECT_ID_EXHAUSTED - 1, p.OBJECT_ID_EXHAUSTED, p.NULL_PAGE)),
                 (24, "<Q", (0, header.sequence, header.sequence + 1, p.NULL_PAGE)),
                 (36, "<I", (0, 1, 2, 3, 4, 0xFFFFFFFF)),
                 (40, "<H", (0, 63, 64, 4096, 65535)),
@@ -290,7 +292,7 @@ def check_pages(codec, rng):
                 (44, "<H", (0, 1, 504, 505, 4032, 4033, 65535)),
                 (46, "<H", (0, 1, 65535)),
                 (48, "<Q", (0, 1, header.page_id, 18, p.NULL_PAGE)),
-                (56, "<Q", (0, 1, header.page_id, p.BIGINT_MAX + 1, p.NULL_PAGE))]:
+                (56, "<Q", (0, 1, header.page_id, 15, 16, p.BIGINT_MAX, p.BIGINT_MAX + 1, p.OBJECT_ID_EXHAUSTED, p.NULL_PAGE))]:
             for value in values:
                 mutated = bytearray(page)
                 struct.pack_into(fmt, mutated, offset, value)
@@ -347,6 +349,103 @@ def domains():
         (p.TypeDescriptor(p.DATE), [0, 1, 719162, 3652058]),
         (p.TypeDescriptor(p.TIMESTAMP), [p.TIMESTAMP_MIN, -1, 0, 1, p.TIMESTAMP_MAX]),
     ]
+
+
+def compare_pair(codec, left, left_types, right, right_types, descending, nulls_first):
+    left_meta, left_data = model_input(left, left_types, descending)
+    right_meta, right_data = model_input(right, right_types, descending)
+    for i, first in enumerate(nulls_first):
+        left_meta[i * 40 + 10] = first
+    left_words, lm = buffer(left_meta)
+    left_payload, lp = buffer(left_data)
+    right_words, rm = buffer(right_meta)
+    right_payload, rp = buffer(right_data)
+    output, result = buffer(bytes(24))
+    equal(codec.compare_pair(lm, lp, rm, rp, result), 0, "production typed-pair comparison status")
+    return struct.unpack("<iBBBBQQ", output)
+
+
+def sign(a, b):
+    return (a > b) - (a < b)
+
+
+def logical_value(value, descriptor):
+    if descriptor.type_id == p.TEXT:
+        return value.encode("utf-8")
+    if descriptor.type_id == p.DECIMAL:
+        return Fraction(value, 10**descriptor.scale)
+    return value
+
+
+def check_equivalence(codec, rng):
+    cases = 0
+
+    def witness(a, ta, b, tb, descending, nulls_first):
+        nonnull_equal, grouping_equal, ordered = True, True, 0
+        has_a, has_b = None in a, None in b
+        for x, tx, y, ty, desc, first in zip(a, ta, b, tb, descending, nulls_first, strict=True):
+            if x is None or y is None:
+                grouping_equal &= (x is None) == (y is None)
+                cmp = 0 if x is y else (-1 if (x is None) == first else 1)
+            else:
+                cmp = sign(logical_value(x, tx), logical_value(y, ty))
+                nonnull_equal &= cmp == 0
+                grouping_equal &= cmp == 0
+                if desc:
+                    cmp = -cmp
+            if not ordered:
+                ordered = cmp
+        nullable = has_a or has_b
+        predicate = 0 if not nonnull_equal else 2 if nullable else 1
+        unique = nonnull_equal and not nullable
+        actual_order, pred, group, uniq, null_mask, h1, h2 = compare_pair(codec, a, ta, b, tb, descending, nulls_first)
+        equal((actual_order, pred, group, uniq, null_mask),
+              (ordered, predicate, grouping_equal, unique, has_a | (has_b << 1)),
+              f"typed comparison a={a} b={b} declared={ta},{tb} descending={descending} nulls_first={nulls_first}")
+        if grouping_equal:
+            equal(h1, h2, "equal typed rows have the same hash")
+        if nulls_first == descending:
+            # Canonical key bytes always put NULL high on ASC and low on DESC.
+            # Exact cross-scale values use one common declared index descriptor.
+            shared = [p.TypeDescriptor(p.DECIMAL, 18, max(tx.scale, ty.scale))
+                      if tx.type_id == p.DECIMAL else tx for tx, ty in zip(ta, tb, strict=True)]
+
+            def normalize(values, source):
+                return [value * 10**(key.scale - original.scale)
+                        if value is not None and key.type_id == p.DECIMAL else value
+                        for value, key, original in zip(values, shared, source, strict=True)]
+
+            left = encode_model(codec, normalize(a, ta), shared, descending)
+            right = encode_model(codec, normalize(b, tb), shared, descending)
+            equal(sign(left, right), ordered, "same-domain encoded order equals typed order")
+        nonlocal cases
+        cases += 1
+
+    domain = domains()
+    domain[2][1].append(-0.0)
+    for descriptor, values in domain:
+        ty = [descriptor]
+        for a in [None, *values]:
+            for b in [None, *values]:
+                for direction in [False, True]:
+                    for first in [False, True]:
+                        witness([a], ty, [b], ty, [direction], [first])
+    from_type, to_type = [p.TypeDescriptor(p.DECIMAL, 6, 2)], [p.TypeDescriptor(p.DECIMAL, 8, 3)]
+    for a, b in ((0, 0), (123, 1230), (-123, -1230), (-123, -1229), (None, None), (5, None)):
+        witness([a], from_type, [b], to_type, [False], [False])
+        witness([b], to_type, [a], from_type, [True], [True])
+    for trial in range(192):
+        selected = [rng.choice(domain) for _ in range(rng.randrange(2, 9))]
+        descriptors = [descriptor for descriptor, _ in selected]
+        directions = [bool(rng.getrandbits(1)) for _ in selected]
+        a = [rng.choice([None, *values]) for _, values in selected]
+        b = a.copy()
+        if trial % 4 != 0:
+            at = rng.randrange(len(b))
+            b[at] = rng.choice([None, *selected[at][1]])
+        witness(a, descriptors, b, descriptors, directions,
+                [not direction for direction in directions] if trial % 3 == 0 else directions)
+    return {"typed_equivalence_pairs": cases}
 
 
 def check_reference_codecs(codec, rng):
@@ -567,6 +666,7 @@ def main():
     with Native(arguments.codec_library.resolve(), codec=True) as codec:
         counts.update(check_pages(codec, rng))
         counts.update(check_reference_codecs(codec, rng))
+        counts.update(check_equivalence(codec, rng))
     print("foundation-only validation passed: " + ", ".join(f"{key}={value}" for key, value in counts.items()))
     print("Production row/key/separator byte and value comparisons passed; other malformed reference cases remain separately scoped, not full-engine verification.")
 

@@ -1,4 +1,5 @@
 c_sources = ["execution_cancel.c"];
+c_dependencies = ["../../platform/native.h"];
 c_flags_cc = ["-std=c11", "-pthread"];
 c_libs_linux = ["pthread"];
 c_libs_macos = ["pthread"];

@@ -60,7 +60,7 @@ fn read<A>(adapter: A&, source: gs_backup::Source&, file: u64, bytes: u8[:], id:
 fn start(image: Image&, bulk: Bulk&, s: Scratch, owner: u64, kind: u32) -> i32 {
     if bulk.started || s.page.len != 4096 || s.io.len != 4096 || s.previous.len < 2048 || s.separator.len < 1032 || s.entry.len < 1044 ||
        (kind != gs_page::TREE_TABLE && kind != gs_page::TREE_INDEX && kind != gs_page::TREE_CATALOG) ||
-       (if kind == gs_page::TREE_CATALOG { owner != 1 } else { owner < 16 || owner == gs_page::NULL_PAGE }) { return gs_backup::MISUSE; }
+       (if kind == gs_page::TREE_CATALOG { owner != gs_page::SYSTEM_OWNER } else { !gs_page::valid_object_id(owner) }) { return gs_backup::MISUSE; }
     let allocated = allocate(image); if allocated.status != 0 { return allocated.status; }
     gs_tree_page::zero_page(s.page);
     bulk.header = gs_page::Header { type_id: gs_page::LEAF, page_id: allocated.page, owner_id: owner,

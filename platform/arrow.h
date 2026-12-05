@@ -109,6 +109,7 @@ int32_t gs_arrow_required(const gs_arrow_batch *batch, gs_arrow_capacity *out,
 int32_t gs_arrow_export(gs_native_handle context, const gs_arrow_batch *batch,
     uint64_t budget, uint64_t retained_ceiling, struct ArrowSchema *schema,
     struct ArrowArray *array, gs_native_error *error);
+int32_t gs_arrow_release_export(struct ArrowSchema *schema, struct ArrowArray *array);
 
 /* Statistics are atomic observations, not a multi-counter snapshot while
  * foreign releases run. Peak includes actual partial allocation before failures;

@@ -14,17 +14,28 @@ struct Diagnostic {
     status: i32 = 0, secondary: i32 = 0, native_status: i32 = 0, subcode: u32 = 0,
     error: gs_native::Error = gs_native::Error {},
     secondary_subcode: u32 = 0, secondary_native_status: i32 = 0,
-    secondary_error: gs_native::Error = gs_native::Error {}
+    secondary_error: gs_native::Error = gs_native::Error {},
+    required: u64 = 0, available: u64 = 0
 }
-struct Opened { diagnostic: Diagnostic = Diagnostic {}, cursor: u64 = 0 }
+// Numeric loan into a source's immutable projection window. The consumer
+// drains or discards it before the next source request or close.
+struct SourceBatch { cursor: u64 = 0, first: i64 = 0, rows: i64 = 0 }
+// Discard is the required prefix of rows that downstream OFFSETs will consume
+// without returning. It is included in rows, not additional read-ahead.
+struct Demand { rows: u64 = 1, discard: u64 = 0 }
+struct Opened {
+    diagnostic: Diagnostic = Diagnostic {}, cursor: u64 = 0, filtered: bool = false, projected: i64 = -1,
+    batch_output: bool = false
+}
 struct Pulled {
     diagnostic: Diagnostic = Diagnostic {}, done: bool = false,
-    bytes: i64 = 0, required: i64 = 0
+    bytes: i64 = 0, required: i64 = 0, batch: SourceBatch = SourceBatch {}
 }
 // Open(context,identity,node_id,node,source,args,meter,Poll)->Opened.
-// Next(context,identity,cursor,buffer,meter,Poll)->Pulled writes one canonical
-// gs_value encoded row. required>buffer.len MUST NOT advance the cursor; it
-// returns status=0,done=false,bytes=0. Successful rows have required=bytes>0.
+// Next(context,identity,cursor,buffer,meter,demand,Poll)->Pulled writes one
+// canonical row or returns a negotiated retained projection batch. On a loan
+// it checks the reached discard prefix exactly as canonical row sizing would.
+// A short row buffer reports required > buffer.len without advancing.
 // Close(context,identity,cursor,primary)->Diagnostic is called once after every
 // successful Open, including DONE, cancellation and failure; preserve primary
 // status and use secondary for cleanup failure. No allocation is permitted.
@@ -56,9 +67,12 @@ const LIMIT: i32 = 1011;
 const RANGE: i32 = 1005;
 // include/goossql_types.h: GS_SUBCODE_SCALAR_CARDINALITY under GS_RANGE.
 const SCALAR_CARDINALITY: u32 = 1;
+// A legal 64-input left-deep join needs 64 frames before counting SELECT
+// operators. The configurable execution guard is separate from the FROM cap.
+const DEFAULT_NESTING: i64 = 128;
 struct Options {
     memory_bytes: i64 = 262144, hard_row_bytes: i64 = gs_value::MAX_ROW_BYTES,
-    expression_bytes: i64 = 65536, nesting: i64 = 64,
+    expression_bytes: i64 = 65536, nesting: i64 = DEFAULT_NESTING,
     recursive_rows: u64 = 1000000, recursive_iterations: u64 = 1000,
     temp_parent: u64 = 0, hash_key0: u64 = 0, hash_key1: u64 = 0,
     reference: bool = false, merge_fan_in: i64 = 16
@@ -81,6 +95,7 @@ struct Presence {
     carry: gs_query_rows::Handle = gs_query_rows::Handle {},
     pending: gs_query_rows::Handle = gs_query_rows::Handle {},
     hash: gs_query_join::Handle = gs_query_join::Handle {}, capacity: i64 = 0, tiers: i64 = 0,
+    staged_hash: gs_query_join::Handle = gs_query_join::Handle {},
     // Binary tiers are bounded by the signed 64-bit hard row count.
     runs: gs_query_rows::Handle[64] = [gs_query_rows::Handle {};64]
 }
@@ -89,10 +104,13 @@ struct State {
     closed: bool = false,
     row: u64 = 0, inner: u64 = 0, emitted: u64 = 0,
     matched: bool = false, limit: u64 = 0, offset: u64 = 0,
-    output_types_ready: bool = false, mapping_ready: bool = false,
+    output_types_ready: bool = false, mapping_ready: bool = false, forward_row: bool = false,
+    source_filtered: bool = false, source_projected: i64 = -1,
+    source_batch_output: bool = false,
     bitmap_ready: bool = false, marks_sorted: bool = false, marker_rows: u64 = 0,
     cleanup_epoch: u64 = 0, cleanup_next: i64 = -1, empty_left: bool = false,
     output: gs_slab::Handle = gs_slab::Handle {}, output_bytes: i64 = 0,
+    output_directory: gs_value::RowDirectory = gs_value::RowDirectory {},
     scratch: gs_slab::Handle = gs_slab::Handle {}, scratch_used: i64 = 0,
     cells: gs_relational::Span = gs_relational::Span {},
     types: gs_relational::Span = gs_relational::Span {},
@@ -134,7 +152,7 @@ struct CteState {
     next: gs_query_rows::Handle = gs_query_rows::Handle {}
 }
 struct ExecutionFrame {
-    invocation: i64 = 0, node: i64 = 0,
+    invocation: i64 = 0, node: i64 = 0, demand: Demand = Demand {}, child_demand: Demand = Demand {},
     child_invocation: i64 = -1, child_node: i64 = -1, child_ready: bool = false, child_status: i32 = 0
 }
 struct WindowResult { store: gs_query_rows::Handle = gs_query_rows::Handle {}, max_bytes: i64 = 0 }
@@ -156,6 +174,9 @@ struct Control {
     executing: i64 = -1,
     request_invocation: i64 = -1,
     request_node: i64 = -1,
+    single_pass_provider: i64 = -1,
+    source_filter: i64 = -1,
+    source_projection: i64 = -1,
 }
 struct CursorSlot {
     generation: u64 = 0, active: bool = false, next_free: i64 = -1,
@@ -181,6 +202,9 @@ struct Runtime {
     executing: i64&,
     request_invocation: i64&,
     request_node: i64&,
+    single_pass_provider: i64&,
+    source_filter: i64&,
+    source_projection: i64&,
     frames: ExecutionFrame[:],
     frames_vector: gs_vector_pool::Vector<ExecutionFrame>,
     states: State[:],
@@ -332,7 +356,7 @@ root struct Accounting {
 }
 struct Row {
     diagnostic: Diagnostic = Diagnostic {}, done: bool = false,
-    bytes: const u8[:] = ""
+    bytes: const u8[:] = "", batch: SourceBatch = SourceBatch {}
 }
 struct ScalarResult {
     diagnostic: Diagnostic = Diagnostic {}, value: gs_value::Value = gs_value::Value {}, bytes_used: i64 = 0
@@ -341,7 +365,7 @@ const OP_ROW: u8 = 0;
 const OP_SOURCE: u8 = 1;
 const OP_EXPRESSION: u8 = 2;
 struct OperationRequest {
-    kind: u8, expression: i64 = -1, input_bytes: i64 = 0
+    kind: u8, expression: i64 = -1, input_bytes: i64 = 0, batch_rows: u64 = 0
 }
 struct OperationResult {
     row: Row = Row {}, scalar_diagnostic: Diagnostic = Diagnostic {}, value_register: i64 = -1
@@ -349,8 +373,12 @@ struct OperationResult {
 fn operation_failure(diagnostic: Diagnostic) -> OperationResult {
     return OperationResult { row: Row { diagnostic: diagnostic }, scalar_diagnostic: diagnostic };
 }
+fn memory_error(result: gs_memory::Result) -> Diagnostic {
+    return Diagnostic { status: result.status, subcode: result.subcode, required: result.required, available: result.available };
+}
 fn temporary(result: gs_temporary::Result) -> Diagnostic {
-    return Diagnostic { status: result.status, secondary: result.secondary,
+    return Diagnostic { status: result.status, subcode: result.subcode, secondary: result.secondary,
+        required: result.required, available: result.available,
         native_status: result.native_status, error: result.error,
         secondary_native_status: result.secondary_native_status, secondary_error: result.secondary_error };
 }
@@ -370,6 +398,36 @@ fn retain(primary: Diagnostic, cleanup: Diagnostic) -> Diagnostic {
 }
 fn physical_fields(plan: const gs_relational::View&, node: i64, reference: bool) -> gs_relational::Span {
     return if reference { plan.nodes[node].fields } else { plan.nodes[node].required };
+}
+fn single_pass_source(plan: const gs_relational::View&, options: Options) -> i64, i64, i64 {
+    // Only a unary streaming root can push expressions into its source. A
+    // provider outside this shape may be revisited and needs statement replay.
+    if options.reference || plan.subqueries.len != 0 || plan.ctes.len != 0 ||
+       plan.root < 0 || plan.root >= plan.nodes.len { return -1,-1,-1; }
+    var id = plan.root; var parent: i64 = -1; var grandparent: i64 = -1;
+    for depth in options.nesting {
+        if id < 0 || id >= plan.nodes.len { return -1,-1,-1; }
+        let node = plan.nodes[id];
+        if node.kind == gs_relational::PROVIDER || node.kind == gs_relational::SCAN {
+            let provider = node.kind == gs_relational::PROVIDER;
+            let source = plan.sources[node.spec];
+            // Effectful expressions and restricted source rows retain
+            // scalar demand, including admission of rows rejected by WHERE.
+            let allowed = plan.host_calls.len == 0 &&
+                options.hard_row_bytes == gs_value::MAX_ROW_BYTES &&
+                (provider || (source.index_id == 0 && source.row_identity < 0 && options.memory_bytes >= 262144));
+            let filtered = allowed && parent >= 0 && plan.nodes[parent].kind == gs_relational::FILTER;
+            // Only fuse adjacent operators. In particular a LIMIT must not
+            // move an upper expression below its own OFFSET.
+            let projection = if filtered { grandparent } else { parent };
+            let projected = allowed && projection >= 0 && plan.nodes[projection].kind == gs_relational::PROJECT;
+            return if provider { id } else { -1 },if filtered { parent } else { -1 },if projected { projection } else { -1 };
+        }
+        if node.right >= 0 || (node.kind != gs_relational::FILTER &&
+            node.kind != gs_relational::PROJECT && node.kind != gs_relational::LIMIT) { return -1,-1,-1; }
+        grandparent = parent; parent = id; id = node.left;
+    }
+    return -1,-1,-1;
 }
 fn initialize(b: gs_memory::Broker&, a: Accounting&, x: Runtime&, owner: gs_memory::Handle,
     identity: Identity, options: Options, plan: const gs_relational::View&) -> i32 {
@@ -416,37 +474,60 @@ fn initialize_operation<C,Poll>(b: gs_memory::Broker&, a: Accounting&, x: Runtim
         status = push_value(x.expression_arena_vector,x.expression_arena,a.expression_arena,b,0 as u8,meter,context,Poll);
         if status != 0 { rollback_initial_buffers(x); return status; }
     }
+    if !expressions { x.single_pass_provider,x.source_filter,x.source_projection = single_pass_source(plan,options); }
     x.identity = identity; x.diagnostic = Diagnostic {}; x.ended = false; x.started = false; x.active = true; return 0;
 }
-fn ensure(b: gs_memory::Broker&, p: gs_slab::Pool&, x: Runtime&, h: gs_slab::Handle&, bytes: i64) -> i32 {
-    if bytes < 0 || bytes > x.options.hard_row_bytes { return LIMIT; }
-    if h.pool == 0 {
-        let allocation = gs_slab::allocate_checked(p,b,x.owner,gs_memory::QUERY,gs_slab::BYTES,if bytes < 4096 { 4096 } else { bytes },gs_memory::Handle {},false);
-        if allocation.status == 0 { h = allocation.handle; }
-        return allocation.status;
-    }
-    let view = gs_slab::view(p,b,h);
-    if view.status != 0 { return view.status; }
-    return if bytes <= view.bytes.len { 0 } else { gs_slab::resize(p,b,h,bytes) };
+fn row_limit(required: i64, available: i64) -> Diagnostic {
+    return Diagnostic { status: LIMIT, subcode: gs_error::ROW_BYTES, required: required as u64, available: available as u64 };
+}
+fn admit_row(x: Runtime&, bytes: i64) -> i32 {
+    if bytes <= x.options.hard_row_bytes { return 0; }
+    x.diagnostic = row_limit(bytes,x.options.hard_row_bytes);
+    return LIMIT;
+}
+fn admit_frame(x: Runtime&, depth: i64) -> i32 {
+    if depth < x.options.nesting { return 0; }
+    x.diagnostic = Diagnostic { status: LIMIT, subcode: gs_error::RECURSION };
+    return LIMIT;
+}
+fn reported(x: const Runtime&, status: i32, subcode: u32 = 0) -> Diagnostic {
+    return if x.diagnostic.status == status && (x.diagnostic.subcode != 0 || x.diagnostic.required != 0) { x.diagnostic }
+        else { Diagnostic { status: status, subcode: subcode } };
 }
 fn ensure_metered<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, x: Runtime&, h: gs_slab::Handle&, bytes: i64, preserve: i64,
                          meter: gs_work::Meter&, context: C&) -> i32 {
     if bytes < 0 || bytes > x.options.hard_row_bytes { return LIMIT; }
     if x.growth.pool != 0 || preserve < 0 { return MISUSE; }
-    if h.pool == 0 { return if preserve == 0 { ensure(b,p,x,h,bytes) } else { MISUSE }; }
-    let old = gs_slab::view(p,b,h); if old.status != 0 { return old.status; }
-    if preserve > old.bytes.len { return MISUSE; }
-    if bytes <= old.bytes.len { return 0; }
-    let allocation = gs_slab::allocate_checked(p,b,x.owner,gs_memory::QUERY,gs_slab::BYTES,bytes,gs_memory::Handle {},false);
-    if allocation.status != 0 { return allocation.status; }
+    let fresh = h.pool == 0;
+    if fresh {
+        if preserve != 0 { return MISUSE; }
+    } else {
+        let old = gs_slab::view(p,b,h); if old.status != 0 { return old.status; }
+        if preserve > old.bytes.len { return MISUSE; }
+        if bytes <= old.bytes.len { return 0; }
+    }
+    let capacity = if fresh { max(4096,bytes) } else { bytes };
+    let allocation = gs_slab::allocate_checked(p,b,x.owner,gs_memory::QUERY,gs_slab::BYTES,capacity,gs_memory::Handle {},false);
+    if allocation.status != 0 {
+        x.diagnostic = Diagnostic { status: allocation.status, subcode: allocation.subcode,
+            required: allocation.required, available: allocation.available };
+        return allocation.status;
+    }
+    if fresh { h = allocation.handle; return 0; }
     x.growth = allocation.handle;
-    let destination = gs_slab::view(p,b,x.growth); if destination.status != 0 { return destination.status; }
-    for i in preserve {
-        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-        destination.bytes[i] = old.bytes[i];
+    if preserve != 0 {
+        let old = gs_slab::view(p,b,h); if old.status != 0 { return old.status; }
+        let destination = gs_slab::view(p,b,x.growth); if destination.status != 0 { return destination.status; }
+        for i in preserve {
+            if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+            destination.bytes[i] = old.bytes[i];
+        }
     }
     let released = gs_slab::release(p,b,h); if released != 0 { return released; }
     h = x.growth; x.growth = gs_slab::Handle {}; return 0;
+}
+fn ordered_input(plan: const gs_relational::View&, node: gs_relational::Node, reference: bool) -> bool {
+    return !reference && node.kind == gs_relational::SORT && plan.sorts[node.spec].supplied_by_index;
 }
 fn cell_count(plan: const gs_relational::View&, node: gs_relational::Node, reference: bool) -> i64 {
     let output = if reference { node.fields.count } else { node.required.count };
@@ -454,7 +535,7 @@ fn cell_count(plan: const gs_relational::View&, node: gs_relational::Node, refer
     if node.kind == gs_relational::GROUP {
         let group = plan.groups[node.spec]; let raw = group.keys.count + group.aggregates.count * 2;
         if raw > count { count = raw; }
-    } else if node.kind == gs_relational::SORT || node.kind == gs_relational::WINDOW {
+    } else if (node.kind == gs_relational::SORT && !ordered_input(plan,node,reference)) || node.kind == gs_relational::WINDOW {
         let input = plan.nodes[node.left]; let width = if reference { input.fields.count } else { input.required.count };
         var raw = width + 1;
         if node.kind == gs_relational::SORT { raw += plan.sorts[node.spec].terms.count; }
@@ -466,6 +547,8 @@ fn cell_count(plan: const gs_relational::View&, node: gs_relational::Node, refer
         let rc = if reference { right.fields.count } else { right.required.count };
         if lc + 1 > count { count = lc + 1; }
         if rc + 1 > count { count = rc + 1; }
+        let keys = plan.joins[node.spec].left_keys.count;
+        if !reference && keys > count { count = keys; }
     }
     if node.kind == gs_relational::JOIN && count < 2 { count = 2; }
     if node.kind == gs_relational::SCAN || node.kind == gs_relational::PROVIDER {
@@ -476,7 +559,7 @@ fn cell_count(plan: const gs_relational::View&, node: gs_relational::Node, refer
 }
 fn invocation<C,Poll>(b: gs_memory::Broker&, a: Accounting&, x: Runtime&, plan: const gs_relational::View&, depth: i64, outer: i64, root: i64,
                       meter: gs_work::Meter&, context: C&) -> i32 {
-    if depth >= x.options.nesting { return LIMIT; }
+    let admitted = admit_frame(x,depth); if admitted != 0 { return admitted; }
     if depth == x.invocations.len {
         let status = push_value(x.invocations_vector,x.invocations,a.invocations,b,Invocation { states: x.states.len, ctes: x.ctes.len, outer: outer, root: root },meter,context,Poll);
         if status != 0 { return status; }
@@ -505,9 +588,9 @@ fn invocation<C,Poll>(b: gs_memory::Broker&, a: Accounting&, x: Runtime&, plan: 
     }
     x.invocations[depth].ready = true; return 0;
 }
-fn eval_frame<C,Poll>(b: gs_memory::Broker&, a: Accounting&, p: gs_slab::Pool&, x: Runtime&, plan: const gs_relational::View&, depth: i64,
-                      workspace: bool, meter: gs_work::Meter&, context: C&) -> i32 {
-    if depth >= x.options.nesting { return LIMIT; }
+fn eval_frame<C,Poll>(b: gs_memory::Broker&, a: Accounting&, x: Runtime&, plan: const gs_relational::View&, depth: i64,
+                      meter: gs_work::Meter&, context: C&) -> i32 {
+    let admitted = admit_frame(x,depth); if admitted != 0 { return admitted; }
     if depth == x.evals.len {
         var registers: i64 = 0; var inputs: i64 = 0; var arguments: i64 = 0;
         for expression in plan.expressions {
@@ -538,7 +621,7 @@ fn eval_frame<C,Poll>(b: gs_memory::Broker&, a: Accounting&, p: gs_slab::Pool&, 
     while x.arguments.len < frame.arguments.start + frame.arguments.count {
         let status = push_value(x.arguments_vector,x.arguments,a.arguments,b,gs_value::Value {},meter,context,Poll); if status != 0 { return status; }
     }
-    return if workspace && x.options.expression_bytes != 0 { ensure(b,p,x,x.evals[depth].arena,x.options.expression_bytes) } else { 0 };
+    return 0;
 }
 
 fn clear_cells(x: Runtime&, state: i64) { x.states[state].scratch_used = 0; }
@@ -549,7 +632,7 @@ fn put<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, x: Runtime&, state: i64
     let variable = !value.is_null && (value.descriptor.tag == gs_value::TEXT || value.descriptor.tag == gs_value::BLOB);
     let length = if variable { value.bytes.len } else { 0 };
     let offset = x.states[state].scratch_used;
-    if length > x.options.hard_row_bytes - offset { return LIMIT; }
+    let admitted = admit_row(x,offset + length); if admitted != 0 { return admitted; }
     if length != 0 {
         let status = ensure_metered(b,p,x,x.states[state].scratch,offset + length,offset,meter,context,Poll);
         if status != 0 { return status; }
@@ -587,17 +670,27 @@ fn encode<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, x: Runtime&, state: 
     let start = x.states[state].cells.start;
     let size = gs_value::row_size_metered(x.values[start..start + count],meter,context,Poll);
     if size.status != 0 { return size.status; }
+    status = admit_row(x,size.bytes); if status != 0 { return status; }
     status = ensure_metered(b,p,x,x.states[state].output,size.bytes,0,meter,context,Poll);
     if status != 0 { return status; }
     let destination = gs_slab::view(p,b,x.states[state].output);
     if destination.status != 0 { return destination.status; }
     status = gs_value::encode_validated_row_metered(x.values[start..start + count],destination.bytes[..size.bytes],meter,context,Poll);
-    if status == 0 { x.states[state].output_bytes = size.bytes; }
+    if status == 0 {
+        let prefix = gs_value::row_prefix_size(count);
+        publish_output(x,state,size.bytes,gs_value::RowDirectory { fields: count,
+            bitmap: prefix - (count + 7) / 8, values: prefix });
+    }
     return status;
+}
+fn publish_output(x: Runtime&, state: i64, length: i64, directory: gs_value::RowDirectory = gs_value::RowDirectory {}) {
+    x.states[state].output_bytes = length;
+    x.states[state].output_directory = directory;
 }
 fn copy_row<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, x: Runtime&, state: i64, row: const u8[:],
                     meter: gs_work::Meter&, context: C&) -> i32 {
     x.states[state].closed = false;
+    let admitted = admit_row(x,row.len); if admitted != 0 { return admitted; }
     let status = ensure_metered(b,p,x,x.states[state].output,row.len,0,meter,context,Poll);
     if status != 0 { return status; }
     let destination = gs_slab::view(p,b,x.states[state].output);
@@ -606,7 +699,16 @@ fn copy_row<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, x: Runtime&, state
         if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
         destination.bytes[i] = row[i];
     }
-    x.states[state].output_bytes = row.len; return 0;
+    publish_output(x,state,row.len); return 0;
+}
+// The child has yielded this row and will not read it again. Return the
+// parent's old allocation to the child as scratch for its next output.
+fn take_output(x: Runtime&, parent: i64, child: i64) {
+    let previous = x.states[parent].output;
+    x.states[parent].output = x.states[child].output;
+    publish_output(x,parent,x.states[child].output_bytes,x.states[child].output_directory);
+    x.states[child].output = previous;
+    publish_output(x,child,0);
 }
 fn bytes(b: gs_memory::Broker&, p: gs_slab::Pool&, x: Runtime&, state: i64) -> gs_spool::Row {
     let view = gs_slab::view(p,b,x.states[state].output);
@@ -626,7 +728,12 @@ fn field<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, x: Runtime&, plan: co
             if plan.ids[schema.start + i] == field_id || plan.fields[plan.ids[schema.start + i]].operand == plan.fields[field_id].operand {
                 let row = bytes(b,p,x,current);
                 if row.status != 0 { return gs_value::ValueResult { status: row.status }; }
-                let directory = gs_value::validate_directory_metered(row.bytes,meter,context,Poll);
+                var directory = x.states[current].output_directory;
+                if x.options.reference || directory.values == 0 {
+                    directory = gs_value::validate_directory_metered(row.bytes,meter,context,Poll);
+                    if directory.status != 0 { return gs_value::ValueResult { status: directory.status }; }
+                    if !x.options.reference { x.states[current].output_directory = directory; }
+                }
                 return gs_value::decode_field_metered(row.bytes,directory,i,plan.fields[field_id].descriptor,meter,context,Poll);
             }
         }
@@ -645,7 +752,8 @@ fn state_released(x: const Runtime&, index: i64) -> bool {
     for i in state.presences.count {
         let presence = state.presences.start + i;
         if x.presences[presence].active.runtime != 0 || x.presences[presence].carry.runtime != 0 ||
-           x.presences[presence].pending.runtime != 0 || x.presences[presence].hash.runtime != 0 { return false; }
+           x.presences[presence].pending.runtime != 0 || x.presences[presence].hash.runtime != 0 ||
+           x.presences[presence].staged_hash.runtime != 0 { return false; }
         for j in 64 { if x.presences[presence].runs[j].runtime != 0 { return false; } }
     }
     for i in state.pairs.count {
@@ -660,13 +768,16 @@ fn close_presence<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, tracker: gs_
         context: C&, meter: gs_work::Meter&, io: gs_native::IOBudget&) -> Diagnostic {
     var result = primary;
     if x.presences[index].hash.runtime != 0 { result = retain(result,Diagnostic { status: gs_query_join::close(b,hashes,x.presences[index].hash) }); }
+    if x.presences[index].staged_hash.runtime != 0 {
+        result = retain(result,Diagnostic { status: gs_query_join::close(b,hashes,x.presences[index].staged_hash) });
+    }
     if x.presences[index].active.runtime != 0 { result = retain(result,temporary(gs_query_rows::close(b,p,tracker,run,quota,rows,x.presences[index].active,meter,context,io,Poll))); }
     if x.presences[index].carry.runtime != 0 { result = retain(result,temporary(gs_query_rows::close(b,p,tracker,run,quota,rows,x.presences[index].carry,meter,context,io,Poll))); }
     if x.presences[index].pending.runtime != 0 { result = retain(result,temporary(gs_query_rows::close(b,p,tracker,run,quota,rows,x.presences[index].pending,meter,context,io,Poll))); }
     for i in 64 {
         if x.presences[index].runs[i].runtime != 0 { result = retain(result,temporary(gs_query_rows::close(b,p,tracker,run,quota,rows,x.presences[index].runs[i],meter,context,io,Poll))); }
     }
-    x.presences[index].tiers = 0;
+    x.presences[index].tiers = 0; x.presences[index].capacity = 0;
     return result;
 }
 fn close_state<C,Close,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, tracker: gs_native_budget::Tracker&,
@@ -768,14 +879,14 @@ fn expression<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, accounting: Ac
         rows: gs_query_rows::Pool&, hashes: gs_query_join::HashIndex&, sorts: gs_query_sort::Cursor&,
         x: Runtime&, plan: const gs_relational::View&, expression_id: i64,
         supplied_fields: const i64[:], supplied_values: const gs_value::Value[:], parameters: const gs_value::Value[:],
-        output: u8[:], json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&,
+        output: u8[:], json: gs_json::Budget?, clock: const gs_builtin::StatementClock&,
         meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> ScalarResult {
     if !x.active || x.ended || expression_id < 0 || expression_id >= plan.expressions.len ||
        supplied_fields.len != supplied_values.len || parameters.len != plan.parameters.len {
         return ScalarResult { diagnostic: Diagnostic { status: MISUSE } };
     }
     let bound = bind_input(b,accounting,p,x,plan,supplied_fields,supplied_values,meter,context,Poll);
-    if bound.status != 0 { return ScalarResult { diagnostic: Diagnostic { status: bound.status } }; }
+    if bound.status != 0 { return ScalarResult { diagnostic: reported(x,bound.status) }; }
     var status: i32 = 0;
     let request = OperationRequest { kind: OP_EXPRESSION, expression: expression_id, input_bytes: bound.bytes };
     let evaluated = execute_operation(b,accounting,p,tracker,run,quota,rows,hashes,sorts,x,plan,parameters,json,clock,meter,context,io,request,Open,Next,Close,Call,Poll);
@@ -801,7 +912,7 @@ fn bind_input<C,Poll>(b: gs_memory::Broker&, accounting: Accounting&, p: gs_slab
     plan: const gs_relational::View&, supplied_fields: const i64[:], supplied_values: const gs_value::Value[:],
     meter: gs_work::Meter&, context: C&) -> gs_value::SizeResult {
     if !x.active || x.ended || supplied_fields.len != supplied_values.len { return gs_value::SizeResult { status: MISUSE }; }
-    var status = eval_frame(b,accounting,p,x,plan,0,false,meter,context,Poll);
+    var status = eval_frame(b,accounting,x,plan,0,meter,context,Poll);
     if status != 0 { return gs_value::SizeResult { status: status }; }
     if x.evals[0].input_epoch == 9223372036854775807 { return gs_value::SizeResult { status: LIMIT }; }
     if x.evals[0].input_map.count == 0 { x.evals[0].input_map.start = x.indices.len; }
@@ -823,6 +934,8 @@ fn bind_input<C,Poll>(b: gs_memory::Broker&, accounting: Accounting&, p: gs_slab
     }
     let size = gs_value::row_size_metered(supplied_values,meter,context,Poll);
     if size.status != 0 { return size; }
+    status = admit_row(x,size.bytes);
+    if status != 0 { return gs_value::SizeResult { status: status }; }
     status = ensure_metered(b,p,x,x.evals[0].input,size.bytes,0,meter,context,Poll);
     if status != 0 { return gs_value::SizeResult { status: status }; }
     let input = gs_slab::view(p,b,x.evals[0].input);
@@ -834,17 +947,17 @@ fn step_source_bound<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
         tracker: gs_native_budget::Tracker&, run: gs_temporary::Run&, quota: gs_temporary::Quota&,
         rows: gs_query_rows::Pool&, hashes: gs_query_join::HashIndex&, sorts: gs_query_sort::Cursor&,
         x: Runtime&, plan: const gs_relational::View&, supplied_fields: const i64[:], supplied_values: const gs_value::Value[:],
-        parameters: const gs_value::Value[:], json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&,
+        parameters: const gs_value::Value[:], json: gs_json::Budget?, clock: const gs_builtin::StatementClock&,
         meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> Row {
     let bound = bind_input(b,accounting,p,x,plan,supplied_fields,supplied_values,meter,context,Poll);
-    if bound.status != 0 { return Row { diagnostic: Diagnostic { status: bound.status } }; }
+    if bound.status != 0 { return Row { diagnostic: reported(x,bound.status) }; }
     let request = OperationRequest { kind: OP_SOURCE, input_bytes: bound.bytes };
     return execute_operation(b,accounting,p,tracker,run,quota,rows,hashes,sorts,x,plan,parameters,json,clock,meter,context,io,request,Open,Next,Close,Call,Poll).row;
 }
 fn step_source<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, accounting: Accounting&, p: gs_slab::Pool&,
         tracker: gs_native_budget::Tracker&, run: gs_temporary::Run&, quota: gs_temporary::Quota&,
         rows: gs_query_rows::Pool&, hashes: gs_query_join::HashIndex&, sorts: gs_query_sort::Cursor&,
-        x: Runtime&, plan: const gs_relational::View&, parameters: const gs_value::Value[:], json: gs_json::JsonWorkspace&,
+        x: Runtime&, plan: const gs_relational::View&, parameters: const gs_value::Value[:], json: gs_json::Budget?,
         clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> Row {
     let request = OperationRequest { kind: OP_SOURCE };
     return execute_operation(b,accounting,p,tracker,run,quota,rows,hashes,sorts,x,plan,parameters,json,clock,meter,context,io,request,Open,Next,Close,Call,Poll).row;
@@ -853,15 +966,16 @@ fn step<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, accounting: Accounti
         tracker: gs_native_budget::Tracker&, run: gs_temporary::Run&, quota: gs_temporary::Quota&,
         rows: gs_query_rows::Pool&, hashes: gs_query_join::HashIndex&, sorts: gs_query_sort::Cursor&,
         x: Runtime&, plan: const gs_relational::View&,
-        parameters: const gs_value::Value[:], json: gs_json::JsonWorkspace&,
-        clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> Row {
-    let request = OperationRequest { kind: OP_ROW };
+        parameters: const gs_value::Value[:], json: gs_json::Budget?,
+        clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&, batch_rows: u64 = 0) -> Row {
+    let request = OperationRequest { kind: OP_ROW, batch_rows: batch_rows };
     return execute_operation(b,accounting,p,tracker,run,quota,rows,hashes,sorts,x,plan,parameters,json,clock,meter,context,io,request,Open,Next,Close,Call,Poll).row;
 }
 fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, accounting: Accounting&, p: gs_slab::Pool&,
         tracker: gs_native_budget::Tracker&, run: gs_temporary::Run&, quota: gs_temporary::Quota&,
         rows: gs_query_rows::Pool&, hashes: gs_query_join::HashIndex&, sorts: gs_query_sort::Cursor&,
-        x: Runtime&, plan: const gs_relational::View&, parameters: const gs_value::Value[:], json: gs_json::JsonWorkspace&,
+        x: Runtime&, plan: const gs_relational::View&,
+        parameters: const gs_value::Value[:], json: gs_json::Budget?,
         clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&,
         request: OperationRequest) -> OperationResult {
     if x.ended {
@@ -882,7 +996,21 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
     var status = invocation(b,accounting,x,plan,0,-1,plan.root,meter,context,Poll);
     if status != 0 { x.diagnostic.status = status; return operation_failure(close(b,p,tracker,run,quota,rows,hashes,sorts,x,context,meter,io,Close,Poll)); }
     var failure = Diagnostic {};
-    fn fail(code: i32) -> i32 { if failure.status == 0 { failure.status = code; } return code; }
+    var terminal_batch = SourceBatch {};
+    fn fail(code: i32, subcode: u32 = 0) -> i32 {
+        if failure.status == 0 { failure = reported(x,code,subcode); }
+        return code;
+    }
+    fn hash_failure(result: gs_query_join::Result) -> i32 {
+        failure = retain(failure,Diagnostic { status: result.status, subcode: result.subcode, secondary: result.cleanup_status });
+        return result.status;
+    }
+    fn hash_fallback(result: gs_query_join::Result) -> bool {
+        // Only physical capacity can select another operator. A work refusal
+        // or cancellation in construction belongs to the statement.
+        return result.status == LIMIT && result.cleanup_status == 0 && meter.status == 0 &&
+            (result.subcode == 0 || result.subcode == gs_error::QUERY_MEMORY);
+    }
     fn disk(result: gs_temporary::Result) -> i32 {
         if result.status != 0 { failure = retain(failure,temporary(result)); }
         return result.status;
@@ -984,12 +1112,32 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
         x.invocations[depth].recursive_cte = -1; x.invocations[depth].frontier = gs_query_rows::Handle {};
         return 0;
     }
-    fn workspace(expression_id: i64) -> i32 {
-        if x.expression_arena[expression_id] != 0 { return if x.expression_arena[expression_id] == 2 { 1 } else { 0 }; }
-        let expression = plan.expressions[expression_id]; var needed = false;
-        for i in expression.instructions.count {
+    fn expression_workspace(expression_id: i64, frame: EvalFrame) -> i32 {
+        let cached = x.expression_arena[expression_id];
+        if cached != 0 && !x.options.reference { return cached as i32 - 1; }
+        let expression = plan.expressions[expression_id];
+        for i in expression.inputs.count {
             if !gs_work::spend(meter,context,1,Poll) { return fail(meter.status); }
-            let op = plan.instructions[expression.instructions.start + i];
+            let operand = plan.operands[plan.ids[expression.inputs.start + i]];
+            x.input_types[frame.inputs.start + i] = operand.descriptor;
+        }
+        if cached != 0 { return cached as i32 - 1; }
+        // The prepared plan is pinned for the cursor lifetime. Literals borrow
+        // its byte region; writable registers and arena have separate owners.
+        let instructions = plan.instructions[expression.instructions.start..expression.instructions.start + expression.instructions.count];
+        let register_types = plan.register_types[expression.registers.start..expression.registers.start + expression.registers.count];
+        let constants = x.constants[expression.constants.start..expression.constants.start + expression.constants.count];
+        let column_types = x.input_types[frame.inputs.start..frame.inputs.start + expression.inputs.count];
+        var status = gs_expression::validate_program(gs_expression::Program { instructions: instructions,
+            register_types: register_types, constants: constants, column_types: column_types,
+            parameter_types: x.parameter_types },meter,context,Poll);
+        if status == 0 && !x.options.reference {
+            status = gs_expression::validate_inputs(constants,p.bytes[..0],meter,context,Poll);
+        }
+        if status != 0 { return fail(status); }
+        var needed = false;
+        for op in instructions {
+            if !gs_work::spend(meter,context,1,Poll) { return fail(meter.status); }
             if op.opcode == gs_expression::CAST && op.descriptor.tag == gs_value::TEXT {
                 let source_type = plan.register_types[expression.registers.start + op.a];
                 if !gs_expression::bytes_type(source_type.tag) { needed = true; }
@@ -1019,16 +1167,17 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
     recursive fn evaluate(expression_id: i64, environment: i64) -> gs_value::ValueResult {
         if expression_id < 0 || expression_id >= plan.expressions.len { return gs_value::ValueResult { status: fail(MISUSE) }; }
         let depth = x.eval_depth;
-        let needed = workspace(expression_id); if needed > 1 { return gs_value::ValueResult { status: needed }; }
-        let ready = eval_frame(b,accounting,p,x,plan,depth,needed == 1,meter,context,Poll);
+        var ready = eval_frame(b,accounting,x,plan,depth,meter,context,Poll);
         if ready != 0 { return gs_value::ValueResult { status: fail(ready) }; }
+        let needed = expression_workspace(expression_id,x.evals[depth]);
+        if needed > 1 { return gs_value::ValueResult { status: needed }; }
+        if needed == 1 && x.options.expression_bytes != 0 {
+            ready = ensure_metered(b,p,x,x.evals[depth].arena,x.options.expression_bytes,0,meter,context,Poll);
+            if ready != 0 { return gs_value::ValueResult { status: fail(ready) }; }
+        }
         x.eval_depth += 1;
         let expression = plan.expressions[expression_id];
         let frame = x.evals[depth];
-        for i in expression.inputs.count {
-            let operand = plan.operands[plan.ids[expression.inputs.start + i]];
-            x.input_types[frame.inputs.start + i] = operand.descriptor;
-        }
         var source = gs_work::Pure {};
         fn resolve<ReadPoll>(source: gs_work::Pure&, ignored: const gs_value::Value[:], index: i64,
                    arena: u8[:], inner_meter: gs_work::Meter&, inner_context: C&) -> gs_expression::InputResult {
@@ -1173,9 +1322,9 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
             x.parameter_types,parameters,
             x.registers[frame.registers.start..frame.registers.start + expression.registers.count],
             x.defined[frame.registers.start..frame.registers.start + expression.registers.count],
-            arena,meter,context,source,json,clock,Poll,resolve,refresh);
+            arena,meter,context,source,json,clock,x.options.reference,Poll,resolve,refresh);
         x.eval_depth -= 1;
-        if executed.status != 0 { return gs_value::ValueResult { status: fail(executed.status) }; }
+        if executed.status != 0 { return gs_value::ValueResult { status: fail(executed.status,executed.subcode), subcode: executed.subcode }; }
         x.evals[depth].result_register = frame.registers.start + executed.value_register;
         return gs_value::ValueResult { value: x.registers[frame.registers.start + executed.value_register] };
     }
@@ -1291,18 +1440,38 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
         let ready = put(b,p,x,state,columns,gs_value::Value { is_null: false, integer: ordinal as i64 },meter,context,Poll);
         return if ready != 0 { fail(ready) } else { fail(encode(b,p,x,state,columns + 1,meter,context,Poll)) };
     }
+    fn presence_directory(presence: i64, capacity: i64) -> i32 {
+        var buckets: i64 = 1;
+        while buckets < capacity * 2 { buckets *= 2; }
+        let index = gs_query_join::open(b,hashes,x.owner,x.identity.runtime,x.identity.invocation,capacity,buckets,
+            x.options.hash_key0,x.options.hash_key1,gs_equivalence::GROUPING,meter,context,Poll);
+        if index.status != 0 { return hash_failure(index); }
+        x.presences[presence].staged_hash = index.handle;
+        if x.presences[presence].hash.runtime != 0 {
+            let copied = gs_query_join::rehash(hashes,x.presences[presence].hash,index.handle,meter,context,Poll);
+            if copied != 0 { return fail(copied); }
+            let closed = gs_query_join::close(b,hashes,x.presences[presence].hash); if closed != 0 { return fail(closed); }
+        }
+        x.presences[presence].hash = x.presences[presence].staged_hash;
+        x.presences[presence].staged_hash = gs_query_join::Handle {};
+        x.presences[presence].capacity = capacity;
+        return 0;
+    }
     fn presence_add(state: i64, presence: i64, columns: i64) -> i32 {
         let found = presence_lookup(state,presence,columns); if found != 0 { return found; }
-        if x.presences[presence].active.runtime != 0 && gs_query_rows::count(rows,x.presences[presence].active) == x.presences[presence].capacity as u64 {
-            let flushed = presence_flush(state,presence,columns); if flushed != 0 { return flushed; }
+        let maximum = x.options.memory_bytes / 64;
+        let capacity = x.presences[presence].capacity;
+        if x.presences[presence].active.runtime != 0 && gs_query_rows::count(rows,x.presences[presence].active) == capacity as u64 {
+            let grown = if capacity < maximum { presence_directory(presence,min(capacity * 2,maximum)) }
+                else { presence_flush(state,presence,columns) };
+            if grown != 0 { return grown; }
         }
         if x.presences[presence].hash.runtime == 0 {
-            let capacity = x.options.memory_bytes / 64; var buckets: i64 = 1;
-            while buckets < capacity * 2 { buckets *= 2; }
-            let index = gs_query_join::open(b,hashes,x.owner,x.identity.runtime,x.identity.invocation,capacity,buckets,
-                x.options.hash_key0,x.options.hash_key1,gs_equivalence::GROUPING);
-            x.presences[presence].hash = index.handle; if index.status != 0 { return fail(index.status); }
-            x.presences[presence].capacity = capacity; x.presences[presence].active = store(); if failure.status != 0 { return failure.status; }
+            // Fixed startup for short runs; O(actual distinct rows) until the
+            // configured spill threshold. Within this run, reuse full tiers.
+            let ready = presence_directory(presence,if capacity == 0 { 16 } else { capacity });
+            if ready != 0 { return ready; }
+            x.presences[presence].active = store(); if failure.status != 0 { return failure.status; }
         }
         let ordinal = gs_query_rows::count(rows,x.presences[presence].active);
         var ready: i32 = 0;
@@ -1343,7 +1512,7 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
             if x.states[state].closed { continue; }
             // The root invocation owns a provider occurrence's replay cache.
             // Subtree exhaustion must not destroy statement-wide snapshots.
-            if inv != 0 || node.kind != gs_relational::PROVIDER {
+            if inv != 0 || node.kind != gs_relational::PROVIDER || state - base == x.single_pass_provider {
                 result = close_state(b,p,tracker,run,quota,rows,hashes,sorts,x,state,result,context,meter,io,Close,Poll);
             }
             for side in 2 {
@@ -1355,9 +1524,9 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
         }
         failure = result; return result.status;
     }
-    recursive fn advance(inv: i64, node_id: i64, depth: i64) -> i32 {
+    recursive fn advance(inv: i64, node_id: i64, depth: i64, demand: Demand = Demand {}) -> i32 {
         if x.options.reference {
-            let result = produce(inv,node_id,depth);
+            let result = produce(inv,node_id,depth,demand);
             if result == 1 { let ended = close_subtree(inv,node_id); if ended != 0 { return ended; } }
             return result;
         }
@@ -1367,24 +1536,25 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
             if x.frames[frame].child_invocation != inv || x.frames[frame].child_node != node_id { return fail(MISUSE); }
             x.frames[frame].child_ready = false; return x.frames[frame].child_status;
         }
+        x.frames[frame].child_demand = demand;
         x.request_invocation = inv; x.request_node = node_id; return 2;
     }
-    recursive fn drive(inv: i64, node_id: i64) -> i32 {
+    recursive fn drive(inv: i64, node_id: i64, demand: Demand = Demand {}) -> i32 {
         let base = x.stack_used; let saved_executing = x.executing;
-        fn push(invocation: i64, node: i64) -> i32 {
-            if x.stack_used >= x.options.nesting { return fail(LIMIT); }
+        fn push(invocation: i64, node: i64, requested: Demand) -> i32 {
+            if x.stack_used >= x.options.nesting { return fail(LIMIT,gs_error::RECURSION); }
             if x.stack_used == x.frames.len {
                 let admitted = push_value(x.frames_vector,x.frames,accounting.frames,b,ExecutionFrame {},meter,context,Poll);
                 if admitted != 0 { return fail(admitted); }
             }
-            x.frames[x.stack_used] = ExecutionFrame { invocation: invocation, node: node }; x.stack_used += 1; return 0;
+            x.frames[x.stack_used] = ExecutionFrame { invocation: invocation, node: node, demand: requested }; x.stack_used += 1; return 0;
         }
-        var result = push(inv,node_id); if result != 0 { return result; }
+        var result = push(inv,node_id,demand); if result != 0 { return result; }
         loop {
             let frame = x.stack_used - 1; x.executing = frame;
-            result = produce(x.frames[frame].invocation,x.frames[frame].node,x.stack_used - base - 1);
+            result = produce(x.frames[frame].invocation,x.frames[frame].node,x.stack_used - base - 1,x.frames[frame].demand);
             if result == 2 {
-                result = push(x.request_invocation,x.request_node);
+                result = push(x.request_invocation,x.request_node,x.frames[frame].child_demand);
                 if result == 0 { continue; }
             }
             if result > 1 { x.stack_used = base; x.executing = saved_executing; return result; }
@@ -1411,8 +1581,16 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
         }
         x.states[state].mapping_ready = true; return 0;
     }
-    recursive fn produce(inv: i64, node_id: i64, depth: i64) -> i32 {
-        if depth >= x.options.nesting || inv >= x.options.nesting { return fail(LIMIT); }
+    fn same_output(input: gs_relational::Span, output: gs_relational::Span) -> bool {
+        if input.count != output.count { return false; }
+        if input.start == output.start { return true; }
+        for i in input.count {
+            if !gs_work::spend(meter,context,1,Poll) || plan.ids[input.start + i] != plan.ids[output.start + i] { return false; }
+        }
+        return true;
+    }
+    recursive fn produce(inv: i64, node_id: i64, depth: i64, demand: Demand) -> i32 {
+        if depth >= x.options.nesting || inv >= x.options.nesting { return fail(LIMIT,gs_error::RECURSION); }
         if !gs_work::spend(meter,context,1,Poll) { return fail(meter.status); }
         let base = x.invocations[inv].states;
         let state = base + node_id; let node = plan.nodes[node_id];
@@ -1438,14 +1616,24 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
             x.states[state].row += 1;
             return fail(encode(b,p,x,state,projected.count,meter,context,Poll));
         }
-        if node.kind == gs_relational::SCAN || node.kind == gs_relational::PROVIDER {
+        if node.kind == gs_relational::JOIN_CHOICE {
+            let child = if x.options.reference { node.right } else { node.left };
+            let produced = advance(inv,child,depth + 1);
+            if produced != 0 { if produced == 1 { x.states[state].done = true; } return produced; }
+            // Both roots have the same field IDs in the same logical and
+            // physical order. Move ownership of the encoded row.
+            take_output(x,state,base + child);
+            return 0;
+        }
+        if node.kind == gs_relational::INDEX_UNION && !x.options.reference { return indexed_join(inv,node_id,depth); }
+        if node.kind == gs_relational::SCAN || node.kind == gs_relational::PROVIDER || node.kind == gs_relational::INDEX_UNION {
             // A provider occurrence owns one lazy, replayable statement-wide
             // snapshot, not one snapshot per correlated/recursive invocation.
             // PostgreSQL nodeMaterial.c uses the same prefix-store/underlying-EOF
             // split: O(source rows + visited replay rows), bounded spill storage.
-            let provider = node.kind == gs_relational::PROVIDER;
-            let source_state = if provider { x.invocations[0].states + node_id } else { state };
-            if provider && x.states[source_state].phase != 0 {
+            let replay = node.kind == gs_relational::PROVIDER && (inv != 0 || node_id != x.single_pass_provider);
+            let source_state = if replay { x.invocations[0].states + node_id } else { state };
+            if replay && x.states[source_state].phase != 0 {
                 if x.states[source_state].store.runtime == 0 { return fail(MISUSE); }
                 if x.states[state].row < gs_query_rows::count(rows,x.states[source_state].store) {
                     let saved = read(x.states[source_state].store,x.states[state].row);
@@ -1457,59 +1645,111 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 if x.states[source_state].phase == 2 { x.states[state].done = true; return 1; }
             }
             var source = plan.sources[node.spec];
-            let argument_count = if x.options.reference && source.index_id != 0 { 0 } else { source.arguments.count };
-            if x.options.reference { source.index_id = 0; }
+            let row_probe = source.row_identity >= 0 && source.index_id == 0;
+            let argument_count = if row_probe { 1 } else if x.options.reference && source.index_id != 0 { 0 } else { source.arguments.count };
+            if x.options.reference { source.index_id = 0; source.covering = false; source.index_reverse = false; }
             if x.states[source_state].phase == 0 {
                 clear_cells(x,source_state);
                 for i in argument_count {
                     let environment = if x.states[source_state].source_outer >= 0 { x.states[source_state].source_outer } else { source_state };
-                    let result = expression_cell(source_state,i,plan.ids[source.arguments.start + i],environment);
+                    var result: i32 = 0;
+                    if row_probe {
+                        let value = field(b,p,x,plan,environment,source.row_identity,meter,context,Poll);
+                        if value.status != 0 { return fail(value.status); }
+                        result = fail(put(b,p,x,source_state,i,value.value,meter,context,Poll));
+                    } else { result = expression_cell(source_state,i,plan.ids[source.arguments.start + i],environment); }
                     if result != 0 { return result; }
                 }
                 let ready = values(b,p,x,source_state,argument_count,meter,context,Poll);
                 if ready != 0 { return fail(ready); }
                 let start = x.states[source_state].cells.start;
                 var selected_node = node; selected_node.required = physical_fields(plan,node_id,x.options.reference);
+                if node.kind == gs_relational::INDEX_UNION { selected_node.kind = gs_relational::SCAN; }
+                source.reuse_leaf = !x.options.reference && node.kind == gs_relational::SCAN &&
+                    source.index_id == 0 && source.row_identity < 0;
+                if inv == 0 && x.source_filter >= 0 && plan.nodes[x.source_filter].left == node_id {
+                    source.batch_predicate = plan.nodes[x.source_filter].spec;
+                }
+                if inv == 0 && x.source_projection >= 0 {
+                    let input = plan.nodes[x.source_projection].left;
+                    if input == node_id || (input == x.source_filter && plan.nodes[input].left == node_id) {
+                        source.batch_projection = x.source_projection;
+                    }
+                }
+                // Above the fused projection only exact, schema-preserving
+                // LIMIT/OFFSET nodes can forward a loan without reading rows.
+                if request.batch_rows != 0 && source.batch_projection >= 0 {
+                    var output = plan.root;
+                    while output != source.batch_projection {
+                        let outer = plan.nodes[output];
+                        if outer.kind != gs_relational::LIMIT || !same_output(plan.nodes[outer.left].required,outer.required) { break; }
+                        output = outer.left;
+                    }
+                    if meter.status != 0 { return fail(meter.status); }
+                    source.batch_output = output == source.batch_projection;
+                }
                 let opened = Open(context,x.identity,node_id,selected_node,source,x.values[start..start + argument_count],meter,Poll);
                 if opened.diagnostic.status != 0 { failure = retain(failure,opened.diagnostic); return opened.diagnostic.status; }
                 if opened.cursor == 0 { return fail(MISUSE); }
                 x.states[source_state].cursor = opened.cursor; x.states[source_state].phase = 1;
-                if provider {
+                x.states[source_state].source_filtered = opened.filtered;
+                x.states[source_state].source_projected = opened.projected;
+                x.states[source_state].source_batch_output = opened.batch_output;
+                if opened.batch_output && !source.batch_output { return fail(MISUSE); }
+                if opened.projected >= 0 && (replay || opened.projected != source.batch_projection ||
+                    (source.batch_predicate >= 0 && !opened.filtered)) { return fail(MISUSE); }
+                if replay {
                     x.states[source_state].store = store(); if failure.status != 0 { return failure.status; }
                 }
             }
-            var ready = ensure_metered(b,p,x,x.states[source_state].output,4096,0,meter,context,Poll);
-            if ready != 0 { return fail(ready); }
+            let typed = x.states[source_state].source_batch_output;
+            var ready: i32 = 0;
+            if !typed {
+                ready = ensure_metered(b,p,x,x.states[source_state].output,4096,0,meter,context,Poll);
+                if ready != 0 { return fail(ready); }
+            }
             loop {
-                let view = gs_slab::view(p,b,x.states[source_state].output);
-                if view.status != 0 { return fail(view.status); }
-                let pulled = Next(context,x.identity,x.states[source_state].cursor,view.bytes,meter,Poll);
+                let output: u8[:] = if typed { p.bytes[..0] } else {
+                    let view = gs_slab::view(p,b,x.states[source_state].output);
+                    if view.status != 0 { return fail(view.status); }
+                    view.bytes
+                };
+                let pulled = Next(context,x.identity,x.states[source_state].cursor,output,meter,demand,Poll);
                 if pulled.diagnostic.status != 0 { failure = retain(failure,pulled.diagnostic); return pulled.diagnostic.status; }
                 if pulled.done {
-                    if pulled.bytes != 0 || pulled.required != 0 { return fail(MISUSE); }
+                    if pulled.bytes != 0 || pulled.required != 0 || pulled.batch.rows != 0 { return fail(MISUSE); }
                     let cursor = x.states[source_state].cursor; x.states[source_state].cursor = 0;
                     let ended = Close(context,x.identity,cursor,Diagnostic {});
                     if ended.status != 0 { failure = retain(failure,ended); return ended.status; }
-                    if provider { x.states[source_state].phase = 2; }
+                    if replay { x.states[source_state].phase = 2; }
                     x.states[state].done = true; return 1;
                 }
-                if pulled.required > view.bytes.len {
+                if typed {
+                    if pulled.bytes != 0 || pulled.required != 0 || pulled.batch.cursor != x.states[source_state].cursor ||
+                        pulled.batch.first < 0 || pulled.batch.rows < 1 || pulled.batch.rows as u64 > demand.rows { return fail(MISUSE); }
+                    terminal_batch = pulled.batch; return 0;
+                }
+                if pulled.batch.rows != 0 { return fail(MISUSE); }
+                if pulled.required > output.len {
                     if pulled.bytes != 0 { return fail(MISUSE); }
+                    let admitted = admit_row(x,pulled.required); if admitted != 0 { return fail(admitted); }
                     ready = ensure_metered(b,p,x,x.states[source_state].output,pulled.required,0,meter,context,Poll);
                     if ready != 0 { return fail(ready); }
                     continue;
                 }
-                if pulled.bytes <= 0 || pulled.bytes > view.bytes.len || pulled.required != pulled.bytes { return fail(MISUSE); }
-                let directory = gs_value::validate_directory_metered(view.bytes[..pulled.bytes],meter,context,Poll);
+                if pulled.bytes <= 0 || pulled.bytes > output.len || pulled.required != pulled.bytes { return fail(MISUSE); }
+                let directory = gs_value::validate_directory_metered(output[..pulled.bytes],meter,context,Poll);
                 if directory.status != 0 { return fail(directory.status); }
-                if directory.fields != physical_fields(plan,node_id,x.options.reference).count { return fail(MISUSE); }
+                let projected = x.states[source_state].source_projected;
+                let source_fields = physical_fields(plan,if projected < 0 { node_id } else { projected },x.options.reference);
+                if directory.fields != source_fields.count { return fail(MISUSE); }
                 for i in directory.fields {
-                    let decoded = gs_value::decode_field_metered(view.bytes[..pulled.bytes],directory,i,
-                        plan.fields[plan.ids[physical_fields(plan,node_id,x.options.reference).start + i]].descriptor,meter,context,Poll);
+                    let decoded = gs_value::decode_field_metered(output[..pulled.bytes],directory,i,
+                        plan.fields[plan.ids[source_fields.start + i]].descriptor,meter,context,Poll);
                     if decoded.status != 0 { return fail(decoded.status); }
                 }
-                x.states[source_state].output_bytes = pulled.bytes;
-                if provider {
+                publish_output(x,source_state,pulled.bytes,directory);
+                if replay {
                     ready = append_output(x.states[source_state].store,source_state,node_id); if ready != 0 { return ready; }
                     if state != source_state {
                         let saved = bytes(b,p,x,source_state); if saved.status != 0 { return fail(saved.status); }
@@ -1520,7 +1760,8 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 return 0;
             }
         }
-        if node.kind == gs_relational::FILTER || node.kind == gs_relational::PROJECT || node.kind == gs_relational::LIMIT {
+        if node.kind == gs_relational::FILTER || node.kind == gs_relational::PROJECT || node.kind == gs_relational::LIMIT ||
+            ordered_input(plan,node,x.options.reference) {
             if node.kind == gs_relational::LIMIT && x.states[state].phase == 0 {
                 let limit = plan.limits[node.spec]; x.states[state].limit = 9223372036854775807;
                 if limit.limit >= 0 {
@@ -1539,14 +1780,41 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 x.states[state].phase = 1;
             }
             loop {
-                if node.kind == gs_relational::LIMIT && x.states[state].emitted == x.states[state].limit { x.states[state].done = true; return 1; }
-                let produced = advance(inv,node.left,depth + 1);
+                var requested = demand;
+                var discard: u64 = 0;
+                if node.kind == gs_relational::LIMIT {
+                    let bound .= x.states[state];
+                    if bound.emitted == bound.limit { bound.done = true; return 1; }
+                    let remaining = bound.limit - bound.emitted;
+                    discard = bound.offset - bound.row;
+                    requested = Demand { rows: min(demand.rows,remaining) + discard,
+                        discard: min(demand.discard,remaining) + discard };
+                }
+                let produced = advance(inv,node.left,depth + 1,requested);
                 if produced != 0 { if produced == 1 { x.states[state].done = true; } return produced; }
-                if node.kind == gs_relational::LIMIT && x.states[state].row < x.states[state].offset { x.states[state].row += 1; continue; }
-                if node.kind == gs_relational::FILTER {
+                if node.kind == gs_relational::LIMIT {
+                    if terminal_batch.rows != 0 {
+                        let skipped = min(discard,terminal_batch.rows as u64);
+                        x.states[state].row += skipped;
+                        terminal_batch.first += skipped as i64;
+                        terminal_batch.rows -= skipped as i64;
+                        if terminal_batch.rows == 0 { continue; }
+                        x.states[state].emitted += terminal_batch.rows as u64;
+                        return 0;
+                    }
+                    if discard != 0 { x.states[state].row += 1; continue; }
+                }
+                if node.kind == gs_relational::FILTER && !(node_id == x.source_filter && x.states[left].source_filtered) {
                     let predicate = evaluate(node.spec,left);
                     if predicate.status != 0 { return predicate.status; }
                     if predicate.value.is_null || predicate.value.integer != 1 { continue; }
+                }
+                let pushed = x.states[left].source_projected;
+                if pushed >= 0 && (node.kind == gs_relational::FILTER || node_id == pushed) {
+                    if terminal_batch.rows == 0 { take_output(x,state,left); }
+                    x.states[state].emitted += if terminal_batch.rows == 0 { 1 } else { terminal_batch.rows as u64 };
+                    if node.kind == gs_relational::FILTER { x.states[state].source_projected = pushed; }
+                    return 0;
                 }
                 if node.kind == gs_relational::PROJECT {
                     let mapped = logical_positions(state,node_id); if mapped != 0 { return mapped; }
@@ -1555,13 +1823,32 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                     let projected = physical_fields(plan,node_id,x.options.reference);
                     for i in projected.count {
                         let logical = x.indices[x.states[state].indices.start + i];
+                        let cached = if x.options.reference || projection.index_fields.count == 0 { -1 }
+                            else { plan.ids[projection.index_fields.start + logical] };
+                        if cached >= 0 {
+                            let value = field(b,p,x,plan,left,cached,meter,context,Poll);
+                            if value.status != 0 { return fail(value.status); }
+                            let saved = put(b,p,x,state,i,value.value,meter,context,Poll);
+                            if saved != 0 { return fail(saved); }
+                            continue;
+                        }
                         let result = expression_cell(state,i,plan.ids[projection.expressions.start + logical],left);
                         if result != 0 { return result; }
                     }
                     return fail(encode(b,p,x,state,projected.count,meter,context,Poll));
                 }
-                clear_cells(x,state);
                 let projected = physical_fields(plan,node_id,x.options.reference);
+                if !x.options.reference {
+                    if !x.states[state].mapping_ready {
+                        let forward = same_output(plan.nodes[node.left].required,projected);
+                        if meter.status != 0 { return fail(meter.status); }
+                        x.states[state].forward_row = forward; x.states[state].mapping_ready = true;
+                    }
+                    if x.states[state].forward_row {
+                        take_output(x,state,left); x.states[state].emitted += 1; return 0;
+                    }
+                }
+                clear_cells(x,state);
                 for i in projected.count {
                     let value = field(b,p,x,plan,left,plan.ids[projected.start + i],meter,context,Poll);
                     if value.status != 0 { return fail(value.status); }
@@ -1703,7 +1990,7 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
     fn accept_pair(inv: i64, node_id: i64, check_keys: bool) -> gs_equivalence::Equality {
         let base = x.invocations[inv].states; let node = plan.nodes[node_id]; let state = base + node_id;
         let join = plan.joins[node.spec];
-        if check_keys {
+        if check_keys && !join.predicate_keys {
             for i in join.left_keys.count {
                 let a = field(b,p,x,plan,base + node.left,plan.ids[join.left_keys.start + i],meter,context,Poll);
                 let z = field(b,p,x,plan,base + node.right,plan.ids[join.right_keys.start + i],meter,context,Poll);
@@ -2084,8 +2371,8 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
             if hashed {
                 var buckets: i64 = 1; while buckets < count as i64 * 2 { buckets *= 2; }
                 let index = gs_query_join::open(b,hashes,x.owner,x.identity.runtime,x.identity.invocation,count as i64,buckets,
-                    x.options.hash_key0,x.options.hash_key1,gs_equivalence::GROUPING);
-                if index.status != 0 && index.status != LIMIT { return fail(index.status); }
+                    x.options.hash_key0,x.options.hash_key1,gs_equivalence::GROUPING,meter,context,Poll);
+                if index.status != 0 && !hash_fallback(index) { return hash_failure(index); }
                 hashed = index.status == 0; x.states[state].hash = index.handle;
                 if hashed {
                     let ready = ensure_metered(b,p,x,x.states[state].extremum_first,((count + 7) / 8) as i64,0,meter,context,Poll);
@@ -2530,7 +2817,7 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 loop {
                     let produced = advance(body,cte.root,depth + 1);
                     if produced > 1 { return produced; } if produced == 1 { break; }
-                    if x.ctes[cte_state].rows == x.options.recursive_rows && cte.is_recursive { return fail(LIMIT); }
+                    if x.ctes[cte_state].rows == x.options.recursive_rows && cte.is_recursive { return fail(LIMIT,gs_error::RECURSION); }
                     var saved = append_output(x.ctes[cte_state].result,source,cte.root); if saved != 0 { return saved; }
                     if cte.is_recursive { saved = append_output(x.ctes[cte_state].frontier,source,cte.root); if saved != 0 { return saved; } }
                     x.ctes[cte_state].rows += 1;
@@ -2545,7 +2832,7 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                         let removed = drop(x.ctes[cte_state].frontier); if removed != 0 { return removed; }
                         x.ctes[cte_state].phase = 2; break;
                     }
-                    if x.ctes[cte_state].iterations == x.options.recursive_iterations { return fail(LIMIT); }
+                    if x.ctes[cte_state].iterations == x.options.recursive_iterations { return fail(LIMIT,gs_error::RECURSION); }
                     x.ctes[cte_state].iterations += 1;
                     let ready = invocation(b,accounting,x,plan,child_inv,x.invocations[defining].outer,cte.recursive_root,meter,context,Poll); if ready != 0 { return fail(ready); }
                     x.ctes[cte_state].next = store(); if failure.status != 0 { return failure.status; }
@@ -2556,7 +2843,7 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 loop {
                     let produced = advance(child_inv,cte.recursive_root,depth + 1);
                     if produced > 1 { return produced; } if produced == 1 { break; }
-                    if x.ctes[cte_state].rows == x.options.recursive_rows { return fail(LIMIT); }
+                    if x.ctes[cte_state].rows == x.options.recursive_rows { return fail(LIMIT,gs_error::RECURSION); }
                     var ready = append_output(x.ctes[cte_state].result,recursive_state,cte.recursive_root); if ready != 0 { return ready; }
                     ready = append_output(x.ctes[cte_state].next,recursive_state,cte.recursive_root); if ready != 0 { return ready; }
                     x.ctes[cte_state].rows += 1;
@@ -2696,8 +2983,9 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
             if use_hash {
                 var buckets: i64 = 1; while buckets < count as i64 * 2 { buckets *= 2; }
                 let index = gs_query_join::open(b,hashes,x.owner,x.identity.runtime,x.identity.invocation,count as i64,buckets,
-                    x.options.hash_key0,x.options.hash_key1,if join.null_safe { gs_equivalence::GROUPING } else { gs_equivalence::PREDICATE });
-                if index.status != 0 && index.status != LIMIT { return fail(index.status); } use_hash = index.status == 0;
+                    x.options.hash_key0,x.options.hash_key1,if join.null_safe { gs_equivalence::GROUPING } else { gs_equivalence::PREDICATE },
+                    meter,context,Poll);
+                if index.status != 0 && !hash_fallback(index) { return hash_failure(index); } use_hash = index.status == 0;
                 x.states[state].hash = index.handle;
                 if use_hash {
                     for i in count {
@@ -2770,10 +3058,14 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
         x.states[state].phase = 4; x.states[state].row = 0; return 0;
     }
     fn indexed_join(inv: i64, node_id: i64, depth: i64) -> i32 {
-        let node = plan.nodes[node_id]; let join = plan.joins[node.spec]; let base = x.invocations[inv].states;
+        let node = plan.nodes[node_id]; let union = node.kind == gs_relational::INDEX_UNION;
+        let join = if union { gs_relational::Join {} } else { plan.joins[node.spec] };
+        let base = x.invocations[inv].states;
         let state = base + node_id; let left = base + node.left; let right = base + node.right;
         if (join.kind != gs_relational::INNER && join.kind != gs_relational::LEFT) ||
-           plan.nodes[node.right].kind != gs_relational::SCAN || plan.sources[plan.nodes[node.right].spec].index_id == 0 { return fail(MISUSE); }
+           plan.nodes[node.right].kind != gs_relational::SCAN { return fail(MISUSE); }
+        let inner = plan.sources[plan.nodes[node.right].spec];
+        if (!union && inner.index_id == 0) || (union && (inner.index_id != 0 || inner.row_identity < 0)) { return fail(MISUSE); }
         loop {
             if x.states[state].phase == 0 || x.states[state].phase == 50 {
                 let produced = advance(inv,node.left,depth + 1); if produced > 1 { return produced; }
@@ -2789,6 +3081,13 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 x.states[state].phase = 50;
                 if !x.states[state].matched && join.kind == gs_relational::LEFT { return join_row(inv,node_id,false,true); }
                 continue;
+            }
+            if union {
+                // The lookup has one row and its schema is already exactly
+                // what the union needs. Transfer the output slab, not its bytes.
+                take_output(x,state,right);
+                x.states[state].phase = 50;
+                return 0;
             }
             let accepted = accept_pair(inv,node_id,true); if accepted.status != 0 { return accepted.status; }
             if accepted.truth != gs_equivalence::TRUE { continue; } x.states[state].matched = true; return 0;
@@ -2960,8 +3259,8 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                     var buckets: i64 = 1; while buckets < build_count as i64 * 2 { buckets *= 2; }
                     let index = gs_query_join::open(b,hashes,x.owner,x.identity.runtime,x.identity.invocation,
                         build_count as i64,buckets,x.options.hash_key0,x.options.hash_key1,
-                        if join.null_safe { gs_equivalence::GROUPING } else { gs_equivalence::PREDICATE });
-                    if index.status != 0 && index.status != LIMIT { return fail(index.status); }
+                        if join.null_safe { gs_equivalence::GROUPING } else { gs_equivalence::PREDICATE },meter,context,Poll);
+                    if index.status != 0 && !hash_fallback(index) { return hash_failure(index); }
                     x.states[state].hash = index.handle;
                     if index.status == 0 {
                         let left_count = schema_types(state,0,node.left); let count = schema_types(state,left_count,node.right);
@@ -3079,8 +3378,12 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
         if value.status == 0 { return OperationResult { value_register: x.evals[0].result_register }; }
         status = fail(value.status);
     }
-    if status == 0 { status = if x.options.reference { advance(0,plan.root,0) } else { drive(0,plan.root) }; }
     if status == 0 {
+        let rows_requested = if request.batch_rows == 0 { gs_query_rows::MAX_ROWS } else { request.batch_rows };
+        status = if x.options.reference { advance(0,plan.root,0) } else { drive(0,plan.root,Demand { rows: rows_requested }) };
+    }
+    if status == 0 {
+        if terminal_batch.rows != 0 { return OperationResult { row: Row { batch: terminal_batch } }; }
         let row = bytes(b,p,x,plan.root);
         if row.status == 0 { return OperationResult { row: Row { bytes: row.bytes } }; }
         fail(row.status);
@@ -3158,6 +3461,9 @@ fn bind_runtime(p: Pool&, owner: gs_memory::Handle, slot: i64) -> Runtime {
         executing: record.control.executing,
         request_invocation: record.control.request_invocation,
         request_node: record.control.request_node,
+        single_pass_provider: record.control.single_pass_provider,
+        source_filter: record.control.source_filter,
+        source_projection: record.control.source_projection,
         frames: p.frames_index.entries[0].values[..],
         frames_vector: gs_vector_pool::vector(gs_vector_pool::lane(p.frames_storage,p.frames_index,p.frames_registry),owner,record.regions[0]),
         states: p.states_index.entries[0].values[..],
@@ -3268,7 +3574,7 @@ fn allocate_runtime(p: Pool&, a: Accounting&, b: gs_memory::Broker&, owner: gs_m
     if !p.ready || p.closed || p.broker != b.identity || a.identity != p.identity || a.retired || gs_memory::connection_index(b,owner) < 0 {
         return RuntimeAllocation { status: MISUSE };
     }
-    if p.next_generation == 18446744073709551615 { return RuntimeAllocation { status: LIMIT }; }
+    if p.next_generation == gs_temporary::EXTERNAL_INVOCATION_BASE { return RuntimeAllocation { status: LIMIT }; }
     var slot = p.free_runtime;
     let physical = gs_memory::retained_owner(b,owner);
     let generation = p.next_generation;

@@ -68,6 +68,18 @@ static int32_t posix_reject_open(gs_native_handle *out, int fd, int saved,
     return status;
 }
 
+void gs_native_build_capabilities(gs_native_capabilities *out)
+{
+    *out = (gs_native_capabilities){
+        .abi_revision = GS_NATIVE_ABI_REVISION, .platform = GS_POSIX_PLATFORM,
+        .implemented_primitives = GS_NATIVE_CAP_RELATIVE_OPEN | GS_NATIVE_CAP_POSITIONED_IO |
+            GS_NATIVE_CAP_FILE_SYNC | GS_NATIVE_CAP_DIRECTORY_SYNC | GS_NATIVE_CAP_NOREPLACE |
+            GS_NATIVE_CAP_REPLACE | GS_NATIVE_CAP_LOCKS | GS_NATIVE_CAP_RANDOM |
+            GS_POSIX_STRONG_FLUSH_CAP
+    };
+    /* No qualified filesystem/power-loss claim follows from primitive presence. */
+}
+
 int32_t gs_native_get_capabilities(gs_native_capabilities *out, gs_native_error *error)
 {
     int32_t status = gs_native_owner_check(error);
@@ -75,14 +87,7 @@ int32_t gs_native_get_capabilities(gs_native_capabilities *out, gs_native_error 
         return status;
     if (out == NULL)
         return gs_native_result(error, GS_NATIVE_INVALID, 0);
-    memset(out, 0, sizeof(*out));
-    out->abi_revision = GS_NATIVE_ABI_REVISION;
-    out->platform = GS_POSIX_PLATFORM;
-    out->implemented_primitives = GS_NATIVE_CAP_RELATIVE_OPEN | GS_NATIVE_CAP_POSITIONED_IO |
-        GS_NATIVE_CAP_FILE_SYNC | GS_NATIVE_CAP_DIRECTORY_SYNC | GS_NATIVE_CAP_NOREPLACE |
-        GS_NATIVE_CAP_REPLACE | GS_NATIVE_CAP_LOCKS | GS_NATIVE_CAP_RANDOM |
-        GS_POSIX_STRONG_FLUSH_CAP;
-    /* No qualified filesystem/power-loss claim follows from primitive presence. */
+    gs_native_build_capabilities(out);
     return gs_native_result(error, GS_NATIVE_OK, 0);
 }
 

@@ -84,6 +84,15 @@ fn roundtrip(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, p: gs_slab::P
     assert(gs_spool::seek(b,p,r,s,ROWS as u64,meter,context,io,gs_work::uninterrupted).status == gs_temporary::MISUSE);
     assert(gs_spool::rewind(s) == 0);
     check_row(gs_spool::next(b,p,r,s,meter,context,io,gs_work::uninterrupted),0,meter,context);
+    // The first two rows share a checked data block and index page. Neither
+    // seek can perform native I/O once both blocks are warm.
+    check_row(gs_spool::seek(b,p,r,s,0,meter,context,io,gs_work::uninterrupted),0,meter,context);
+    var no_io = gs_native::IOBudget { calls_left: 0 };
+    check_row(gs_spool::seek(b,p,r,s,1,meter,context,no_io,gs_work::uninterrupted),1,meter,context);
+    check_row(gs_spool::seek(b,p,r,s,0,meter,context,no_io,gs_work::uninterrupted),0,meter,context);
+    assert(gs_spool::rewind(s) == 0);
+    let cold = gs_spool::seek(b,p,r,s,0,meter,context,no_io,gs_work::uninterrupted);
+    assert(cold.status == gs_temporary::LIMIT && cold.native_status == gs_native::EXHAUSTED);
 }
 
 fn corruptions(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, p: gs_slab::Pool&, r: gs_temporary::Run&,
@@ -132,6 +141,7 @@ fn corruptions(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, p: gs_slab:
             }
             assert(gs_spool::next(b,p,r,s,meter,context,io,gs_work::uninterrupted).status == gs_temporary::CORRUPT);
         } else {
+            check_row(gs_spool::seek(b,p,r,s,0,meter,context,io,gs_work::uninterrupted),0,meter,context);
             let index = r.files[s.index_file.index].handle;
             assert(gs_native::read_all(index,bytes,0,io).bytes == gs_spill_format::INDEX_BYTES as u64);
             if scenario == 9 {
@@ -139,6 +149,7 @@ fn corruptions(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, p: gs_slab:
                 assert(gs_spill_format::seal_metered(bytes[..96],bytes[96..],meter,context,gs_work::uninterrupted) == 0);
             } else { bytes[72] ^= 1; }
             assert(gs_native::write_all(index,bytes,0,io).status == 0);
+            assert(gs_spool::rewind(s) == 0);
             assert(gs_spool::seek(b,p,r,s,0,meter,context,io,gs_work::uninterrupted).status == gs_temporary::CORRUPT);
         }
         // Even corrupted or physically shortened owned files release the full
@@ -251,6 +262,20 @@ fn cancellation(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, p: gs_slab
     assert(failed.status == gs_work::CANCELLED && failed.native_status == gs_native::INTERRUPTED);
     assert(output.failed && r.files[output.data_file.index].poisoned && q.used == pending + attempted);
     assert(gs_spool::close(b,t,p,r,q,output).status == 0 && q.used == before + gs_temporary::ENTRY_BYTES as u64);
+    // The trusted row copy can consume one full work chunk and then fail.
+    // Its partial bytes must not count as a row or a native write.
+    let previous = q.used;
+    make(b,t,p,r,q,output,false,meter,context,io);
+    let payload: u8[2050] = ['x';2050];
+    let decoded = [gs_value::Value { descriptor: gs_value::Type { tag: gs_value::TEXT, collation: 1 },
+        is_null: false, bytes: payload }];
+    var encoded: u8[4096] = [0;4096]; let size = gs_value::row_size(decoded);
+    assert(size.status == 0 && gs_value::encode_row(decoded,encoded[..size.bytes]) == 0);
+    var limited = gs_work::Meter { remaining: 1024 };
+    let refused = gs_spool::append_owned_row(b,p,r,q,output,encoded[..size.bytes],limited,context,io,gs_work::uninterrupted);
+    assert(refused.status == gs_work::LIMIT && limited.remaining == 0 && output.failed && output.rows == 0 &&
+        output.data_rows == 0 && r.files[output.data_file.index].bytes == 0 && limited.physical.spill_bytes_written == 0);
+    assert(gs_spool::close(b,t,p,r,q,output).status == 0 && q.used == previous + gs_temporary::ENTRY_BYTES as u64);
     assert(gs_native::cancel_reset(token,generation,error) == 0);
     check_row(gs_spool::seek(b,p,r,s,257,meter,context,io,gs_work::uninterrupted),257,meter,context);
     assert(gs_native_budget::cancel_destroy(b,t,token).status == 0);

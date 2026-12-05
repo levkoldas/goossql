@@ -6,29 +6,32 @@ namespace gs_query_sort;
 // grow. Binary-tier and host fan-in bounds cap the live run set; the selection heap
 // is persistent, so LIMIT consumers never materialize an unconsumed suffix.
 // memory_bytes bounds the run arena plus its row-view directory; one oversize
-// row may enlarge the arena to hard_row_bytes. Entry records, schema metadata,
-// lazy decoder scratch and bounded merge heads additionally use broker admission.
+// row may enlarge the arena to hard_row_bytes. Entry records, schema metadata
+// and bounded merge heads additionally use broker admission.
 // Cursor is a flat multi-sort pool: never nest it in an executor node. Handles
 // own no input rows; close every returned live handle before Run/Quota cleanup.
-// max_fan_in is an additional host bound; the shared Quota's descriptor credits
-// govern admission. Preserve an output pair and row-store merge-scratch pair
-// before accepting another independent disk run. Under tighter credits, merge
-// the sorted in-memory batch directly with an old run instead. Other operators
-// and row-store segment compaction share this quota; minimum-workspace LIMIT
-// remains an error, never a fallback that consumes the reserved output credits.
+// Each sequential run takes one descriptor. Preserve one for merge output
+// before admitting another independent run.
 const ENTRY_CHARGE: u64 = 8192;
 const ROW_CHARGE: u64 = 40;
 const TYPE_CHARGE: u64 = 8;
 const KEY_CHARGE: u64 = 24;
-const VALUE_CHARGE: u64 = 64;
-const MERGE_DESCRIPTORS: u64 = 4;
-const RUN_ADMISSION_DESCRIPTORS: u64 = MERGE_DESCRIPTORS + 2;
+const MERGE_DESCRIPTORS: u64 = 1;
+const RUN_ADMISSION_DESCRIPTORS: u64 = MERGE_DESCRIPTORS + 1;
 struct Handle { runtime: u64 = 0, invocation: u64 = 0, index: i64 = -1, generation: u64 = 0 }
 struct Result { diagnostic: gs_temporary::Result = gs_temporary::Result {}, handle: Handle = Handle {} }
 struct Options {
     memory_bytes: i64 = 262144, hard_row_bytes: i64 = gs_value::MAX_ROW_BYTES,
     temp_parent: u64 = 0, limit: u64 = gs_query_rows::MAX_ROWS, offset: u64 = 0, top_k: bool = false,
     max_fan_in: i64 = 16
+}
+// An invocation's borrowed pools and budget. The caller owns the run and
+// preserves its numeric input/sort handles across failed cleanup.
+struct Workspace {
+    slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&, run: gs_temporary::Run&,
+    quota: gs_temporary::Quota&, rows: gs_query_rows::Pool&, sorter: Cursor&,
+    io: gs_native::IOBudget&, owner: gs_memory::Handle, runtime: u64, invocation: u64,
+    options: Options = Options {}
 }
 struct Entry {
     active: bool = false, ready: bool = false, generation: u64 = 1, invocation: u64 = 0,
@@ -37,10 +40,10 @@ struct Entry {
     metadata_live: bool = false, directory_live: bool = false,
     payload: gs_slab::Handle = gs_slab::Handle {}, options: Options = Options {},
     fields: i64 = 0, key_count: i64 = 0, sequence_column: i64 = 0,
+    max_row_bytes: i64 = 0,
     type_start: i64 = 0, type_capacity: i64 = 0, key_start: i64 = 0, key_capacity: i64 = 0,
-    value_capacity: i64 = 0, values_live: bool = false,
     runs: gs_query_rows::Handle[64] = [gs_query_rows::Handle {};64],
-    sizes: u64[64] = [0;64], positions: u64[64] = [0;64], run_count: i64 = 0,
+    sizes: u64[64] = [0;64], run_count: i64 = 0,
     heap: gs_query_order::Head[64] = [gs_query_order::Head {};64], heads: i64 = 0,
     pending_run: i64 = -1, output: gs_query_rows::Handle = gs_query_rows::Handle {},
     cursor: i64 = 0, skipped: u64 = 0, emitted: u64 = 0, top_k: bool = false, k: i64 = 0,
@@ -66,22 +69,6 @@ fn ordering(c: const Cursor&, e: const Entry&) -> const gs_query_order::Key[:] {
 fn metadata_bytes(e: const Entry&) -> u64 {
     return ENTRY_CHARGE + e.type_capacity as u64 * TYPE_CHARGE + e.key_capacity as u64 * KEY_CHARGE;
 }
-fn ensure_values<C,Poll>(b: gs_memory::Broker&, e: Entry&, meter: gs_work::Meter&, context: C&) -> i32 {
-    // Decoder values are lexical scratch: borrowed row payloads must never
-    // escape into Cursor. Retain page-sized credit across calls and reuse.
-    let needed = ((e.fields + 63) / 64) * 64;
-    while e.value_capacity < needed {
-        let chunk = if needed - e.value_capacity > 1024 { 1024 } else { needed - e.value_capacity };
-        if !gs_work::spend(meter,context,chunk as u64,Poll) { return meter.status; }
-        let bytes = chunk as u64 * VALUE_CHARGE;
-        let admitted = gs_memory::reserve(b,e.owner,gs_memory::QUERY,bytes,bytes);
-        if admitted.status != 0 { return admitted.status; }
-        var reservation = admitted.handle;
-        let committed = gs_memory::commit(b,reservation); if committed != 0 { return committed; }
-        e.value_capacity += chunk; e.values_live = true;
-    }
-    return 0;
-}
 // TopK owns fixed-width payload slots. Heap permutations move the slot offset
 // alongside its row view, allowing replacements without allocation or copying
 // any retained winner other than the replaced root.
@@ -104,73 +91,49 @@ fn top_sift<C,Poll>(c: Cursor&, e: const Entry&, root: i64, meter: gs_work::Mete
     }
     return 0;
 }
-fn sequence<C,Poll>(c: const Cursor&, e: const Entry&, bytes: const u8[:], meter: gs_work::Meter&, context: C&) -> gs_query_order::Next {
-    let directory = gs_query_order::directory(bytes,schema(c,e),meter,context,Poll);
+fn checked_row<C,Poll>(c: const Cursor&, e: const Entry&, bytes: const u8[:], external: bool,
+    meter: gs_work::Meter&, context: C&) -> gs_query_order::Next {
+    let types = schema(c,e);
+    let directory = gs_query_order::directory(bytes,types,meter,context,Poll);
     if directory.status != 0 { return gs_query_order::Next { status: directory.status }; }
-    let value = gs_value::decode_field_metered(bytes,directory,e.sequence_column,c.types[e.type_start + e.sequence_column],meter,context,Poll);
-    if value.status != 0 { return gs_query_order::Next { status: value.status }; }
-    if value.value.is_null || value.value.integer < 0 { return gs_query_order::Next { status: gs_temporary::CORRUPT }; }
-    return gs_query_order::Next { row: gs_query_order::Row { bytes: bytes, sequence: value.value.integer as u64 } };
-}
-fn append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&,
-                  run: gs_temporary::Run&, quota: gs_temporary::Quota&, pool: gs_query_rows::Pool&, c: Cursor&, e: Entry&,
-                  output: gs_query_rows::Handle, bytes: const u8[:], meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> i32 {
-    let directory = gs_query_order::directory(bytes,schema(c,e),meter,context,Poll);
-    if directory.status != 0 { return directory.status; }
-    let ready = ensure_values(b,e,meter,context,Poll); if ready != 0 { return ready; }
-    var values: gs_value::Value[>..] = [];
-    for field in e.fields {
-        let value = gs_value::decode_field_metered(bytes,directory,field,c.types[e.type_start + field],meter,context,Poll);
-        if value.status != 0 { return value.status; }
-        values.push(gs_value::Value { descriptor: value.value.descriptor,
-            is_null: value.value.is_null, integer: value.value.integer, real: value.value.real, bytes: value.value.bytes });
+    let sequence = gs_value::decode_field_metered(bytes,directory,e.sequence_column,types[e.sequence_column],meter,context,Poll);
+    if sequence.status != 0 { return gs_query_order::Next { status: sequence.status }; }
+    if sequence.value.is_null || sequence.value.integer < 0 { return gs_query_order::Next { status: gs_temporary::CORRUPT }; }
+    if external {
+        for field in types.len {
+            if field == e.sequence_column { continue; }
+            let checked = gs_value::decode_field_metered(bytes,directory,field,types[field],meter,context,Poll);
+            if checked.status != 0 { return gs_query_order::Next { status: checked.status }; }
+        }
     }
-    return remember(e,gs_query_rows::append(b,slab,tracker,run,quota,pool,output,values,e.options.temp_parent,meter,context,io,Poll));
+    return gs_query_order::Next { row: gs_query_order::Row { bytes: bytes, sequence: sequence.value.integer as u64 } };
 }
-fn disk<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&,
-                run: gs_temporary::Run&, quota: gs_temporary::Quota&, pool: gs_query_rows::Pool&, e: Entry&,
-                h: gs_query_rows::Handle, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> i32 {
-    let ready = gs_query_rows::ensure_run(b,tracker,run,quota,e.owner,e.options.temp_parent,meter,context,io,Poll);
-    if ready.status != 0 { return remember(e,ready); }
-    let spilled = gs_query_rows::spill_memory(b,slab,tracker,run,quota,pool,h.index,meter,context,io,Poll);
-    if spilled.status != 0 { return remember(e,spilled); }
-    return remember(e,gs_query_rows::seal(b,slab,tracker,run,quota,pool,h,meter,context,io,Poll));
-}
-fn open_run(b: gs_memory::Broker&, pool: gs_query_rows::Pool&, c: const Cursor&, e: Entry&) -> i32 {
-    let opened = gs_query_rows::open(b,pool,e.owner,c.runtime,e.invocation,4096,e.options.hard_row_bytes);
-    if opened.status != 0 { return opened.status; }
-    e.output = opened.handle; return 0;
+fn run_buffer(memory_bytes: i64) -> i64 { return max(gs_spool::MIN_BUFFER,min(gs_spool::DEFAULT_BUFFER,memory_bytes / 8)); }
+fn open_run<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&,
+    run: gs_temporary::Run&, quota: gs_temporary::Quota&, pool: gs_query_rows::Pool&, c: const Cursor&, e: Entry&,
+    meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> i32 {
+    return remember(e,gs_query_rows::open_run(b,slab,tracker,run,quota,pool,e.output,e.owner,c.runtime,e.invocation,
+        e.options.hard_row_bytes,run_buffer(e.options.memory_bytes),e.options.temp_parent,meter,context,io,Poll));
 }
 fn read_run<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, run: gs_temporary::Run&,
                     pool: gs_query_rows::Pool&, c: const Cursor&, e: Entry&, number: i64, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_query_order::Next {
-    let row = gs_query_rows::read(b,slab,run,pool,e.runs[number],e.positions[number],meter,context,io,Poll);
+    let row = gs_query_rows::next_run(b,slab,run,pool,e.runs[number],meter,context,io,Poll);
     if row.status != 0 {
         e.diagnostic = gs_temporary::Result { status: row.status, native_status: row.native_status, error: row.error };
         return gs_query_order::Next { status: row.status };
     }
     if row.end { return gs_query_order::Next { end: true }; }
-    e.positions[number] += 1;
-    return sequence(c,e,row.bytes,meter,context,Poll);
+    return checked_row(c,e,row.bytes,true,meter,context,Poll);
 }
-// Reading a run retains its seek index and data block. Include slab rounding,
-// both generations during data-buffer growth, and selection-head metadata.
-// A single cursor is the irreducible streaming baseline when the requested run
-// workspace is smaller than the row-store's minimum I/O buffers.
-fn memory_fan_in(pool: const gs_query_rows::Pool&, e: const Entry&) -> i64 {
-    var data_bytes = gs_spool::MIN_BUFFER;
-    for number in e.run_count {
-        let store = e.runs[number].index;
-        let segment = pool.stores[store].first_spool;
-        if segment >= 0 && pool.spools[segment].spool.soft_buffer > data_bytes {
-            data_bytes = pool.spools[segment].spool.soft_buffer;
-        }
-        let row_bytes = gs_query_rows::max_row_bytes(pool,e.runs[number]) + 100;
-        if row_bytes > data_bytes { data_bytes = row_bytes; }
-    }
-    let data_capacity = gs_slab::class_capacity(gs_slab::size_class(data_bytes)) as u64;
-    let index_capacity = gs_slab::class_capacity(gs_slab::size_class(gs_spill_format::INDEX_BYTES)) as u64;
-    let head_bytes = data_capacity * 2 + index_capacity + gs_slab::SLOT_CHARGE * 3 + 64;
-    let directory_bytes = e.capacity as u64 * ROW_CHARGE + e.value_capacity as u64 * VALUE_CHARGE;
+// Include slab rounding, simultaneous old and new buffers during growth,
+// and the merge head. A very small grant may only stream one final run.
+fn memory_fan_in(e: const Entry&) -> i64 {
+    let buffer = run_buffer(e.options.memory_bytes);
+    let needed = e.max_row_bytes + 100;
+    let data = gs_slab::class_capacity(gs_slab::size_class(max(buffer,needed))) as u64;
+    let growth = if needed > buffer { gs_slab::class_capacity(gs_slab::size_class(buffer)) as u64 + gs_slab::SLOT_CHARGE } else { 0 as u64 };
+    let head_bytes = data + growth + gs_slab::SLOT_CHARGE + 64;
+    let directory_bytes = e.capacity as u64 * ROW_CHARGE;
     let budget = if directory_bytes < e.options.memory_bytes as u64 { e.options.memory_bytes as u64 - directory_bytes } else { 0 };
     let count = budget / head_bytes;
     return if count < 1 { 1 } else if count > e.options.max_fan_in as u64 { e.options.max_fan_in } else { count as i64 };
@@ -180,13 +143,13 @@ fn compact<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_nati
                    meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> i32 {
     let disk_inputs = if memory_input { 1 } else { 2 };
     if e.run_count < disk_inputs { return gs_temporary::MISUSE; }
-    if gs_temporary::descriptors_available(quota) < MERGE_DESCRIPTORS { return gs_temporary::LIMIT; }
+    if gs_temporary::descriptors_available(quota) < MERGE_DESCRIPTORS {
+        return remember(e,gs_temporary::Result { status: gs_temporary::LIMIT, subcode: gs_error::TEMP_DESCRIPTORS });
+    }
     let first = e.run_count - disk_inputs;
     let added = if memory_input { e.count as u64 } else { e.sizes[first + 1] };
     var memory_cursor: i64 = 0;
-    let opened = open_run(b,pool,c,e); if opened != 0 { return opened; }
-    e.positions[first] = 0;
-    if !memory_input { e.positions[first + 1] = 0; }
+    let opened = open_run(b,slab,tracker,run,quota,pool,c,e,meter,context,io,Poll); if opened != 0 { return opened; }
     fn read<CC,PP>(entry: Entry&, number: i64, m: gs_work::Meter&, ctx: CC&) -> gs_query_order::Next {
         if memory_input && number == 1 {
             if !gs_work::spend(m,ctx,1,PP) { return gs_query_order::Next { status: m.status }; }
@@ -197,19 +160,19 @@ fn compact<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_nati
         return read_run(b,slab,run,pool,c,entry,first + number,m,ctx,io,PP);
     }
     fn emit<CC,PP>(output: gs_query_rows::Handle&, row: gs_query_order::Row, m: gs_work::Meter&, ctx: CC&) -> i32 {
-        return append(b,slab,tracker,run,quota,pool,c,e,output,row.bytes,m,ctx,io,PP);
+        return remember(e,gs_query_rows::append_run(b,slab,run,quota,pool,output,row.bytes,m,ctx,io,PP));
     }
     var heap: gs_query_order::Head[2] = [gs_query_order::Head {};2];
     let merged = gs_query_order::merge(e,e.output,2,heap,schema(c,e),ordering(c,e),meter,context,read,emit,Poll);
     if merged != 0 { return merged; }
-    let sealed = disk(b,slab,tracker,run,quota,pool,e,e.output,meter,context,io,Poll); if sealed != 0 { return sealed; }
+    let sealed = remember(e,gs_query_rows::seal_run(b,slab,run,quota,pool,e.output,meter,context,io,Poll)); if sealed != 0 { return sealed; }
     gs_work::count(meter.physical.sort_runs);
     for number in first..first + disk_inputs {
         let closed = gs_query_rows::close(b,slab,tracker,run,quota,pool,e.runs[number],meter,context,io,Poll);
         if closed.status != 0 { return remember(e,closed); }
     }
     e.runs[first] = e.output; e.output = gs_query_rows::Handle {};
-    e.sizes[first] += added; e.positions[first] = 0;
+    e.sizes[first] += added;
     if memory_input { e.count = 0; e.used = 0; }
     else { e.run_count -= 1; }
     return 0;
@@ -217,6 +180,8 @@ fn compact<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_nati
 fn flush<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&,
                  run: gs_temporary::Run&, quota: gs_temporary::Quota&, pool: gs_query_rows::Pool&, c: Cursor&, e: Entry&,
                  meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> i32 {
+    let admitted = gs_query_rows::spill_admission(run,quota,e.owner,e.options.temp_parent,true);
+    if admitted.status != 0 { return remember(e,admitted); }
     let sorted = gs_query_order::sort(c.rows[e.start..e.start + e.count],schema(c,e),ordering(c,e),meter,context,Poll);
     if sorted != 0 { return sorted; }
     let overhead = if run.active { 0 as u64 } else { gs_temporary::RUN_DESCRIPTORS };
@@ -228,17 +193,17 @@ fn flush<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native
         if e.run_count == 1 && gs_temporary::descriptors_available(quota) >= MERGE_DESCRIPTORS {
             return compact(b,slab,tracker,run,quota,pool,c,e,true,meter,context,io,Poll);
         }
-        return gs_temporary::LIMIT;
+        return remember(e,gs_temporary::Result { status: gs_temporary::LIMIT, subcode: gs_error::TEMP_DESCRIPTORS });
     }
-    let opened = open_run(b,pool,c,e); if opened != 0 { return opened; }
+    let opened = open_run(b,slab,tracker,run,quota,pool,c,e,meter,context,io,Poll); if opened != 0 { return opened; }
     for number in e.count {
-        let status = append(b,slab,tracker,run,quota,pool,c,e,e.output,c.rows[e.start + number].bytes,meter,context,io,Poll);
+        let status = remember(e,gs_query_rows::append_run(b,slab,run,quota,pool,e.output,c.rows[e.start + number].bytes,meter,context,io,Poll));
         if status != 0 { return status; }
     }
-    let sealed = disk(b,slab,tracker,run,quota,pool,e,e.output,meter,context,io,Poll); if sealed != 0 { return sealed; }
+    let sealed = remember(e,gs_query_rows::seal_run(b,slab,run,quota,pool,e.output,meter,context,io,Poll)); if sealed != 0 { return sealed; }
     if e.run_count >= 64 { return gs_temporary::LIMIT; }
     e.runs[e.run_count] = e.output; e.output = gs_query_rows::Handle {};
-    e.sizes[e.run_count] = e.count as u64; e.positions[e.run_count] = 0; e.run_count += 1;
+    e.sizes[e.run_count] = e.count as u64; e.run_count += 1;
     gs_work::count(meter.physical.sort_runs);
     e.count = 0; e.used = 0;
     while e.run_count > 1 && (e.run_count >= e.options.max_fan_in ||
@@ -271,11 +236,6 @@ fn close<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native
         let status = gs_memory::release_live(b,e.owner,gs_memory::QUERY,e.capacity as u64 * ROW_CHARGE);
         if status != 0 { return gs_temporary::Result { status: status }; }
         e.directory_live = false;
-    }
-    if e.values_live {
-        let status = gs_memory::release_live(b,e.owner,gs_memory::QUERY,e.value_capacity as u64 * VALUE_CHARGE);
-        if status != 0 { return gs_temporary::Result { status: status }; }
-        e.values_live = false;
     }
     if e.metadata_live {
         let status = gs_memory::release_live(b,e.owner,gs_memory::METADATA,metadata_bytes(e));
@@ -312,7 +272,9 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
     var capacity = options.memory_bytes / 80;
     if count < capacity as u64 { capacity = count as i64; }
     if capacity < 1 { capacity = 1; }
-    var payload_bytes = options.memory_bytes / 2;
+    // Input is materialized already. Its exact canonical byte count bounds
+    // a packed run; the configured run budget is a ceiling, not a reserve.
+    var payload_bytes = min((options.memory_bytes / 2) as u64,gs_query_rows::encoded_bytes(pool,input)) as i64;
     var top = false; var k: i64 = 0;
     if options.top_k {
         let wanted = options.limit + options.offset;
@@ -334,23 +296,20 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
         let old .= c.entries[candidate];
         if !old.active && old.generation < gs_memory::MAX_GENERATION && old.capacity >= capacity &&
            old.type_capacity >= types.len && old.key_capacity >= keys.len &&
-           (old.value_capacity == 0 || old.value_capacity >= types.len) &&
            gs_memory::same_retained(old.charge_owner,gs_memory::retained_owner(b,owner)) { i = candidate; break; }
     }
     var start = c.rows.len; var generation: u64 = 1;
     var type_start = c.types.len; var type_capacity: i64 = 0;
     var key_start = c.keys.len; var key_capacity: i64 = 0;
-    var value_capacity: i64 = 0;
     let growing = i < 0;
     if i >= 0 {
         let old .= c.entries[i];
         start = old.start; capacity = old.capacity; generation = old.generation + 1;
         type_start = old.type_start; type_capacity = old.type_capacity;
         key_start = old.key_start; key_capacity = old.key_capacity;
-        value_capacity = old.value_capacity;
         let admitted = gs_memory::reuse_live(b,owner,gs_memory::METADATA,metadata_bytes(old));
         if admitted != 0 { return Result { diagnostic: gs_temporary::Result { status: admitted } }; }
-        let workspace = gs_memory::reuse_live(b,owner,gs_memory::QUERY,capacity as u64 * ROW_CHARGE + value_capacity as u64 * VALUE_CHARGE);
+        let workspace = gs_memory::reuse_live(b,owner,gs_memory::QUERY,capacity as u64 * ROW_CHARGE);
         if workspace != 0 {
             let released = gs_memory::release_live(b,owner,gs_memory::METADATA,metadata_bytes(old));
             return Result { diagnostic: gs_temporary::Result { status: workspace, secondary: released } };
@@ -369,10 +328,9 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
     c.runtime = runtime; c.broker = b.identity;
     c.entries[i] = Entry { active: true, generation: generation, invocation: invocation, owner: owner,
         charge_owner: gs_memory::retained_owner(b,owner), start: start, capacity: if growing { 0 } else { capacity },
-        metadata_live: true, directory_live: !growing, values_live: value_capacity > 0,
-        type_start: type_start, type_capacity: type_capacity, key_start: key_start, key_capacity: key_capacity,
-        value_capacity: value_capacity,
-        options: options, fields: types.len, key_count: keys.len, sequence_column: sequence_column, top_k: top, k: k };
+        metadata_live: true, directory_live: !growing, options: options, fields: types.len, key_count: keys.len,
+        sequence_column: sequence_column, max_row_bytes: gs_query_rows::max_row_bytes(pool,input),
+        type_start: type_start, type_capacity: type_capacity, key_start: key_start, key_capacity: key_capacity, top_k: top, k: k };
     let e .= c.entries[i];
     var h = Handle { runtime, invocation, i, generation };
     fn failure(status: i32) -> Result {
@@ -420,7 +378,9 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
             if !gs_work::spend(meter,context,chunk as u64,Poll) { return failure(meter.status); }
             let bytes = chunk as u64 * ROW_CHARGE;
             let admission = gs_memory::reserve(b,owner,gs_memory::QUERY,bytes,bytes);
-            if admission.status != 0 { return failure(admission.status); }
+            if admission.status != 0 {
+                return failure(remember(e,gs_temporary::Result { status: admission.status, subcode: admission.subcode }));
+            }
             var reservation = admission.handle;
             let committed = gs_memory::commit(b,reservation);
             if committed != 0 { return failure(committed); }
@@ -428,9 +388,14 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
             e.capacity += chunk; e.directory_live = true;
         }
     }
-    let allocation = gs_slab::allocate_checked(slab,b,owner,gs_memory::QUERY,gs_slab::BYTES,payload_bytes,gs_memory::Handle {},false);
-    if allocation.status != 0 { return failure(allocation.status); }
-    e.payload = allocation.handle;
+    if count != 0 && (!top || k != 0) {
+        let allocation = gs_slab::allocate_checked(slab,b,owner,gs_memory::QUERY,gs_slab::BYTES,payload_bytes,gs_memory::Handle {},false);
+        if allocation.status != 0 {
+            return failure(remember(e,gs_temporary::Result { status: allocation.status, subcode: allocation.subcode }));
+        }
+        e.payload = allocation.handle;
+    }
+    let external = pool.stores[input.index].first_spool >= 0;
     for number in count {
         let row = gs_query_rows::read(b,slab,run,pool,input,number,meter,context,io,Poll);
         if row.status != 0 {
@@ -438,7 +403,7 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
             return failure(row.status);
         }
         if row.end || row.bytes.len > options.hard_row_bytes { return failure(gs_temporary::CORRUPT); }
-        let decoded = sequence(c,e,row.bytes,meter,context,Poll); if decoded.status != 0 { return failure(decoded.status); }
+        let decoded = checked_row(c,e,row.bytes,external,meter,context,Poll); if decoded.status != 0 { return failure(decoded.status); }
         if top && k == 0 { continue; }
         var slot = e.count;
         if top && e.count == k {
@@ -483,12 +448,11 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
     } else {
         for number in e.capacity { c.rows[start + number] = gs_query_order::Row {}; }
         let released = gs_slab::release(slab,b,e.payload); if released != 0 { return failure(released); }
-        let fan_in = memory_fan_in(pool,e);
+        let fan_in = memory_fan_in(e);
         while e.run_count > fan_in {
             let status = compact(b,slab,tracker,run,quota,pool,c,e,false,meter,context,io,Poll);
             if status != 0 { return failure(status); }
         }
-        for number in e.run_count { e.positions[number] = 0; }
         for number in e.run_count {
             let row = read_run(b,slab,run,pool,c,e,number,meter,context,io,Poll); if row.status != 0 { return failure(row.status); }
             if row.end { continue; }
@@ -537,4 +501,18 @@ fn next<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, run: gs_temporary::
         if e.skipped < e.options.offset { e.skipped += 1; continue; }
         e.emitted += 1; return gs_spool::Row { bytes: row.bytes };
     }
+}
+
+fn close_pair(b: gs_memory::Broker&, e: Workspace, input: gs_query_rows::Handle&, sorted: Handle&) -> gs_temporary::Result {
+    var meter = gs_work::unlimited(); var context = gs_work::Pure {};
+    let masked = e.io.mask_cancellation; e.io.mask_cancellation = true;
+    defer e.io.mask_cancellation = masked;
+    if sorted.runtime != 0 {
+        let closed = close(b,e.slab,e.tracker,e.run,e.quota,e.rows,e.sorter,sorted,meter,context,e.io,gs_work::uninterrupted);
+        if closed.status != 0 || closed.secondary != 0 { return closed; }
+    }
+    if input.runtime != 0 {
+        return gs_query_rows::close(b,e.slab,e.tracker,e.run,e.quota,e.rows,input,meter,context,e.io,gs_work::uninterrupted);
+    }
+    return gs_temporary::Result {};
 }

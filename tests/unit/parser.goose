@@ -129,6 +129,22 @@ fn storage_admission() {
     assert(gs_parser::storage_bytes(retained) == previous + 12288);
 }
 
+fn join_input_bound() {
+    var sql: u8[>..] = [];
+    for byte in "SELECT 1 FROM (t" { sql.push(byte); }
+    for i in 63 { for byte in " CROSS JOIN t" { sql.push(byte); } }
+    sql.push(')'); accepts(sql);
+    for byte in " CROSS JOIN t" { sql.push(byte); }
+    rejects(sql,gs_parser::LIMIT);
+    sql.clear();
+    // Each derived SELECT owns its own FROM input count. Its parent counts
+    // the derived relation only once, regardless of how many it joins.
+    for byte in "SELECT 1 FROM (SELECT 1 FROM t" { sql.push(byte); }
+    for i in 63 { for byte in " CROSS JOIN t" { sql.push(byte); } }
+    for byte in ") q CROSS JOIN t" { sql.push(byte); }
+    accepts(sql);
+}
+
 fn main() {
     accepts("SELECT *, t.*, a AS x, b y FROM t WHERE a BETWEEN 1 AND 3 AND b NOT IN (2,4) GROUP BY a,b HAVING count(*) > 1 ORDER BY a DESC NULLS LAST,b ASC LIMIT 20 OFFSET 2;");
     accepts("SELECT NULL,TRUE,FALSE,1,1.5,2e3,'a',X'00',DATE '2026-01-01',TIMESTAMP '2026-01-01T00:00:00Z'");
@@ -199,6 +215,6 @@ fn main() {
     rejects("ALTER TABLE t ALTER COLUMN a TYPE TEXT",1002);
     rejects("CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN DELETE FROM t; END",1002);
     rejects("CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN DELETE FROM t RETURNING a; END",1002);
-    tree_shapes(); decoding(); budgets(); storage_admission();
+    tree_shapes(); decoding(); budgets(); storage_admission(); join_input_bound();
     print("SQL syntax scenarios passed");
 }

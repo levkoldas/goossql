@@ -26,7 +26,7 @@ static void hex(const uint8_t *bytes, uint64_t count)
         REQUIRE(putchar(digits[bytes[i] & 15]) != EOF);
     }
 }
-int inventory_public_report(void)
+static int inventory_public_report(void)
 {
     const char *path = getenv("INVENTORY_DATABASE");
     REQUIRE(path && *path);
@@ -67,11 +67,9 @@ int inventory_public_report(void)
     OK(gs_close(&connection)); OK(gs_shutdown());
     REQUIRE(fflush(stdout) == 0); return 0;
 }
-#ifndef INVENTORY_GOOSE
 int main(int argc, char **argv)
 {
     (void)argv;
     if (argc != 1) { fprintf(stderr, "set INVENTORY_DATABASE and invoke inventory-report without arguments\n"); return 2; }
     return inventory_public_report();
 }
-#endif

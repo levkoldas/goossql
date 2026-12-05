@@ -24,8 +24,17 @@ int sh_error(sh_shell *s, gs_statement statement, int32_t status, const char *op
         " platform=%" PRIu32 " cleanup=%" PRId32 " rollback=%" PRId32,
         error.subcode,error.phase,error.effect,error.span_start,error.span_end,error.object_id,error.row,
         error.native_status,error.platform_code,error.cleanup_status,error.rollback_status);
+    /* Print the engine's fixed prepare hint, never value-bearing messages. */
+    if (details == GS_OK && !statement.object_id && s->connection.object_id && status == GS_UNSUPPORTED &&
+        error.category == status && error.phase == GS_PHASE_PREPARE && error.subcode == GS_SUBCODE_DECIMAL_DIVISION) {
+        uint8_t hint[96];
+        uint64_t bytes;
+        if (gs_connection_error_message_copy(s->connection,NULL,0,&bytes) == GS_OK &&
+            bytes && bytes <= sizeof hint && gs_connection_error_message_copy(s->connection,hint,bytes,&bytes) == GS_OK) {
+            fprintf(stderr," hint=%.*s",(int)bytes,(const char *)hint);
+        }
+    }
     fputc('\n',stderr);
-    /* Value-bearing messages are deliberately not printed. */
     return sh_status(status);
 }
 int sh_finish(sh_shell *s, gs_statement *statement, int result)

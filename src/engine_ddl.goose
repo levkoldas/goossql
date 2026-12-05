@@ -8,19 +8,56 @@ namespace gs_engine_ddl;
 struct Result {
     status: i32 = 0, cleanup_status: i32 = 0, subcode: u32 = 0, object: u64 = 0, constraint: u64 = 0, row: u64 = 0,
     rows: i64 = 0, entries: i64 = 0, effects: u64 = 0,
-    node: i64 = -1, start: i64 = 0, end: i64 = 0
+    node: i64 = -1, start: i64 = 0, end: i64 = 0,
+    spill: gs_temporary::Result = gs_temporary::Result {}
 }
 struct Context {
+    connection: gs_connection_pool::Handle = gs_connection_pool::Handle {},
+    sort_options: gs_query_sort::Options = gs_query_sort::Options {},
+    spill: gs_schema_migrate::IndexSpill = gs_schema_migrate::IndexSpill {},
     epoch: u64 = 1, clock: gs_builtin::StatementClock = gs_builtin::StatementClock {},
     verify: gs_schema_verify::Context = gs_schema_verify::Context {}, diagnostic: Result = Result {}
 }
-struct Shape { status: i32 = 0, rows: i64 = 0, bytes: i64 = 12 }
+struct Shape { status: i32 = 0, populated: bool = false, bytes: i64 = 12 }
 fn cleanup(result: Result&, status: i32) {
     if status == 0 { return; }
     if result.status == 0 { result.status = status; } else if result.cleanup_status == 0 { result.cleanup_status = status; }
 }
 fn migrated(value: gs_schema_migrate::Result) -> Result {
-    return Result { status: value.status, subcode: value.subcode, object: value.object, constraint: value.constraint, row: value.row, rows: value.rows, entries: value.entries };
+    return Result { status: value.status, subcode: value.subcode, object: value.object, constraint: value.constraint,
+        row: value.row, rows: value.rows, entries: value.entries, cleanup_status: value.cleanup_status, spill: value.spill };
+}
+fn workspace(handle: gs_connection_pool::Handle, run: gs_temporary::RunHandle, io: gs_native::IOBudget&,
+    options: gs_query_sort::Options) -> gs_query_sort::Workspace {
+    let c .= gs_engine_runtime::connections.contexts[handle.index]; var configured = options;
+    configured.temp_parent = c.temporary_directory;
+    return gs_query_sort::Workspace { slab: gs_engine_runtime::slab, tracker: gs_engine_runtime::tracker,
+        run: gs_engine_runtime::runs.runs[run.index], rows: gs_engine_runtime::rows, sorter: gs_engine_runtime::sorts,
+        quota: c.quota, io: io, owner: handle.owner, runtime: gs_engine_runtime::runtime.identity,
+        invocation: gs_temporary::external_invocation(run), options: configured };
+}
+fn close_spill(handle: gs_connection_pool::Handle, spill: gs_schema_migrate::IndexSpill&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+    if spill.run.pool == 0 { return gs_temporary::Result {}; }
+    if gs_temporary::run_index(gs_engine_runtime::runs,gs_engine_runtime::broker,spill.run) < 0 ||
+       gs_connection_pool::connection_index(gs_engine_runtime::connections,gs_engine_runtime::broker,handle) < 0 {
+        return gs_temporary::Result { status: gs_memory::MISUSE };
+    }
+    let e = workspace(handle,spill.run,io,gs_query_sort::Options {});
+    let closed = gs_query_sort::close_pair(gs_engine_runtime::broker,e,spill.input,spill.sorted);
+    if closed.status != 0 || closed.secondary != 0 { return closed; }
+    let cleaned = gs_temporary::cleanup(gs_engine_runtime::broker,e.tracker,e.run,e.quota);
+    if cleaned.status != 0 || cleaned.secondary != 0 { return cleaned; }
+    return gs_temporary::Result { status: gs_temporary::release_run(gs_engine_runtime::runs,gs_engine_runtime::broker,spill.run) };
+}
+fn close_result(result: Result&, closed: gs_temporary::Result) {
+    let status = if closed.status != 0 { closed.status } else { closed.secondary };
+    if status == 0 { return; }
+    if result.status == 0 { result.status = status; result.spill = closed; }
+    else if result.cleanup_status == 0 && result.spill.secondary == 0 {
+        result.cleanup_status = status; result.spill.secondary = status;
+        result.spill.secondary_native_status = if closed.status != 0 { closed.native_status } else { closed.secondary_native_status };
+        result.spill.secondary_error = if closed.status != 0 { closed.error } else { closed.secondary_error };
+    }
 }
 fn shape<C,Poll>(schema: const gs_catalog::View&, db: i64, object: u64, pager: gs_pager::Store&, broker: gs_memory::Broker&,
     meter: gs_work::Meter&, context: C&) -> Shape {
@@ -41,9 +78,10 @@ fn shape<C,Poll>(schema: const gs_catalog::View&, db: i64, object: u64, pager: g
         if decoded.row_id <= previous || decoded.row_id >= next || decoded.logical_length > gs_value::MAX_ROW_BYTES {
             return Shape { status: gs_catalog::CORRUPT };
         }
-        previous = decoded.row_id; result.rows += 1; result.bytes = max(result.bytes,decoded.logical_length as i64);
+        previous = decoded.row_id; result.bytes = max(result.bytes,decoded.logical_length as i64);
         status = gs_schema_migrate::advance(pager,broker,loaded.tree,cursor,meter);
     }
+    result.populated = previous != 0;
     result.status = if status == gs_btree::NOT_FOUND { 0 } else { status }; return result;
 }
 fn patch<C,Poll>(records: u8[:], offsets: const i64[:], object: u64, root: u64, meter: gs_work::Meter&, context: C&) -> i32 {
@@ -84,11 +122,11 @@ fn registers(prepared: const gs_mutation_schema::Prepared&, table: const gs_tabl
 // Sorting/encoding/backfill remain schema_migrate/key/row_layout-owned.
 fn scan<C,Poll>(schema: const gs_catalog::View&, table: gs_table_schema::Descriptor&, prepared: const gs_mutation_schema::Prepared&,
     build: bool, rewrite: bool, selected: u64, first_new: u64, records: u8[:], offsets: const i64[:],
-    pager: gs_pager::Store&, broker: gs_memory::Broker&, programs: gs_schema_program::Pool&, json: gs_json::JsonWorkspace&,
-    clock: const gs_builtin::StatementClock&, arena_bytes: i64, meter: gs_work::Meter&, context: C&) -> Result {
+    pager: gs_pager::Store&, broker: gs_memory::Broker&, programs: gs_schema_program::Pool&, json: gs_json::Budget?,
+    clock: const gs_builtin::StatementClock&, arena_bytes: i64, ddl: Context&, meter: gs_work::Meter&, context: C&) -> Result {
     let measured = shape(schema,table.db,table.object,pager,broker,meter,context,Poll);
     if measured.status != 0 { return Result { status: measured.status, object: table.object }; }
-    if measured.rows == 0 {
+    if !measured.populated {
         for i in prepared.indexes {
             if !gs_work::spend(meter,context,1,Poll) { return Result { status: meter.status }; }
             let index = prepared.storage.indexes[i]; if selected != 0 && selected != index.object { continue; }
@@ -99,14 +137,14 @@ fn scan<C,Poll>(schema: const gs_catalog::View&, table: gs_table_schema::Descrip
         }
         return Result { object: table.object };
     }
-    let count = measured.rows; let register_count = registers(prepared,table,programs,broker);
+    let register_count = registers(prepared,table,programs,broker);
     if register_count < 0 { return Result { status: gs_catalog::MISUSE }; }
-    if arena_bytes < 0 || arena_bytes > gs_value::MAX_ROW_BYTES || count > (gs_memory::MAX_LIMIT / 8192) as i64 { return Result { status: gs_catalog::LIMIT }; }
+    if arena_bytes < 0 || arena_bytes > gs_value::MAX_ROW_BYTES { return Result { status: gs_catalog::LIMIT }; }
     let row_bytes = min(gs_value::MAX_ROW_BYTES,measured.bytes + arena_bytes + table.storage.bindings.len * 32);
-    let cell_bytes = count * 2048; let columns = table.storage.bindings.len;
+    let columns = table.storage.bindings.len;
     // Includes every scratch plane, VM carrier and allocator growth slack.
-    let charge = 65536 as u64 + row_bytes as u64 * 4 + arena_bytes as u64 * 2 + cell_bytes as u64 * 4 +
-        (count + 1) as u64 * 128 + register_count as u64 * 320 + columns as u64 * 512;
+    let charge = 65536 as u64 + row_bytes as u64 * (if build && rewrite { 4 } else { 2 }) +
+        arena_bytes as u64 * 2 + register_count as u64 * 320 + columns as u64 * 512;
     var lease = gs_host::Lease {}; var result = Result {};
     result.status = gs_host::admit(broker,table.owner,gs_memory::METADATA,charge,lease).status;
     if result.status != 0 { return result; }
@@ -114,16 +152,10 @@ fn scan<C,Poll>(schema: const gs_catalog::View&, table: gs_table_schema::Descrip
         var scratch = gs_schema_migrate::Scratch {
             cell: gs_schema_verify::filled_metered(2048,0 as u8,meter,context,Poll),
             row_bytes: gs_schema_verify::filled_metered(row_bytes,0 as u8,meter,context,Poll),
-            encoded: gs_schema_verify::filled_metered(row_bytes,0 as u8,meter,context,Poll),
+            encoded: gs_schema_verify::filled_metered(if build && rewrite { row_bytes } else { 0 },0 as u8,meter,context,Poll),
             entry: gs_schema_verify::filled_metered(2048,0 as u8,meter,context,Poll),
             arena: gs_schema_verify::filled_metered(arena_bytes,0 as u8,meter,context,Poll),
-            defined: gs_schema_verify::filled_metered(register_count,false,meter,context,Poll),
-            cells: gs_schema_verify::filled_metered(cell_bytes,0 as u8,meter,context,Poll),
-            offsets: gs_schema_verify::filled_metered(count + 1,0 as i64,meter,context,Poll),
-            order: gs_schema_verify::filled_metered(count,0 as i64,meter,context,Poll),
-            nonnull: gs_schema_verify::filled_metered(count,false,meter,context,Poll),
-            sorted: gs_schema_verify::filled_metered(cell_bytes,0 as u8,meter,context,Poll),
-            sorted_offsets: gs_schema_verify::filled_metered(count + 1,0 as i64,meter,context,Poll) };
+            defined: gs_schema_verify::filled_metered(register_count,false,meter,context,Poll) };
         if meter.status != 0 { result.status = meter.status; }
         else {
             let old_tree = table.tree;
@@ -140,7 +172,14 @@ fn scan<C,Poll>(schema: const gs_catalog::View&, table: gs_table_schema::Descrip
                     if build && !rewrite && index.object < first_new { continue; }
                     let loaded = gs_mutation_constraints::tree(schema,table.db,index.object,meter,context,Poll);
                     if loaded.status != 0 { result.status = loaded.status; break; }
-                    let migrated_index = gs_schema_migrate::index_metered(table,prepared,index,loaded.tree,build,pager,broker,programs,scratch,json,clock,lease,meter,context,Poll);
+                    if ddl.spill.run.pool == 0 {
+                        let allocated = gs_temporary::allocate_run(gs_engine_runtime::runs,gs_engine_runtime::run_accounting,broker,table.owner);
+                        if allocated.status != 0 { result.status = allocated.status; break; }
+                        ddl.spill.run = allocated.handle;
+                    }
+                    let e = workspace(ddl.connection,ddl.spill.run,pager.databases[table.db].budget,ddl.sort_options);
+                    let migrated_index = gs_schema_migrate::index_metered(table,prepared,index,loaded.tree,build,pager,broker,
+                        programs,scratch,json,clock,lease,e,ddl.spill,meter,context,Poll);
                     if migrated_index.status != 0 { result = migrated(migrated_index); break; }
                     result.entries += migrated_index.entries;
                     if build {
@@ -157,8 +196,8 @@ fn scan<C,Poll>(schema: const gs_catalog::View&, table: gs_table_schema::Descrip
 }
 fn prepared_scan<C,Poll>(schema: const gs_catalog::View&, table: gs_table_schema::Descriptor&, build: bool, rewrite: bool,
     selected: u64, first_new: u64, records: u8[:], offsets: const i64[:], pager: gs_pager::Store&, broker: gs_memory::Broker&,
-    programs: gs_schema_program::Pool&, accounting: gs_schema_program::Accounting&, json: gs_json::JsonWorkspace&,
-    clock: const gs_builtin::StatementClock&, arena_bytes: i64, meter: gs_work::Meter&, context: C&) -> Result {
+    programs: gs_schema_program::Pool&, accounting: gs_schema_program::Accounting&, json: gs_json::Budget?,
+    clock: const gs_builtin::StatementClock&, arena_bytes: i64, ddl: Context&, meter: gs_work::Meter&, context: C&) -> Result {
     let need = gs_mutation_schema::requirements(schema,table,meter,context,Poll);
     if need.status != 0 { return Result { status: need.status }; }
     var lease = gs_host::Lease {}; var result = Result {};
@@ -176,7 +215,7 @@ fn prepared_scan<C,Poll>(schema: const gs_catalog::View&, table: gs_table_schema
         else {
             let made = gs_mutation_schema::prepare_metered(schema,table,prepared,bindings,programs,accounting,broker,lease,meter,context,Poll);
             result.status = made.status; result.cleanup_status = made.cleanup_status; result.subcode = made.subcode; result.object = made.object; result.constraint = made.constraint;
-            if result.status == 0 { result = scan(schema,table,prepared,build,rewrite,selected,first_new,records,offsets,pager,broker,programs,json,clock,arena_bytes,meter,context,Poll); }
+            if result.status == 0 { result = scan(schema,table,prepared,build,rewrite,selected,first_new,records,offsets,pager,broker,programs,json,clock,arena_bytes,ddl,meter,context,Poll); }
         }
         cleanup(result,gs_mutation_schema::release(prepared,programs,broker));
     }
@@ -184,8 +223,8 @@ fn prepared_scan<C,Poll>(schema: const gs_catalog::View&, table: gs_table_schema
 }
 fn table_scan<C,Poll>(schema: const gs_catalog::View&, db: i64, epoch: u64, object: u64, build: bool, rewrite: bool,
     selected: u64, first_new: u64, records: u8[:], offsets: const i64[:], pager: gs_pager::Store&, broker: gs_memory::Broker&,
-    programs: gs_schema_program::Pool&, accounting: gs_schema_program::Accounting&, json: gs_json::JsonWorkspace&,
-    clock: const gs_builtin::StatementClock&, arena_bytes: i64, meter: gs_work::Meter&, context: C&) -> Result {
+    programs: gs_schema_program::Pool&, accounting: gs_schema_program::Accounting&, json: gs_json::Budget?,
+    clock: const gs_builtin::StatementClock&, arena_bytes: i64, ddl: Context&, meter: gs_work::Meter&, context: C&) -> Result {
     let need = gs_table_schema::requirements(schema,object,meter,context,Poll); if need.status != 0 { return Result { status: need.status }; }
     var lease = gs_host::Lease {}; var result = Result {}; let owner = pager.databases[db].owner;
     result.status = gs_host::admit(broker,owner,gs_memory::METADATA,need.bytes * 2,lease).status;
@@ -205,7 +244,7 @@ fn table_scan<C,Poll>(schema: const gs_catalog::View&, db: i64, epoch: u64, obje
             let made = gs_table_schema::populate_metered(schema,table,defaults,columns,pager,broker,lease,programs,accounting,meter,context,Poll);
             result.status = made.status; result.cleanup_status = made.cleanup_status; result.subcode = made.subcode;
             if made.status != 0 { result.object = table.object; }
-            if result.status == 0 { result = prepared_scan(schema,table,build,rewrite,selected,first_new,records,offsets,pager,broker,programs,accounting,json,clock,arena_bytes,meter,context,Poll); }
+            if result.status == 0 { result = prepared_scan(schema,table,build,rewrite,selected,first_new,records,offsets,pager,broker,programs,accounting,json,clock,arena_bytes,ddl,meter,context,Poll); }
         }
         cleanup(result,gs_table_schema::release(table,programs,broker));
     }
@@ -244,9 +283,10 @@ fn validate(context: Context&, pager: gs_pager::Store&, broker: gs_memory::Broke
     let object = if record.kind == gs_catalog::TABLE { record.id } else {
         gs_page::read_u64(gs_catalog::data(bytes,record,if record.kind == gs_catalog::INDEX { 110 } else { 121 }),0) };
     var empty: u8[0] = []; var offsets: i64[1] = [0];
+    var json = gs_json::Budget { broker,operation.owner };
     var result = table_scan(schema,db,context.epoch,object,false,false,if record.kind == gs_catalog::INDEX { record.id } else { 0 },0,empty,offsets,
-        pager,broker,gs_engine_runtime::programs,gs_engine_runtime::program_accounting,gs_engine_runtime::json,context.clock,
-        context.verify.config.value_bytes,operation.work,poller,gs_pager::poll_loader);
+        pager,broker,gs_engine_runtime::programs,gs_engine_runtime::program_accounting,json,context.clock,
+        context.verify.config.value_bytes,context,operation.work,poller,gs_pager::poll_loader);
     if result.status == 0 {
         var values: gs_value::Value[32] = [gs_value::Value {};32]; var terms: gs_key::Term[32] = [gs_key::Term { value: gs_value::Value {} };32]; var decoded: u8[32768] = [0;32768];
         let constraints = gs_mutation_constraints::validate_metered(schema,db,gs_mutation_constraints::ALL,pager,broker,values,terms,decoded,operation.work,poller,gs_pager::poll_loader);
@@ -265,7 +305,7 @@ fn preflight(handle: gs_connection_pool::Handle) -> i32 {
     return 0;
 }
 fn publish(handle: gs_connection_pool::Handle, records: const u8[:], offsets: const i64[:],
-    meter: gs_work::Meter&, polling: gs_polling::Native&, io: gs_native::IOBudget&, clock: const gs_builtin::StatementClock&, retire: u64 = 0) -> Result {
+    meter: gs_work::Meter&, polling: gs_polling::Native&, io: gs_native::IOBudget&, context: Context&, retire: u64 = 0) -> Result {
     let checked = preflight(handle); if checked != 0 { return Result { status: checked }; }
     let c .= gs_engine_runtime::connections.contexts[handle.index];
     if offsets.len < 2 || offsets.len > gs_catalog::MAX_OBJECTS + 1 || offsets[0] != 0 || offsets[offsets.len - 1] != records.len {
@@ -281,7 +321,7 @@ fn publish(handle: gs_connection_pool::Handle, records: const u8[:], offsets: co
         gs_engine_runtime::broker,handle,max(c.cache.entries.len,c.cache.count + additions),max(c.cache.bytes.len,c.cache.used + records.len),meter,polling,gs_polling::poll);
     if status != 0 { return Result { status: status }; }
     status = gs_pager::set_operation(gs_engine_runtime::pager,c.database,meter,polling,io); if status != 0 { return Result { status: status }; }
-    var context = Context { epoch: c.session.schema_epoch, clock: clock, verify: c.verify };
+    context.diagnostic = Result {};
     status = gs_catalog::publish(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,records,offsets,context,retire,validate,verify);
     let operation = gs_pager::operation(gs_engine_runtime::pager,c.database); meter = operation.work; polling = operation.polling; io = operation.io;
     var result = context.diagnostic; result.status = status; if status == 0 { result.effects = 1; } return result;
@@ -321,7 +361,8 @@ fn rename_binding<C,Poll>(bytes: const u8[:], old: const gs_catalog::View&, pros
     if result.status == 0 {
         var hosts = gs_query_catalog::Hosts {}; var declaration = gs_parser::Ast {}; var workspace = gs_query_compile::Workspace {};
         var syntax = gs_parser::Ast {}; var scalar = gs_binder::Plan {}; var plan = gs_relational::Plan {};
-        var paths = gs_parser::Ast {}; var canonical = gs_query_canonical::Canonical {}; var json = gs_json::JsonWorkspace {};
+        var paths = gs_parser::Ast {}; var canonical = gs_query_canonical::Canonical {};
+        var json = gs_json::Budget { broker,owner };
         let column_bytes = if record.kind == gs_catalog::VIEW { gs_catalog::data(bytes,record,130).len } else { 0 };
         var buffers = gs_schema_binding::Buffers { sql: gs_schema_verify::filled_metered(need.pool,0 as u8,meter,context,Poll),
             columns: gs_schema_verify::filled_metered(column_bytes,0 as u8,meter,context,Poll),
@@ -373,7 +414,8 @@ fn rename_batch<C,Poll>(old: gs_catalog::View, prospective: gs_catalog::View, ta
         var added = gs_schema_ddl::Result {};
         {
             var ast = gs_parser::Ast {};
-            var compiler = gs_schema_ddl::Compiler { sql: "", ast: ast, json: gs_engine_runtime::json, schema: prospective, scratch: part, options: config.options.scalar };
+            var json = gs_json::Budget { broker,owner };
+            var compiler = gs_schema_ddl::Compiler { sql: "", ast: ast, json: json, schema: prospective, scratch: part, options: config.options.scalar };
             added = gs_schema_ddl::regenerate_table_metered(compiler,tables[table_index],broker,lease,meter,context,Poll);
         }
         if added.status != 0 { return added; }
@@ -409,7 +451,7 @@ fn stage_metered<C,Poll>(old: const gs_catalog::View&, records: const u8[:], off
     return Result { status: checked.status, subcode: checked.subcode, object: checked.object };
 }
 fn metadata(handle: gs_connection_pool::Handle, input: gs_schema_ddl::View,
-    meter: gs_work::Meter&, polling: gs_polling::Native&, io: gs_native::IOBudget&, clock: const gs_builtin::StatementClock&) -> Result {
+    meter: gs_work::Meter&, polling: gs_polling::Native&, io: gs_native::IOBudget&, context: Context&) -> Result {
     let c .= gs_engine_runtime::connections.contexts[handle.index]; var lease = gs_host::Lease {}; var result = Result {};
     result.status = gs_host::admit(gs_engine_runtime::broker,handle.owner,gs_memory::METADATA,
         16384 + gs_parser::array_storage(input.metadata.length,0 as u8),lease).status;
@@ -422,8 +464,9 @@ fn metadata(handle: gs_connection_pool::Handle, input: gs_schema_ddl::View,
             let materialized = gs_schema_ddl::materialize_metadata_metered(input,c.session,records,offsets,meter,polling,gs_polling::poll);
             result.status = materialized.status; result.subcode = materialized.subcode; result.object = materialized.object; result.constraint = materialized.constraint;
             if result.status == 0 {
-                let published = publish(handle,records,offsets,meter,polling,io,clock);
+                let published = publish(handle,records,offsets,meter,polling,io,context);
                 result.status = published.status; result.cleanup_status = published.cleanup_status; result.subcode = published.subcode; result.constraint = published.constraint; result.row = published.row; result.effects = published.effects;
+                result.spill = published.spill;
                 if published.status != 0 && published.object != 0 { result.object = published.object; }
             }
         }
@@ -431,10 +474,22 @@ fn metadata(handle: gs_connection_pool::Handle, input: gs_schema_ddl::View,
     cleanup(result,gs_host::release(gs_engine_runtime::broker,lease)); return result;
 }
 // Access checks precede reads, admissions, allocations or publication.
-fn execute(handle: gs_connection_pool::Handle, blueprint: gs_ddl_store::Handle,
-    meter: gs_work::Meter&, polling: gs_polling::Native&, io: gs_native::IOBudget&, clock: const gs_builtin::StatementClock&) -> Result {
+fn execute(handle: gs_connection_pool::Handle, blueprint: gs_ddl_store::Handle, meter: gs_work::Meter&,
+    polling: gs_polling::Native&, io: gs_native::IOBudget&, clock: const gs_builtin::StatementClock&,
+    spill: gs_schema_migrate::IndexSpill&, options: gs_query_execute::Options = gs_query_execute::Options {}) -> Result {
     let checked = preflight(handle); if checked != 0 { return Result { status: checked }; }
     if !gs_memory::same(handle.owner,blueprint.owner) { return Result { status: gs_catalog::MISUSE }; }
+    if spill.run.pool != 0 { return Result { status: gs_memory::BUSY }; }
+    let c .= gs_engine_runtime::connections.contexts[handle.index];
+    var context = Context { connection: handle,
+        sort_options: gs_query_sort::Options { memory_bytes: options.memory_bytes, max_fan_in: options.merge_fan_in },
+        epoch: c.session.schema_epoch, clock: clock, verify: c.verify };
+    var result = execute_blueprint(handle,blueprint,meter,polling,io,context);
+    spill = context.spill;
+    close_result(result,close_spill(handle,spill,io)); return result;
+}
+fn execute_blueprint(handle: gs_connection_pool::Handle, blueprint: gs_ddl_store::Handle, meter: gs_work::Meter&,
+    polling: gs_polling::Native&, io: gs_native::IOBudget&, context: Context&) -> Result {
     let c .= gs_engine_runtime::connections.contexts[handle.index];
     var input = gs_ddl_store::empty(gs_engine_runtime::ddl);
     let viewed = gs_ddl_store::view(gs_engine_runtime::ddl,gs_engine_runtime::broker,blueprint,input);
@@ -448,8 +503,8 @@ fn execute(handle: gs_connection_pool::Handle, blueprint: gs_ddl_store::Handle,
     if state.status != 0 { return Result { status: state.status }; }
     if state.state.catalog_generation != c.session.generation || state.state.next_object_id != c.session.next_object { return Result { status: gs_schema_ddl::SCHEMA_CHANGED }; }
     if input.kind == 0 { return Result {}; }
-    if input.action == gs_schema_ddl::DROP { return drop(handle,input.result.drop,meter,polling,io,clock); }
-    if input.action == gs_schema_ddl::METADATA { return metadata(handle,input,meter,polling,io,clock); }
+    if input.action == gs_schema_ddl::DROP { return drop(handle,input.result.drop,meter,polling,io,context.clock); }
+    if input.action == gs_schema_ddl::METADATA { return metadata(handle,input,meter,polling,io,context); }
     let record_count = if input.result.rename { c.cache.count } else { 1 + input.constraints.len + input.indexes.len };
     var column_count = input.columns.len; var constraint_count = input.constraints.len; var index_count = input.indexes.len;
     if input.result.rename {
@@ -502,10 +557,11 @@ fn execute(handle: gs_connection_pool::Handle, blueprint: gs_ddl_store::Handle,
             let operation .= gs_engine_runtime::pager.databases[c.database];
             var poller = gs_pager::Loader { file: operation.file, budget: operation.budget, polling: operation.polling, native_status: operation.native_status, native_error: operation.native_error };
             var materialized = gs_schema_ddl::Result { status: status };
+            var json = gs_json::Budget { gs_engine_runtime::broker,handle.owner };
             if status == 0 {
                 let old_schema = gs_catalog::view(c.cache);
                 materialized = gs_schema_ddl::materialize_metered(input,c.session,old_schema,gs_engine_runtime::pager,gs_engine_runtime::broker,
-                    scratch,gs_engine_runtime::json,lease,operation.work,poller,gs_pager::poll_loader);
+                    scratch,json,lease,operation.work,poller,gs_pager::poll_loader);
             }
             meter = operation.work; polling = operation.polling; io = operation.budget;
             result = Result { status: materialized.status, subcode: materialized.subcode, object: materialized.object, constraint: materialized.constraint, node: materialized.node, start: materialized.start, end: materialized.end };
@@ -520,9 +576,10 @@ fn execute(handle: gs_connection_pool::Handle, blueprint: gs_ddl_store::Handle,
                 let owner = if input.kind == gs_catalog::INDEX { input.object } else { materialized.object };
                 let scanned = table_scan(prospective,c.database,c.session.schema_epoch,owner,true,materialized.rewrite,
                     if input.kind == gs_catalog::INDEX { materialized.object } else { 0 },c.session.next_object + (input.first_new - input.session.next_object),records[..materialized.bytes],offsets[..materialized.records + 1],
-                    gs_engine_runtime::pager,gs_engine_runtime::broker,gs_engine_runtime::programs,gs_engine_runtime::program_accounting,gs_engine_runtime::json,
-                    clock,c.verify.config.value_bytes,operation.work,poller,gs_pager::poll_loader);
+                    gs_engine_runtime::pager,gs_engine_runtime::broker,gs_engine_runtime::programs,gs_engine_runtime::program_accounting,json,
+                    context.clock,c.verify.config.value_bytes,context,operation.work,poller,gs_pager::poll_loader);
                 result.status = scanned.status; result.cleanup_status = scanned.cleanup_status; result.subcode = scanned.subcode; result.constraint = scanned.constraint; result.row = scanned.row;
+                result.spill = scanned.spill;
                 if scanned.status != 0 && scanned.object != 0 { result.object = scanned.object; }
                 result.rows = scanned.rows; result.entries = scanned.entries;
                 meter = operation.work; io = operation.budget; polling = operation.polling;
@@ -539,8 +596,9 @@ fn execute(handle: gs_connection_pool::Handle, blueprint: gs_ddl_store::Handle,
                 if renamed.status != 0 { result.subcode = renamed.subcode; result.object = renamed.object; result.constraint = renamed.constraint; result.node = renamed.node; result.start = renamed.start; result.end = renamed.end; }
             }
             if result.status == 0 {
-                let published = publish(handle,records[..materialized.bytes],offsets[..materialized.records + 1],meter,polling,io,clock,materialized.drop);
+                let published = publish(handle,records[..materialized.bytes],offsets[..materialized.records + 1],meter,polling,io,context,materialized.drop);
                 result.status = published.status; cleanup(result,published.cleanup_status);
+                result.spill = published.spill;
                 if published.status != 0 { if published.object != 0 { result.object = published.object; } result.subcode = published.subcode; result.constraint = published.constraint; result.row = published.row; }
                 result.effects = published.effects;
             }

@@ -16,6 +16,11 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD_ENVIRONMENT = ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "SOURCE_DATE_EPOCH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET")
+
+
+def build_environment():
+    return {key: os.environ[key] for key in BUILD_ENVIRONMENT if key in os.environ}
 
 
 def identity(path):
@@ -37,8 +42,12 @@ def main():
     parser.add_argument("--collect", type=Path)
     parser.add_argument("--compiler")
     parser.add_argument("--sdk-build-metadata", type=Path)
+    parser.add_argument("--sdk-version", type=Path)
+    parser.add_argument("--sdk-shared", type=Path)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if (args.sdk_version is None) != (args.sdk_shared is None) or (args.sdk_version is not None and args.collect is None):
+        parser.error("--sdk-version and --sdk-shared must be used together with --collect")
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if args.command_log:
         log = args.command_log.resolve()
@@ -69,13 +78,17 @@ def main():
         parser.error("collected build is empty or contains a failed command")
     sources = {path for pattern in ("bench/*.py", "bench/*.c", "bench/*.h", "bench/*.mk", "include/*.h", "tools/shell/*.c", "tools/shell/*.h") for path in ROOT.glob(pattern)}
     if args.collect:
-        sources.update(path for pattern in ("src/*.goose", "src/*.build", "src/*.registry", "platform/**/*.c", "platform/**/*.h", "tools/build_public.sh") for path in ROOT.glob(pattern))
+        sources.update(path for pattern in ("src/*.goose", "src/*.build", "src/*.registry", "platform/**/*.c", "platform/**/*.h",
+                                            "tools/build_public.sh", "tools/sdk_version.py", "validation/decoder/registry.py") for path in ROOT.glob(pattern))
     record = {"version": 1, "cwd": str(Path.cwd()), "commands": commands, "cflags": args.cflags,
               "compiler": {**identity(compiler), "version": version.stdout + version.stderr},
               "engine": identity(args.engine), "goose": identity(args.goose),
               "sources": {str(path.relative_to(ROOT)): identity(path) for path in sorted(sources)},
-              "environment": {key: os.environ[key] for key in ("CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "COMPILER_PATH", "SOURCE_DATE_EPOCH") if key in os.environ},
+              "environment": build_environment(),
               "sdk_build": {"status": "self_recorded", "reason": "this record contains the SDK build's actual successful command log"} if args.collect else {"status": "unavailable", "reason": "SDK build flags not recorded by its builder"}}
+    if args.sdk_version is not None:
+        record["sdk_version"] = {"identity": identity(args.sdk_version), "record": json.loads(args.sdk_version.read_text())}
+        record["shared_library"] = identity(args.sdk_shared)
     if args.sdk_build_metadata:
         record["sdk_build"] = {"identity": identity(args.sdk_build_metadata), "record": json.loads(args.sdk_build_metadata.read_text())}
     returncode = subprocess.run(command, check=False).returncode if command else 0

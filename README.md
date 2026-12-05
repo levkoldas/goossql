@@ -1,17 +1,17 @@
 # Goose SQL
 
-Goose SQL is an embedded SQL engine written in [Goose](https://github.com/aardappel/goose). It runs inside the host application, without a separate database server. Applications use the [C SDK](docs/api.md) for prepared statements, transactions, host-provided functions, and Arrow batch export. A [batch shell](tools/shell/README.md) runs SQL scripts and emits CSV or JSON.
+Goose SQL is an embedded SQL engine written in [Goose](https://github.com/aardappel/goose). It runs inside the host application, without a separate database server. Applications can use the [C SDK](docs/api.md) or the [Goose source package](docs/api.md#goose-source-package). A [batch shell](tools/shell/README.md) runs SQL scripts and emits CSV or JSON.
 
 ## Project status
 
 > [!IMPORTANT]
-> Goose SQL is in development. The pinned Goose v2026.5 compiler builds, but it rejects a borrow during trigger preparation in [`src/engine_schema_prepare.goose`](src/engine_schema_prepare.goose#L191), so a fresh SDK build from this revision is blocked.
+> Goose SQL is in development and unreleased. The Linux SDK, shell, and inventory example build with the pinned Goose v2026.5 compiler. Native durability and the full [acceptance requirements](docs/requirements.md) remain open.
 
 Native durability is not qualified on any platform. The native adapter reports `qualified_durable=0`, and persistent writes and publication are gated. Memory-only tests do not establish crash recovery or durability. The SQL dialect, C ABI, and on-disk format may change before release.
 
 ## Build
 
-The SDK build recipe targets Linux and macOS. It requires GNU Make, Git, CMake 3.27 or later, C11 and C++20 compilers, an archiver, and Python 3. The first compiler bootstrap needs network access.
+The SDK build recipe targets Linux and macOS. It requires GNU Make, Git, CMake 3.27 or later, C11 and C++20 compilers, an archiver, `tar`, `patch`, and Python 3. The first compiler bootstrap needs network access.
 
 From the repository root, build and check the [pinned Goose v2026.5 compiler](https://github.com/aardappel/goose/releases/tag/v2026.5):
 
@@ -22,13 +22,13 @@ make build/tools/goose-v2026.5/goose
 build/tools/goose-v2026.5/goose --version
 ```
 
-The [bootstrap script](tools/bootstrap_goose.sh) pins the upstream source commit and builds it locally. It does not use the `goose` on your `PATH`.
+The [bootstrap script](tools/bootstrap_goose.sh) builds the pinned upstream source with the [concrete-root compiler fix](tools/goose-component-roots.patch), [native header dependency tracking](tools/goose-native-dependencies.patch), and a [packed-alignment fix for binary64 rounding](tools/goose-binary64-alignment.patch). It leaves the upstream checkout unchanged and does not use the `goose` on your `PATH`.
 
-`make all` is the entry point for building the static and shared SDK libraries, the `goossql` shell, and the [inventory example](examples/inventory/README.md). It currently stops at the SDK blocker above. SDK consumers include [`goossql.h`](include/goossql.h), not a compiler-generated header.
+`make all` builds the static and shared SDK libraries, the `goossql` shell, and the [inventory example](examples/inventory/README.md). SDK consumers include [`goossql.h`](include/goossql.h), not a compiler-generated header.
 
 ### Try memory SQL
 
-If you already have a working `build/public/goossql` from a compatible build:
+After `make all`:
 
 ```sh
 printf '%s\n' 'SELECT 1 AS answer;' | build/public/goossql
@@ -38,16 +38,44 @@ Omitting the database argument opens a private in-memory database. The shell doe
 
 ## Verification
 
-Run `make check-registry` for a source-only check of the format registry. `make check` is the complete verification suite; it is not green. SDK-dependent checks require a successful SDK build, and native persistence checks also require a qualified backend.
+Run `make check-public` for the static and shared C consumers, `make check-shell-csv` for CSV transaction behavior, and `make check-registry` for a source-only registry comparison. Native persistence checks in the aggregate `make check` cannot pass without a qualified backend.
+
+`make check-sql-differential` compares the shell, C SDK and Goose source API
+against SQLite on a shared typed SQL subset, and against SQLite and a
+seeded transaction model for nested savepoints and cascading writes.
+`make check-sql-peer-differential` adds pinned DuckDB and PostgreSQL.
+`make check-sql-malformed` exercises invalid
+SQL and JSON, prepare limits and the JSON query-memory limit.
+`make check-fuzz-public-sql` uses Clang/libFuzzer with ASan and UBSan for
+separate bounded SQL preparation, execution, and JSON/Pointer campaigns on
+Linux.
+`make check-fuzz-formats` covers rows, pages, journal envelopes, streaming
+recovery validation, stored expressions and spill blocks.
+`make check-fuzz-embedding` covers provider batch validation and Arrow
+ownership. Campaigns retain logs, seeds and resulting corpora under
+`build/evidence`; they do not test durable commits.
+`make check-shell-memory` runs typed scalar, cast, EXPLAIN and interchange
+fixtures without native database creation; `make shell-test` additionally
+requires qualified native transactions and administration.
+`make check-model check-inventory-format` checks independent wire fixtures
+and real read-only format rejection without enabling durable writes.
+`make check-compaction-image` runs the independent file verifier on images
+from the production compaction writer using the deterministic storage model.
+`make check-canonical-image` opens SQL-generated production bytes through
+both the independent verifier and the real native read-only shell.
+`make check-version-info` compares the shell's build report with the
+canonical registry and SDK build manifest.
+`make check-cross-sdk` cross-links the Windows x64 and macOS arm64 SDKs
+and checks their export tables; it does not run either target.
 
 ## Documentation
 
 | Guide | What it covers |
 | --- | --- |
 | [SQL reference](docs/sql.md) | Supported syntax, types, queries, schema changes, and exclusions |
-| [C API](docs/api.md) | Embedding, handles, ownership, errors, and Arrow integration |
+| [Embedding APIs](docs/api.md) | C SDK, Goose source package, ownership, errors, and Arrow integration |
 | [Shell reference](tools/shell/README.md) | Batch invocation, dot commands, and CSV/JSON workflows |
-| [Inventory example](examples/inventory/README.md) | Standalone C and Goose consumers of the C SDK |
+| [Inventory example](examples/inventory/README.md) | Independent C SDK and Goose source-package consumers |
 | [Operations](docs/operations.md) | Durability qualification, locking, recovery, backups, and benchmark reproduction |
 | [Catalog and file format](docs/catalog-format.md) | Catalog records, schema expressions, and format identity |
 | [Requirements ledger](docs/requirements.md) | Recorded test evidence and unresolved acceptance requirements |

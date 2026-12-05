@@ -1,3 +1,4 @@
+import os;
 import testfs from "../../validation/model";
 import goossql from "../../src";
 import goossql.compaction;
@@ -34,7 +35,21 @@ fn inspect_image(adapter: gs_backup_fixture::Adapter&, source: gs_backup::Source
     }
     assert(tree.ended);
 }
-fn scenario(p: gs_backup::Pool&, accounting: gs_backup::Accounting&, broker: gs_memory::Broker&, owner: gs_memory::Handle, which: i32) {
+fn emit_pages(fs: const gs_testfs::VirtualFS&, name: const u8[:], length: u64) {
+    let digits = "0123456789abcdef";
+    var bytes: u8[4096] = [0;4096]; var hex: u8[8192] = [0;8192];
+    for i in length / 4096 {
+        let read = gs_testfs::durable_read(fs,name,bytes,i * 4096);
+        assert(read.status == 0 && read.bytes == 4096);
+        for j in bytes.len {
+            hex[2 * j] = digits[(bytes[j] >> 4) as i64];
+            hex[2 * j + 1] = digits[(bytes[j] & 15) as i64];
+        }
+        print("COMPACTION_PAGE ",name," ",i," ",hex[..]);
+    }
+}
+
+fn scenario(p: gs_backup::Pool&, accounting: gs_backup::Accounting&, broker: gs_memory::Broker&, owner: gs_memory::Handle, which: i32, emit: bool) {
     var receipts = gs_pager::Receipts {}; var lease = gs_host::Lease {};
     assert(gs_host::admit(broker,owner,gs_memory::METADATA,4194304,lease).status == 0);
     {
@@ -118,6 +133,7 @@ fn scenario(p: gs_backup::Pool&, accounting: gs_backup::Accounting&, broker: gs_
                 if which == 10 { assert(result.effect == gs_backup::UNCHANGED); destination_unchanged(fs); }
                 else { assert(result.status == 0 && result.effect == gs_backup::REPLACED && result.has_manifest); }
             } else { assert(result.status == 0 && result.state == gs_backup::PUBLISHED && result.has_manifest && full.calls == 1 && full.rows == 8 && full.entries == 4); }
+            if emit { emit_pages(fs,"main",bytes); emit_pages(fs,"dest",built.bytes); }
             assert(handle.id == 0 && source.active_job == 0 && !fs.masked);
         }
         assert(gs_compaction::cancel(p,broker,adapter,source,stale).status == gs_backup::MISUSE);
@@ -171,13 +187,20 @@ fn bulk_tail() {
     assert(cursor.ended && adapter.close(file.handle,error) == 0 && adapter.unlink(1,"scratch",error) == 0);
 }
 fn main() {
+    let arguments = args(); let emit = arguments.len == 2 && arguments[1] == "--emit-images";
+    assert(arguments.len == 1 || emit);
     var broker = gs_memory::Broker {}; assert(gs_memory::init(broker,8901,0) == 0); var owner = gs_memory::open(broker,gs_memory::Limits {}).handle;
     var accounting = gs_backup::Accounting {};
     var limited = gs_memory::open(broker,gs_memory::Limits { metadata: 4096 }).handle; var denied = gs_host::Lease {};
     assert(gs_host::admit(broker,limited,gs_memory::METADATA,4194304,denied).status == gs_memory::LIMIT && !denied.active);
     assert(gs_memory::close(broker,limited) == 0);
     { var pool = gs_backup::Pool {}; assert(gs_backup::init(pool,accounting,broker,owner,8902) == 0);
-        for i in 19 { scenario(pool,accounting,broker,owner,i as i32); } opposite(pool,accounting,broker,owner); bulk_tail();
+        if emit {
+            scenario(pool,accounting,broker,owner,0,true);
+        } else {
+            for i in 19 { scenario(pool,accounting,broker,owner,i as i32,false); }
+            opposite(pool,accounting,broker,owner); bulk_tail();
+        }
         assert(gs_backup::retire(pool,accounting,broker) == 0); }
     gs_compaction_fixture::close_full();
     assert(gs_backup::finish_after_scope(accounting,broker) == 0 && gs_memory::close(broker,owner) == 0);

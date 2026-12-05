@@ -67,7 +67,7 @@ fn no_private_leaks(s: gs_pager::Store&, broker: gs_memory::Broker&, db: i64) {
     assert(usage.status == 0 && usage.dirty_live == 0);
     assert(usage.memory_live <= usage.memory_retained && usage.memory_retained <= d.memory_limit && usage.dirty_retained <= d.dirty_limit);
 }
-fn scan_numeric(s: gs_pager::Store&, broker: gs_memory::Broker&, t: const gs_btree::Tree&, expected: const bool[:], reverse: bool) {
+fn scan_numeric(s: gs_pager::Store&, broker: gs_memory::Broker&, t: const gs_btree::Tree&, expected: const bool[:], reverse: bool, combined: bool) {
     let first = gs_btree::edge(s, broker, t, reverse); var cursor = first.cursor; var count: i64 = 0;
     for present in expected { if present { count += 1; } }
     if count == 0 { assert(first.status == gs_btree::NOT_FOUND); return; }
@@ -75,16 +75,26 @@ fn scan_numeric(s: gs_pager::Store&, broker: gs_memory::Broker&, t: const gs_btr
     for i in expected.len {
         let index = if reverse { expected.len - i - 1 } else { i };
         if !expected[index] { continue; }
-        let item = gs_btree::current(s, broker, t, cursor, output); assert(item.status == 0);
+        let item = if combined && visited > 0 { gs_btree::advance_current(s,broker,t,cursor,reverse,output) }
+            else { gs_btree::current(s,broker,t,cursor,output) };
+        assert(item.status == 0); cursor = item.cursor;
         assert(gs_page::read_u64(output, 0) == (index + 1) as u64);
         let payload: i64 = gs_page::read_u32(output, 8); assert(item.length == 32 + payload);
         for j in payload { assert(output[32 + j] == (((index + 1 + j) % 251) as u8)); }
         visited += 1;
-        assert(gs_btree::advance(s, broker, t, cursor, reverse) == (if visited == count { gs_btree::NOT_FOUND } else { 0 }));
+        if !combined {
+            assert(gs_btree::advance(s,broker,t,cursor,reverse) == (if visited == count { gs_btree::NOT_FOUND } else { 0 }));
+        }
+    }
+    if combined {
+        assert(gs_btree::advance_current(s,broker,t,cursor,reverse,output).status == gs_btree::NOT_FOUND);
     }
 }
 fn check_numeric(s: gs_pager::Store&, broker: gs_memory::Broker&, t: const gs_btree::Tree&, expected: const bool[:]) {
-    scan_numeric(s, broker, t, expected, false); scan_numeric(s, broker, t, expected, true);
+    for combined in [false,true] {
+        scan_numeric(s,broker,t,expected,false,combined);
+        scan_numeric(s,broker,t,expected,true,combined);
+    }
     var probe: u8[1056] = [0;1056]; var output: u8[2048] = [0;2048];
     for i in expected.len {
         let size = numeric_cell(probe, (i + 1) as u64, 0);
@@ -219,12 +229,38 @@ fn overflow_and_freelist(s: gs_pager::Store&, broker: gs_memory::Broker&, db: i6
     assert(gs_pager::state(s, broker, db).state.page_count == high); assert(gs_pager::state(s, broker, db).state.free_head == gs_page::NULL_PAGE);
     assert(gs_pager::rollback_statement(s, broker, db) == 0); assert(gs_pager::rollback(s, broker, db) == 0); no_private_leaks(s, broker, db);
 }
+struct BulkFeed { scratch: u8[:], at: u64 = 0, duplicate: bool = false }
+fn next_bulk(feed: BulkFeed&) -> gs_btree::BulkItem {
+    if feed.at == 32 { return gs_btree::BulkItem { end: true }; }
+    let key = if feed.at == 31 && feed.duplicate { 30 as u64 } else { feed.at };
+    feed.at += 1;
+    let length = index_cell(feed.scratch,key,key+1,1024,960);
+    assert(length == 2000);
+    return gs_btree::BulkItem { bytes: feed.scratch[..length] };
+}
 fn index_and_bulk(s: gs_pager::Store&, broker: gs_memory::Broker&, db: i64) {
     assert(gs_pager::begin(s, broker, db) == 0); var tree = make_tree(s, broker, db, 66, gs_page::TREE_INDEX);
     var cell: u8[2048] = [0;2048]; var out: u8[2048] = [0;2048]; start(s, broker, db);
     for i in 128 { let length = index_cell(cell, (i / 2) as u64, (i + 1) as u64, 1024, 960); assert(length == 2000); assert(insert_cell(s, broker, tree, cell[..length]) == 0); }
     finish(s, broker, db);
     let first = gs_btree::edge(s, broker, tree, false); assert(first.status == 0); var cursor = first.cursor;
+    var small: u8[1999] = [255;1999];
+    let incomplete = gs_btree::advance_current(s,broker,tree,cursor,false,small);
+    assert(incomplete.status == gs_btree::LIMIT && incomplete.length == 2000);
+    for byte in small { assert(byte == 255); }
+    let retried = gs_btree::advance_current(s,broker,tree,cursor,false,out);
+    assert(retried.status == 0 && gs_page::read_u64(out,4) == 2);
+    let exact_bytes = index_cell(cell,0,2,1024,960);
+    let short_lookup = gs_btree::lookup(s,broker,tree,cell[..exact_bytes],small);
+    assert(short_lookup.status == gs_btree::LIMIT && short_lookup.length == exact_bytes);
+    for byte in small { assert(byte == 255); }
+    let exact_lookup = gs_btree::lookup(s,broker,tree,cell[..exact_bytes],out);
+    assert(exact_lookup.status == 0 && exact_lookup.length == exact_bytes);
+    for byte in exact_bytes { assert(out[byte] == cell[byte]); }
+    let missing = index_cell(cell,0,991,1024,0);
+    let missing_lookup = gs_btree::lookup(s,broker,tree,cell[..missing],small);
+    assert(missing_lookup.status == gs_btree::NOT_FOUND && missing_lookup.length == 0);
+    for byte in small { assert(byte == 255); }
     for i in 128 {
         let found = gs_btree::current(s, broker, tree, cursor, out); assert(found.status == 0 && found.length == 2000);
         assert(gs_page::read_u64(out, 4) == (i + 1) as u64);
@@ -236,9 +272,21 @@ fn index_and_bulk(s: gs_pager::Store&, broker: gs_memory::Broker&, db: i64) {
     finish(s, broker, db); assert(gs_btree::edge(s, broker, tree, false).status == gs_btree::NOT_FOUND);
     assert(gs_pager::rollback_to(s, broker, db, 1) == 0); tree.root = saved_index_root;
     assert(gs_btree::edge(s, broker, tree, true).status == 0); assert(gs_pager::release(s, broker, db, 1) == 0);
-    var packed: u8[64000] = [0;64000]; var offsets: i64[33] = [0;33];
-    for i in 32 { let length = index_cell(packed[i * 2000..(i + 1) * 2000], i as u64, (i + 1) as u64, 1024, 960); offsets[i + 1] = offsets[i] + length; }
-    start(s, broker, db); let bulk = gs_btree::bulk_build(s, broker, db, 67, gs_page::TREE_INDEX, packed, offsets); assert(bulk.status == 0); finish(s, broker, db);
+    let seed = make_tree(s,broker,db,67,gs_page::TREE_INDEX);
+    let before_build = gs_pager::state(s,broker,db);
+    assert(before_build.status == 0 && gs_btree::edge(s,broker,seed,false).status == gs_btree::NOT_FOUND);
+    // The final item duplicates the previous full key, after leaf pages have
+    // been staged. Rollback must restore the seed and all allocation state.
+    var feed = BulkFeed { scratch: cell, duplicate: true };
+    start(s,broker,db);
+    let rejected = gs_btree::bulk_build_stream(s,broker,seed,feed,next_bulk);
+    assert(rejected.status == gs_btree::CONSTRAINT &&
+        gs_pager::state(s,broker,db).state.page_count > before_build.state.page_count);
+    assert(gs_pager::rollback_statement(s,broker,db) == 0);
+    assert(gs_pager::state(s,broker,db).state.page_count == before_build.state.page_count);
+    assert(gs_btree::edge(s,broker,seed,false).status == gs_btree::NOT_FOUND);
+    feed.at = 0; feed.duplicate = false;
+    start(s, broker, db); let bulk = gs_btree::bulk_build_stream(s,broker,seed,feed,next_bulk); assert(bulk.status == 0); finish(s, broker, db);
     let last = gs_btree::edge(s, broker, bulk.tree, true); assert(last.status == 0); cursor = last.cursor;
     for i in 32 {
         assert(gs_btree::current(s, broker, bulk.tree, cursor, out).status == 0); assert(gs_page::read_u64(out, 4) == (32 - i) as u64);
@@ -306,6 +354,7 @@ fn cursor_and_catalog_roots(s: gs_pager::Store&, broker: gs_memory::Broker&) {
     assert(gs_btree::current(s, broker,tree,before_mutation.cursor,output).status == gs_btree::MISUSE);
     var stale = before_mutation.cursor;
     assert(gs_btree::advance(s, broker,tree,stale,false) == gs_btree::MISUSE);
+    assert(gs_btree::advance_current(s,broker,tree,stale,false,output).status == gs_btree::MISUSE);
     finish(s, broker,db);
     let saved_root = tree.root;
     assert(gs_pager::savepoint(s, broker,db,7) == 0);
@@ -407,12 +456,95 @@ fn retained_reopen(broker: gs_memory::Broker&, receipts: gs_pager::Receipts&) {
     }
     assert(gs_pager::retire(store,broker,receipts) == 0);
 }
+
+fn catalog_fixed_field(store: gs_pager::Store&, broker: gs_memory::Broker&) {
+    let db = new_database(store,broker,gs_pager::MEMORY_DEFAULT,gs_pager::DIRTY_DEFAULT);
+    let tree = gs_btree::Tree { db: db, root: 2, owner: gs_page::SYSTEM_OWNER, kind: gs_page::TREE_CATALOG };
+    var original: u8[6100] = [0;6100]; for i in original.len { original[i] = (i % 251) as u8; }
+    var cell: u8[1056] = [0;1056]; var probe: u8[32] = [0;32];
+    gs_page::write_u64(probe,0,16); gs_page::write_u64(probe,16,gs_page::NULL_PAGE); gs_page::write_u32(probe,24,1);
+    assert(gs_pager::begin(store,broker,db) == 0); start(store,broker,db);
+    let length,built = gs_btree::row_cell(store,broker,tree,16,1,original,cell); assert(built == 0);
+    let inserted,root = gs_btree::insert(store,broker,tree,cell[..length]); assert(inserted == 0 && root == tree.root);
+    finish(store,broker,db); assert(gs_pager::commit(store,broker,db) == 0);
+    let before = gs_pager::state(store,broker,db).state;
+    var expected: u8[6100] = original;
+    var actual: u8[6100] = [0;6100];
+    fn verify(wanted: const u8[:]) {
+        let row = gs_btree::lookup(store,broker,tree,probe,cell); assert(row.status == 0);
+        let bytes,status = gs_btree::read_row(store,broker,tree,cell[..row.length],actual);
+        assert(status == 0 && bytes == wanted.len && actual[..] == wanted);
+        let state = gs_pager::state(store,broker,db).state;
+        assert(state.catalog_root == before.catalog_root && state.free_head == before.free_head &&
+            state.page_count == before.page_count);
+    }
+    assert(gs_pager::begin(store,broker,db) == 0); start(store,broker,db);
+    // Inline, a split at the inline boundary, a split between overflow
+    // pages and an update wholly inside the second overflow page.
+    for offset in [7,1020,5052,5600] {
+        let old = gs_page::read_u64(expected,offset); let new = old ^ 18446744073709551615;
+        assert(gs_btree::patch_catalog_u64(store,broker,tree,probe,16,1,expected.len,offset,old,new) == 0);
+        gs_page::write_u64(expected,offset,new);
+    }
+    finish(store,broker,db); assert(gs_pager::commit(store,broker,db) == 0); verify(expected);
+
+    assert(gs_pager::begin(store,broker,db) == 0); start(store,broker,db);
+    let previous = gs_page::read_u64(expected,5052);
+    // Only the old byte in the second physical page differs. Statement undo
+    // must restore the first page as well as keeping the second unchanged.
+    assert(gs_btree::patch_catalog_u64(store,broker,tree,probe,16,1,expected.len,5052,
+        previous ^ (1 as u64 << 63),0) == gs_btree::CORRUPT);
+    assert(gs_pager::rollback_statement(store,broker,db) == 0); verify(expected);
+    assert(gs_pager::rollback(store,broker,db) == 0 && gs_pager::close(store,broker,db) == 0);
+}
+
+fn transactional_state(store: gs_pager::Store&, broker: gs_memory::Broker&) {
+    let db = new_database(store,broker,gs_pager::MEMORY_DEFAULT,gs_pager::DIRTY_DEFAULT);
+    assert(bytes_of(store.databases[db..db + 1]).len as u64 <= gs_pager::DATABASE_CHARGE);
+    assert(gs_pager::begin(store,broker,db) == 0);
+    start(store,broker,db);
+    var current = gs_format::State { application_version: 11 };
+    assert(gs_pager::put_state(store,broker,db,current) == 0);
+    assert(gs_pager::state(store,broker,db).state.application_version == 11);
+    var wire: u8[4096] = [0;4096];
+    current.application_version = 21;
+    assert(gs_format::encode_state(wire,current) == 0 && gs_pager::write(store,broker,db,1,wire) == 0);
+    assert(gs_pager::state(store,broker,db).state.application_version == 21);
+    // Replacing a checked state in the *same* overlay frame must invalidate it
+    // even when the generic common-page check accepts the raw sealed image.
+    wire[256] = 1; assert(gs_page::seal_page(wire) == 0);
+    assert(gs_pager::write(store,broker,db,1,wire) == 0);
+    assert(gs_pager::state(store,broker,db).status == gs_pager::CORRUPT);
+    assert(gs_pager::rollback_statement(store,broker,db) == 0);
+    assert(gs_pager::state(store,broker,db).state.application_version == 0);
+
+    start(store,broker,db);
+    assert(gs_pager::put_state(store,broker,db,current) == 0); finish(store,broker,db);
+    assert(gs_pager::savepoint(store,broker,db,1) == 0);
+    start(store,broker,db); current.application_version = 22;
+    assert(gs_pager::put_state(store,broker,db,current) == 0); finish(store,broker,db);
+    assert(gs_pager::freeze(store,broker,db) == 0);
+    assert(gs_pager::state(store,broker,db).state.sequence == 1);
+    assert(gs_pager::thaw(store,broker,db) == 0);
+    let thawed = gs_pager::state(store,broker,db);
+    assert(thawed.status == 0 && thawed.state.sequence == 0 && thawed.state.application_version == 22);
+    assert(gs_pager::rollback_to(store,broker,db,1) == 0);
+    assert(gs_pager::state(store,broker,db).state.application_version == 21);
+    assert(gs_pager::commit(store,broker,db) == 0);
+    assert(gs_pager::before_image(store,broker,db,1,wire) == 0);
+    let published = gs_format::decode_state(wire,12288);
+    assert(published.status == 0 && published.state.sequence == 1 && published.state.application_version == 21);
+    assert(gs_pager::close(store,broker,db) == 0);
+}
+
 fn fixture(broker: gs_memory::Broker&, receipts: gs_pager::Receipts&) {
     var store = gs_pager::Store {};
     let a = new_database(store, broker, gs_pager::MEMORY_DEFAULT, gs_pager::DIRTY_DEFAULT);
     let b = new_database(store, broker, gs_pager::MEMORY_DEFAULT, gs_pager::DIRTY_DEFAULT);
     model_transactions(store, broker, a, b); overflow_and_freelist(store, broker, b); index_and_bulk(store, broker, b); exhausted_budget(store, broker);
     cursor_and_catalog_roots(store, broker); corrupt_free_entries(store, broker);
+    catalog_fixed_field(store,broker);
+    transactional_state(store,broker);
     assert(gs_pager::retire(store,broker,receipts) == 0);
 }
 fn main() {

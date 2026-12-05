@@ -23,7 +23,7 @@ fn prepare(connection: gs_connection_pool::Handle, sql: const u8[:], expected: i
         if exhausted { s.work.remaining = 0; }
         let compiled = if s.kind == gs_parser::ANALYZE {
             gs_engine_administration::prepare_parsed(h,sql,hosts,syntax,workspace,scalar,plan,lease)
-        } else { gs_engine_schema_prepare::prepare_parsed(h,sql,hosts,syntax,workspace,scalar,plan,lease) };
+        } else { gs_engine_schema_prepare::prepare_parsed(h,sql,hosts,syntax,lease) };
         if compiled.status != expected {
             print("schema prepare=",compiled.status," expected=",expected," node=",compiled.node," span=",compiled.start,":",compiled.end);
         }
@@ -59,7 +59,7 @@ fn run(h: gs_statement_pool::Handle, committed: bool = true, expected: i32 = 0, 
         assert(gs_host::admit(gs_engine_runtime::broker,h.owner,gs_memory::METADATA,available - 1024,blocked).status == 0);
     }
     if exhausted { s.work.remaining = 0; }
-    let result = gs_engine_ddl::execute(s.connection,s.ddl,s.work,s.polling,s.io,s.clock);
+    let result = gs_engine_ddl::execute(s.connection,s.ddl,s.work,s.polling,s.io,s.clock,s.ddl_spill,s.execution_options);
     if result.status != expected { print("execute=",result.status," expected=",expected," object=",result.object); }
     assert(result.status == expected && result.cleanup_status == 0);
     if blocked.active { assert(gs_host::release(gs_engine_runtime::broker,blocked) == 0); }

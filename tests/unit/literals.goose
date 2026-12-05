@@ -24,6 +24,22 @@ fn main() {
     assert(leading.status == 0 && leading.value.integer == 120 && leading.value.descriptor.precision == 3 && leading.value.descriptor.scale == 2);
     let real = decode("SELECT 1.25e2",bytes);
     assert(real.status == 0 && real.value.real == 125.0 && real.value.descriptor.tag == gs_value::DOUBLE);
+    let boundary_sql = [
+        "SELECT 1.00000000000000011102230246251565404236316680908203125e0",
+        "SELECT 1.00000000000000011102230246251565404236316680908203126e0",
+        "SELECT 2.2250738585072011e-308", "SELECT 2.2250738585072014e-308",
+        "SELECT 2.4703282292062327e-324", "SELECT 2.4703282292062328e-324",
+        "SELECT 1.7976931348623157e308"
+    ];
+    let boundary_bits: u64[7] = [
+        0x3ff0000000000000, 0x3ff0000000000001,
+        0x000fffffffffffff, 0x0010000000000000, 0, 1, 0x7fefffffffffffff
+    ];
+    for i in boundary_sql.len {
+        let rounded = decode(boundary_sql[i],bytes);
+        assert(rounded.status == 0 && rounded.value.descriptor.tag == gs_value::DOUBLE &&
+            binary::bits_of_f64(rounded.value.real) == boundary_bits[i]);
+    }
     assert(decode("SELECT 1e309",bytes).status == 1005);
     let text = decode("SELECT 'it''s 🦆'",bytes);
     assert(text.status == 0 && text.value.bytes == "it's 🦆");

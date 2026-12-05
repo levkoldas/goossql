@@ -3,11 +3,11 @@ namespace gs_temporary_native;
 
 // Flat extern carriers only; all constructors pass through the one attached
 // native registry tracker. No independently admitted native registry exists.
-extern fn mkdir_raw(parent: u64, name: const u8&, length: u64, out: u64&, error: gs_native::Error&) -> i32 = "gs_native_create_private_directory";
-extern fn open_raw(parent: u64, name: const u8&, length: u64, out: u64&, error: gs_native::Error&) -> i32 = "gs_native_open_child_directory";
-extern fn remove_raw(parent: u64, name: const u8&, length: u64, error: gs_native::Error&) -> i32 = "gs_native_remove_directory";
-extern fn next_raw(directory: u64, cursor: u64&, name: u8&, capacity: u64, length: u64&, kind: u32&, error: gs_native::Error&) -> i32 = "gs_native_directory_next";
-extern fn process_identity(pid: u64&, birth_high: u64&, birth_low: u64&, error: gs_native::Error&) -> i32 = "gs_native_process_identity";
+extern fn mkdir_raw(parent: u64, name: const u8&, length: u64, out: u64&, error: gs_native::Error&) -> i32 = "goose_sql_native_create_private_directory";
+extern fn open_raw(parent: u64, name: const u8&, length: u64, out: u64&, error: gs_native::Error&) -> i32 = "goose_sql_native_open_child_directory";
+extern fn remove_raw(parent: u64, name: const u8&, length: u64, error: gs_native::Error&) -> i32 = "goose_sql_native_remove_directory";
+extern fn next_raw(directory: u64, cursor: u64&, name: u8&, capacity: u64, length: u64&, kind: u32&, error: gs_native::Error&) -> i32 = "goose_sql_native_directory_next";
+extern fn process_identity(pid: u64&, birth_high: u64&, birth_low: u64&, error: gs_native::Error&) -> i32 = "goose_sql_native_process_identity";
 fn open(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, parent: u64, name: const u8[:], create: bool, out: u64&) -> gs_native_budget::Result {
     out = 0;
     if name.len == 0 { return gs_native_budget::Result { status: gs_native::INVALID }; }

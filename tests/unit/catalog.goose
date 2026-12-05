@@ -403,9 +403,9 @@ fn fixture(b: gs_memory::Broker&, receipts: gs_pager::Receipts&) {
     assert(session.schema_epoch > temporary_epoch && session.next_object == 17 && gs_catalog::lookup_name(cache,quoted_upper,1).status == 1);
     // Stable row IDs roll back without changing semantic epochs.
     assert(gs_pager::begin_statement(store,b,db) == 0); let epoch = session.schema_epoch;
-    assert(gs_catalog::allocate_row_id(store,b,session,cache,16,wire).id == 1); assert(gs_catalog::allocate_row_id(store,b,session,cache,16,wire).id == 2);
+    assert(gs_catalog::allocate_row_id(store,b,session,cache,16).id == 1); assert(gs_catalog::allocate_row_id(store,b,session,cache,16).id == 2);
     assert(session.schema_epoch == epoch); assert(gs_pager::rollback_statement(store,b,db) == 0); restore(store,b,session,cache,checks);
-    assert(gs_pager::begin_statement(store,b,db) == 0); assert(gs_catalog::allocate_row_id(store,b,session,cache,16,wire).id == 1); assert(gs_pager::commit_statement(store,b,db) == 0);
+    assert(gs_pager::begin_statement(store,b,db) == 0); assert(gs_catalog::allocate_row_id(store,b,session,cache,16).id == 1); assert(gs_pager::commit_statement(store,b,db) == 0);
     // Bound manifests survive rename rollback and connection-local reopening.
     assert(gs_pager::begin_statement(store,b,db) == 0); let vl = view_record(record,17,"v",16,"SELECT a FROM t",true); let vn = gs_catalog::Name { bytes: "v" };
     assert(gs_catalog::create(store,b,session,cache,record[..vl],vn,checks,engine_check,engine_verify) == 0); assert(gs_pager::commit_statement(store,b,db) == 0);
@@ -479,12 +479,19 @@ fn fixture(b: gs_memory::Broker&, receipts: gs_pager::Receipts&) {
     assert(gs_pager::begin(store,b,db) == 0); assert(gs_pager::begin_statement(store,b,db) == 0);
     let exhausted = table_record(record,16,root,"t",gs_catalog::MAX_ROW_ID,true);
     assert(gs_catalog::replace(store,b,reopened,cache,record[..exhausted],checks,engine_check,engine_verify) == 0);
-    let last_row = gs_catalog::allocate_row_id(store,b,reopened,cache,16,wire); assert(last_row.status == 0 && last_row.id == gs_catalog::MAX_ROW_ID);
-    assert(gs_catalog::allocate_row_id(store,b,reopened,cache,16,wire).status == 1011); assert(gs_pager::rollback_statement(store,b,db) == 0); restore(store,b,reopened,cache,checks);
-    assert(gs_pager::begin_statement(store,b,db) == 0); let state = gs_pager::state(store,b,db); var exhausted_state = state.state; exhausted_state.next_object_id = gs_catalog::MAX_ID - 1;
-    assert(gs_pager::put_state(store,b,db,exhausted_state) == 0); assert(gs_pager::commit_statement(store,b,db) == 0); restore(store,b,reopened,cache,checks);
-    assert(gs_pager::begin_statement(store,b,db) == 0); let high_id = gs_catalog::MAX_ID - 1; let high_root = make_root(store,b,db,high_id); let high = table_record(record,high_id,high_root,"last"); let high_name = gs_catalog::Name { bytes: "last" };
-    assert(gs_catalog::create(store,b,reopened,cache,record[..high],high_name,checks,engine_check,engine_verify) == 1011); assert(gs_pager::rollback_statement(store,b,db) == 0);
+    let last_row = gs_catalog::allocate_row_id(store,b,reopened,cache,16); assert(last_row.status == 0 && last_row.id == gs_catalog::MAX_ROW_ID);
+    assert(gs_catalog::allocate_row_id(store,b,reopened,cache,16).status == 1011); assert(gs_pager::rollback_statement(store,b,db) == 0); restore(store,b,reopened,cache,checks);
+    assert(gs_pager::begin_statement(store,b,db) == 0); let state = gs_pager::state(store,b,db);
+    var final_state = state.state; let last_id = gs_page::OBJECT_ID_EXHAUSTED - 1; final_state.next_object_id = last_id;
+    assert(gs_pager::put_state(store,b,db,final_state) == 0); assert(gs_pager::commit_statement(store,b,db) == 0); restore(store,b,reopened,cache,checks);
+    assert(gs_pager::begin_statement(store,b,db) == 0);
+    let high_root = make_root(store,b,db,last_id); let high = table_record(record,last_id,high_root,"last"); let high_name = gs_catalog::Name { bytes: "last" };
+    assert(gs_catalog::create(store,b,reopened,cache,record[..high],high_name,checks,engine_check,engine_verify) == 0);
+    assert(gs_pager::state(store,b,db).state.next_object_id == gs_page::OBJECT_ID_EXHAUSTED);
+    assert(gs_pager::commit_statement(store,b,db) == 0);
+    assert(gs_pager::begin_statement(store,b,db) == 0);
+    assert(gs_catalog::create(store,b,reopened,cache,record[..high],high_name,checks,engine_check,engine_verify) == 1011);
+    assert(gs_pager::rollback_statement(store,b,db) == 0);
     assert(gs_pager::rollback(store,b,db) == 0); restore(store,b,reopened,cache,checks);
     assert(gs_pager::retire(store,b,receipts) == 0);
 }

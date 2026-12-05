@@ -86,7 +86,7 @@ fn prepare_parsed(h: gs_statement_pool::Handle, sql: const u8[:], hosts: const g
         // Transaction control has no relational operators and is not performed.
         if !gs_work::poll(s.work,s.polling,gs_polling::poll) { prepared = diagnostic(s.work.status); }
     } else {
-        prepared = gs_engine_schema_prepare::prepare_parsed(h,sql,hosts,syntax,workspace,scalar,plan,lease,options);
+        prepared = gs_engine_schema_prepare::prepare_parsed(h,sql,hosts,syntax,lease,options);
         if prepared.status == 0 {
             var ddl = gs_ddl_store::empty(gs_engine_runtime::ddl);
             status = gs_ddl_store::view(gs_engine_runtime::ddl,gs_engine_runtime::broker,s.ddl,ddl);
@@ -244,10 +244,11 @@ fn scan_collector(h: gs_statement_pool::Handle, table: const gs_table_schema::De
             let policy = gs_analyze::Guard { readonly: c.native.readonly || c.native.immutable,
                 active_cursors: c.native.cursors, schema_epoch: s.schema_epoch };
             let scratch = gs_analyze::Scratch { cell: cell, row: row, arena: arena, defined: defined };
+            var json = gs_json::Budget { gs_engine_runtime::broker,h.owner };
             let scanned = gs_analyze::scan(gs_engine_runtime::pager,gs_engine_runtime::broker,gs_engine_runtime::slab,
-                gs_engine_runtime::programs,table,collector,policy,scratch,values,selected,bank,gs_engine_runtime::json,lease,
+                gs_engine_runtime::programs,table,collector,policy,scratch,values,selected,bank,json,lease,
                 s.work,s.polling,gs_polling::poll);
-            result.status = scanned.status;
+            result.status = scanned.status; result.subcode = scanned.subcode;
             if result.status == 0 {
                 let indexes = gs_analyze::scan_indexes(gs_engine_runtime::pager,gs_engine_runtime::broker,c.database,
                     schema,table.object,collector,policy,lease,s.work,s.polling,gs_polling::poll);
@@ -317,7 +318,8 @@ fn publish_collector(h: gs_statement_pool::Handle, object: u64, collector: gs_st
                     result.status = built.status;
                     if result.status == 0 {
                         let offsets = [0 as i64,built.required];
-                        let published = gs_engine_ddl::publish(s.connection,record[..built.required],offsets,s.work,s.polling,s.io,s.clock);
+                        var context = gs_engine_ddl::Context { connection: s.connection, epoch: c.session.schema_epoch, clock: s.clock, verify: c.verify };
+                        let published = gs_engine_ddl::publish(s.connection,record[..built.required],offsets,s.work,s.polling,s.io,context);
                         result.status = published.status; result.cleanup_status = published.cleanup_status; result.subcode = published.subcode;
                         if published.status != 0 { result.object = published.object; result.constraint = published.constraint; result.row = published.row; }
                     }
@@ -427,7 +429,8 @@ fn analyze(h: gs_statement_pool::Handle, config: gs_statistics::Config = gs_stat
         }
     }
     retain(result,gs_host::release(gs_engine_runtime::broker,lease));
-    s.diagnostic.query = gs_query_execute::retain(s.diagnostic.query,gs_query_execute::Diagnostic { status: result.status, secondary: result.cleanup_status });
+    s.diagnostic.query = gs_query_execute::retain(s.diagnostic.query,gs_query_execute::Diagnostic {
+        status: result.status, secondary: result.cleanup_status, subcode: result.subcode });
     s.diagnostic.object = result.object; s.state = if result.status == 0 { gs_statement_pool::DONE } else { gs_statement_pool::ERROR };
     return result;
 }

@@ -1,4 +1,4 @@
-# This project consumes only the SDK's public headers and library outputs.
+# The C consumers link the SDK; the Goose consumer builds the source package.
 SDK_INCLUDE ?= ../../include
 SDK_LIBRARY ?= ../../build/public/libgoossql.a
 GOOSE ?= ../../build/tools/goose-v2026.5/goose
@@ -18,10 +18,8 @@ inventory-report: report.c $(SDK_LIBRARY)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(SDK_LIBRARY) $(LDFLAGS) $(LDLIBS) -o $@
 
 goose-report: inventory-goose-report
-inventory-goose-report: report.goose report.c $(SDK_LIBRARY)
-	$(GOOSE) --standalone -o inventory_report_generated.c report.goose
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DINVENTORY_GOOSE -c report.c -o inventory_report_bridge.o
-	$(CC) -std=c11 -O2 inventory_report_generated.c inventory_report_bridge.o $(SDK_LIBRARY) $(LDFLAGS) $(LDLIBS) -o $@
+inventory-goose-report: report.goose $(wildcard ../../src/*.goose ../../src/*.build ../../platform/*.c ../../platform/*.h ../../platform/*/*.c ../../include/*.h) ../../src/contract.registry
+	$(GOOSE) build $< -o $@ --cc "$(CC)"
 
 clean:
-	rm -f inventory inventory-report inventory-goose-report inventory_report_generated.c inventory_report_bridge.o
+	rm -f inventory inventory-report inventory-goose-report

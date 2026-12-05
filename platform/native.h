@@ -107,6 +107,8 @@ int32_t gs_native_shutdown(gs_native_error *error);
  * Owner-thread, allocation-free; failure leaves *out unchanged. */
 int32_t gs_native_runtime_identity(uint64_t *out, gs_native_error *error);
 int32_t gs_native_get_capabilities(gs_native_capabilities *out, gs_native_error *error);
+/* Immutable build capabilities only: no runtime ownership or OS calls. */
+void gs_native_build_capabilities(gs_native_capabilities *out);
 
 /* Owner-thread, allocation-free admission queries. Initialize output headers to
  * exactly sizeof(record), GS_NATIVE_ABI_REVISION and reserved words to zero.

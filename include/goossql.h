@@ -9,6 +9,7 @@
 extern "C" {
 #endif
 
+#define GS_API_REVISION UINT32_C(1)
 #define GS_OPEN_MEMORY UINT64_C(1)
 #define GS_OPEN_READ_ONLY UINT64_C(2)
 #define GS_OPEN_IMMUTABLE UINT64_C(4)
@@ -18,6 +19,12 @@ extern "C" {
 #define GS_SUBCODE_ABI_MISMATCH UINT32_C(1)
 #define GS_SUBCODE_INVALID_HANDLE UINT32_C(2)
 #define GS_SUBCODE_WRONG_THREAD UINT32_C(3)
+#define GS_SUBCODE_SYNTAX_INVALID_UTF8 UINT32_C(1)
+#define GS_SUBCODE_TYPE_INVALID_JSON UINT32_C(1)
+#define GS_SUBCODE_TYPE_INVALID_JSON_POINTER UINT32_C(2)
+#define GS_SUBCODE_TYPE_JSON_KIND UINT32_C(3)
+#define GS_SUBCODE_TYPE_INVALID_UTF8 UINT32_C(4)
+#define GS_SUBCODE_CORRUPT_INVALID_UTF8 UINT32_C(1)
 #define GS_EFFECT_UNCHANGED INT32_C(0)
 #define GS_EFFECT_STATEMENT_ROLLED_BACK INT32_C(1)
 #define GS_EFFECT_TRANSACTION_ROLLED_BACK INT32_C(2)
@@ -48,6 +55,7 @@ extern "C" {
 #define GS_SUBCODE_CONSTRAINT_GENERATED_CYCLE UINT32_C(5)
 #define GS_SUBCODE_CONSTRAINT_MUTATION_CONFLICT UINT32_C(6)
 #define GS_SUBCODE_CONSTRAINT_UPSERT_CARDINALITY UINT32_C(7)
+#define GS_SUBCODE_CONSTRAINT_GENERATED_COLUMN UINT32_C(8)
 #define GS_SUBCODE_LIMIT_QUERY_MEMORY UINT32_C(1)
 #define GS_SUBCODE_LIMIT_TRANSACTION_MEMORY UINT32_C(2)
 #define GS_SUBCODE_LIMIT_INDEX_KEY UINT32_C(3)
@@ -59,6 +67,7 @@ extern "C" {
 #define GS_SUBCODE_LIMIT_NATIVE_IO UINT32_C(9)
 #define GS_SUBCODE_LIMIT_TEMP_BYTES UINT32_C(10)
 #define GS_SUBCODE_LIMIT_TEMP_DESCRIPTORS UINT32_C(11)
+#define GS_SUBCODE_LIMIT_INDEX_CELL UINT32_C(12)
 #define GS_SUBCODE_BUSY_ACTIVE_CURSOR UINT32_C(1)
 #define GS_SUBCODE_BUSY_BACKUP_ACTIVE UINT32_C(2)
 #define GS_SUBCODE_BUSY_ACTIVE_STATEMENT UINT32_C(3)
@@ -164,16 +173,7 @@ typedef struct gs_statement_counters_info {
     uint64_t timings_ns[4];
     uint32_t active[4];
 } gs_statement_counters_info;
-typedef struct gs_build_metadata {
-    uint32_t struct_size, abi_revision;
-    uint64_t flags, reserved[2];
-    uint32_t format_revision, sql_revision, catalog_revision, key_revision;
-    uint32_t checksum_revision, schema_expression_revision, statistics_revision, reserved32;
-    uint64_t registry_bytes;
-    uint8_t registry_sha256[32];
-} gs_build_metadata;
 GS_API int32_t gs_statement_counters(gs_statement, gs_statement_counters_info *);
-GS_API int32_t gs_build_info(gs_build_metadata *);
 
 typedef struct gs_administration_options {
     uint32_t struct_size, abi_revision;
@@ -273,13 +273,25 @@ typedef struct gs_trace_options {
 } gs_trace_options;
 GS_API int32_t gs_set_trace(const gs_trace_options *);
 
-/* version_info is the only pre-initialization inspection call. It uses fixed
- * primitives so a consumer can discover the ABI before constructing records.
- * Initialization is once per loaded library. All calls except cancel_request
+typedef struct gs_version_details {
+    uint32_t struct_size, abi_revision;
+    uint64_t flags, reserved[2];
+    uint32_t api_revision, format_revision, sql_revision, catalog_revision, key_revision;
+    uint32_t checksum_revision, schema_expression_revision, statistics_revision;
+    uint32_t platform, qualified_durable;
+    uint64_t registry_bytes, qualified_primitives;
+    uint8_t registry_sha256[32], build_sha256[32];
+    gs_bytes compiler_revision; /* Library-owned UTF-8 bytes, no terminator. */
+} gs_version_details;
+
+/* Pass details_bytes=0 and details=NULL to discover the exact ABI. Otherwise
+ * pass the exact record size and a current header. Both outputs are unchanged
+ * on failure. This stateless call is safe before initialization and from any thread.
+ * Initialization is once per loaded library. Other calls except cancel_request
  * and Arrow releases require the initializing thread; callback reentry fails.
  * Shutdown is BUSY while any connection, registration, token, job or Arrow node
  * remains. Successful shutdown releases the Goose runtime after its last frame. */
-GS_API int32_t gs_version_info(uint32_t *abi_revision, uint32_t *format_revision);
+GS_API int32_t gs_version_info(uint32_t *abi_revision, uint64_t details_bytes, gs_version_details *details);
 GS_API int32_t gs_runtime_options_default(gs_runtime_options *out);
 GS_API int32_t gs_open_options_default(gs_open_options *out);
 GS_API int32_t gs_execution_options_default(gs_execution_options *out);

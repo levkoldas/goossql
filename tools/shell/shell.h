@@ -34,6 +34,8 @@ int sh_utf8(const unsigned char *, size_t);
 int sh_script(sh_shell *, FILE *);
 int sh_command(sh_shell *, char *);
 int sh_json_string(FILE *, const unsigned char *, size_t);
+int sh_migration_plan(sh_shell *source, sh_shell *stage, FILE *input);
+int sh_migrate(const char *source_path, const char *destination, const char *plan_path);
 int sh_snapshot(sh_shell *, gs_statement, int);
 int sh_print_counters(FILE *, const gs_statement_counters_info *);
 typedef int (*sh_statement_fn)(void *, const char *, size_t);

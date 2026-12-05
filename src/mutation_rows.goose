@@ -25,7 +25,7 @@ struct Row { status: i32 = 0, row: u64 = 0, version: u64 = 0, end: bool = false 
 fn open(broker: gs_memory::Broker&, rows: gs_query_rows::Pool&, owner: gs_memory::Handle, runtime: u64, invocation: u64,
     kind: u16, table: u64, memory_bytes: i64, hard_row_bytes: i64, returning: bool, snapshot: Snapshot&) -> i32 {
     if snapshot.identity.runtime != 0 || snapshot.old.runtime != 0 || snapshot.new.runtime != 0 || snapshot.returning.runtime != 0 ||
-       kind < gs_mutation_compile::INSERT || kind > gs_mutation_compile::DELETE || !gs_catalog::object_id(table) { return gs_memory::MISUSE; }
+       kind < gs_mutation_compile::INSERT || kind > gs_mutation_compile::DELETE || !gs_page::valid_object_id(table) { return gs_memory::MISUSE; }
     snapshot.kind = kind; snapshot.table = table;
     let identity = gs_query_rows::open(broker,rows,owner,runtime,invocation,memory_bytes,64); snapshot.identity = identity.handle;
     if identity.status != 0 { snapshot.phase = FAILED; return identity.status; }

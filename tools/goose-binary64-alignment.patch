@@ -1,0 +1,34 @@
+--- a/stdlib/std.goose
++++ b/stdlib/std.goose
+@@ -1940,9 +1940,8 @@
+ 
+ // -- exact rounding
+ 
+-// The C library's split of a double into a fraction in [0.5, 1) and a power
+-// of two, and its inverse.
+-extern fn float_text::frexp(x: f64, e: i32&) -> f64;
++// By-value bit cast: the embedded C runtime may use packed Goose locals.
++extern fn float_text::binary64_bits(x: f64) -> u64 = "gs_f64_to_bits";
+ extern fn float_text::ldexp(x: f64, e: i32) -> f64;
+ 
+ // The digits of the shortest form of x, finite and not zero, by magnitude:
+@@ -1969,13 +1968,12 @@
+         m = MAX_EXACT - 1;
+         k = 971;
+     } else if v > 0.0 {
+-        var e: i32 = 0;
+-        let f = frexp(v, e);
+-        m = (f * 9007199254740992.0) as! u64;
+-        k = e - 53;
+-        if k < -1074 {
+-            m >>= -1074 - k;
+-            k = -1074;
++        let bits = binary64_bits(v);
++        let biased = ((bits >> 52) & 2047) as i64;
++        m = bits & (MAX_EXACT / 2 - 1);
++        if biased != 0 {
++            m |= MAX_EXACT / 2;
++            k = biased - 1075;
+         }
+     }
+     loop {

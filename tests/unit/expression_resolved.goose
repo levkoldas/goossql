@@ -39,7 +39,7 @@ fn lazy_case() {
     var registers: gs_value::Value[2] = [gs_value::Value {};2];
     var defined: bool[2] = [false;2];
     var arena: u8[0] = [];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     let clock = gs_builtin::StatementClock {};
     var context = gs_work::Pure {};
     for state in 3 {
@@ -75,7 +75,7 @@ fn text_lifetimes_and_validation() {
     var registers: gs_value::Value[3] = [gs_value::Value {};3];
     var defined: bool[3] = [false;3];
     var arena: u8[4] = [0;4];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     let clock = gs_builtin::StatementClock {};
     var context = gs_work::Pure {};
     var source = Source { mode: 5 };
@@ -136,7 +136,7 @@ fn recursive_borrowed_origins_and_refresh() {
         var moved = false;
         var calls: i64 = 0;
         var refreshes: i64 = 0;
-        var workspace = gs_json::JsonWorkspace {};
+        let workspace: gs_json::Budget? = null;
         let clock = gs_builtin::StatementClock {};
         var context = gs_work::Pure {};
         var meter = gs_work::Meter { remaining: 100000 };

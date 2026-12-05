@@ -1,6 +1,7 @@
 import .query_execute;
 import .table_schema;
 import .query_index;
+import .query_vector;
 namespace gs_query_source;
 
 // Source acquisition, not relational evaluation. B+tree seeks cost O(height),
@@ -17,10 +18,12 @@ struct Options {
     batch_rows: i64 = 1024, batch_bytes: i64 = 262144, error_bytes: i64 = 65536,
     scalar_arguments: i64 = 1024
 }
-struct ProviderRow { vectors: const gs_batch::Vector[:], mapping: const i64[:], position: i64 }
-fn provider_value(row: ProviderRow, index: i64) -> gs_value::ValueResult {
+struct BatchRow {
+    vectors: const gs_batch::Vector[:], mapping: const i64[:], position: i64, projected: bool
+}
+fn batch_value(row: BatchRow, index: i64) -> gs_value::ValueResult {
     if index < 0 || index >= row.mapping.len { return gs_value::ValueResult { status: MISUSE }; }
-    let column = row.mapping[index];
+    let column = if row.projected { index } else { row.mapping[index] };
     if column < 0 || column >= row.vectors.len { return gs_value::ValueResult { status: MISUSE }; }
     return gs_batch::at(row.vectors[column],row.position);
 }
@@ -31,10 +34,21 @@ struct Slot {
     kind: u8 = 0, schema: i64 = -1, epoch: u64 = 0, host_epoch: u64 = 0,
     tree: gs_btree::Tree = gs_btree::Tree {}, position: gs_btree::Cursor = gs_btree::Cursor {},
     index_tree: gs_btree::Tree = gs_btree::Tree {}, interval: gs_query_index::Interval = gs_query_index::Interval {},
+    covering: bool = false, index_reverse: bool = false, key_prefix: i64 = 0, index_layout: gs_query_index::Layout = gs_query_index::Layout {},
+    row_id_only: bool = false, row_id_probe: bool = false,
+    leaf: gs_pager::LeafView = gs_pager::LeafView {},
     snapshot: gs_host::Snapshot = gs_host::Snapshot {},
-    done: bool = false, advance: bool = false, pending: bool = false,
+    done: bool = false, advance: bool = false,
     columns: i64 = 0, required: i64 = 0, registers: i64 = 0,
+    real_columns: i64 = 0, byte_columns: i64 = 0, default_bytes: i64 = 0,
     batch_rows: i64 = 0, batch_position: i64 = 0,
+    predicate: i64 = -1, mask_inputs: i64 = 0, mask_limit: i64 = 0,
+    kept: i64 = 0, keep_at: i64 = 0,
+    batch_fault: gs_error::Code = gs_error::Code {},
+    projection: i64 = -1, project_fields: gs_relational::Span = gs_relational::Span {},
+    project_direct: bool = false,
+    batch_output: bool = false,
+    selection_base: i64 = 0, vector_width: i64 = 0,
     pending_bytes: i64 = 0, transient: gs_host::Lease = gs_host::Lease {},
     options: Options = Options {}, policy: gs_host_native::Policy = gs_host_native::Policy {},
     regions: gs_vector_pool::Region[12] = [gs_vector_pool::Region {};12]
@@ -153,15 +167,6 @@ fn pager_diagnostic(pager: gs_pager::Store&, db: i64, status: i32) -> gs_query_e
     return gs_query_execute::Diagnostic { status: status, native_status: pager.databases[db].native_status,
         error: pager.databases[db].native_error };
 }
-fn resize_metered<T,C,Poll>(v: gs_vector_pool::Vector<T>, a: gs_vector_pool::Receipts&, b: gs_memory::Broker&,
-    count: i64, value: T, meter: gs_work::Meter&, context: C&) -> i32 {
-    let status = gs_vector_pool::reserve_metered(v,a,b,count,meter,context,Poll); if status != 0 { return status; }
-    while v.len < count {
-        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-        gs_vector_pool::push_reserved(v,value);
-    }
-    return 0;
-}
 // Report regions remain assigned after logical Close, but own no live charge.
 // Drop their borrowed views before returning their physical regions to the
 // allocator. This also works after the former connection account has closed.
@@ -193,7 +198,8 @@ fn allocate(p: Pool&, a: Accounting&, b: gs_memory::Broker&, owner: gs_memory::H
         let host_bytes = gs_vector_pool::vector(gs_vector_pool::lane(p.bytes_storage,p.bytes_index,p.bytes_registry),owner,p.slots[i].regions[9]);
         let errors = gs_vector_pool::vector(gs_vector_pool::lane(p.bytes_storage,p.bytes_index,p.bytes_registry),owner,p.slots[i].regions[10]);
         let cleanup = gs_vector_pool::vector(gs_vector_pool::lane(p.bytes_storage,p.bytes_index,p.bytes_registry),owner,p.slots[i].regions[11]);
-        p.contexts.push(Scratch { defined: defined, mapping: mapping, integers: integers, reals: reals, spans: spans, raw: raw, vectors: vectors, payload: payload, arena: arena, host_bytes: host_bytes, errors: errors, cleanup: cleanup });
+        p.contexts.push(Scratch { defined: defined, mapping: mapping, integers: integers, reals: reals, spans: spans, raw: raw, vectors: vectors,
+            payload: payload, arena: arena, host_bytes: host_bytes, errors: errors, cleanup: cleanup });
     } else {
         if !gs_memory::same_retained(p.slots[i].physical,physical) {
             let status = gs_memory::transfer_retained(b,p.slots[i].physical,gs_memory::QUERY,owner,gs_memory::QUERY,SLOT_CHARGE);
@@ -226,8 +232,15 @@ fn allocate(p: Pool&, a: Accounting&, b: gs_memory::Broker&, owner: gs_memory::H
     slot.node = -1; slot.kind = 0; slot.schema = -1; slot.epoch = 0; slot.host_epoch = 0;
     slot.tree = gs_btree::Tree {}; slot.position = gs_btree::Cursor {}; slot.snapshot = gs_host::Snapshot {};
     slot.index_tree = gs_btree::Tree {}; slot.interval = gs_query_index::Interval {};
-    slot.done = false; slot.advance = false; slot.pending = false; slot.columns = 0; slot.required = 0;
+    slot.covering = false; slot.key_prefix = 0;
+    slot.leaf = gs_pager::LeafView {};
+    slot.done = false; slot.advance = false; slot.columns = 0; slot.required = 0;
     slot.registers = 0; slot.batch_rows = 0; slot.batch_position = 0;
+    slot.real_columns = 0; slot.byte_columns = 0; slot.default_bytes = 0;
+    slot.predicate = -1; slot.mask_inputs = 0; slot.mask_limit = 0; slot.kept = 0; slot.keep_at = 0;
+    slot.batch_fault = gs_error::Code {};
+    slot.projection = -1; slot.project_fields = gs_relational::Span {}; slot.project_direct = false;
+    slot.selection_base = 0; slot.vector_width = 0;
     slot.pending_bytes = 0; slot.transient = gs_host::Lease {};
     return i,0;
 }
@@ -247,6 +260,9 @@ fn release_slot(p: Pool&, b: gs_memory::Broker&, i: i64) -> i32 {
     status = gs_vector_pool::release(c.vectors,b); if status != 0 { return status; }
     status = gs_vector_pool::release(c.payload,b); if status != 0 { return status; }
     status = gs_vector_pool::release(c.arena,b); if status != 0 { return status; }
+    if p.slots[i].kind == gs_relational::SCAN {
+        status = gs_vector_pool::release(c.host_bytes,b); if status != 0 { return status; }
+    }
     if p.slots[i].transient.active {
         status = gs_host::release(b,p.slots[i].transient); if status != 0 { return status; }
     }
@@ -262,10 +278,10 @@ fn valid_options(options: Options) -> bool {
 fn buffers_metered<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, i: i64,
     arguments: i64, meter: gs_work::Meter&, context: C&) -> i32 {
     let c .= p.contexts[i]; let options = p.slots[i].options;
-    var status = resize_metered(c.errors,a.bytes,b,options.error_bytes * 2 + 16,0 as u8,meter,context,Poll);
-    if status == 0 { status = resize_metered(c.cleanup,a.bytes,b,options.error_bytes + 16,0 as u8,meter,context,Poll); }
-    if status == 0 { status = resize_metered(c.host_bytes,a.bytes,b,options.batch_bytes + options.error_bytes + 32,0 as u8,meter,context,Poll); }
-    if status == 0 { status = resize_metered(c.raw,a.raw,b,arguments,gs_ffi::Value {},meter,context,Poll); }
+    var status = gs_vector_pool::resize_metered(c.errors,a.bytes,b,options.error_bytes * 2 + 16,0 as u8,meter,context,Poll);
+    if status == 0 { status = gs_vector_pool::resize_metered(c.cleanup,a.bytes,b,options.error_bytes + 16,0 as u8,meter,context,Poll); }
+    if status == 0 { status = gs_vector_pool::resize_metered(c.host_bytes,a.bytes,b,options.batch_bytes + options.error_bytes + 32,0 as u8,meter,context,Poll); }
+    if status == 0 { status = gs_vector_pool::resize_metered(c.raw,a.raw,b,arguments,gs_ffi::Value {},meter,context,Poll); }
     return status;
 }
 fn lease(p: Pool&, i: i64) -> gs_host::Lease {
@@ -276,6 +292,144 @@ fn lease(p: Pool&, i: i64) -> gs_host::Lease {
         gs_vector_pool::items(c.host_bytes).len as u64 + gs_vector_pool::items(c.raw).len as u64 * 48 +
         gs_host::dense_capacity(gs_vector_pool::items(c.vectors),gs_vector_pool::items(c.integers),gs_vector_pool::items(c.reals),gs_vector_pool::items(c.spans));
     return gs_host::Lease { owner: p.slots[i].owner, category: gs_memory::QUERY, capacity: capacity, active: true };
+}
+
+fn source_column<C,Poll>(plan: const gs_relational::View&, fields: gs_relational::Span,
+    field_id: i64, meter: gs_work::Meter&, context: C&) -> gs_batch::Index {
+    if field_id < 0 || field_id >= plan.fields.len { return gs_batch::Index { status: MISUSE }; }
+    let field = plan.fields[field_id];
+    for column in fields.count {
+        if !gs_work::spend(meter,context,1,Poll) { return gs_batch::Index { status: meter.status }; }
+        let input_id = plan.ids[fields.start + column];
+        if input_id < 0 || input_id >= plan.fields.len { return gs_batch::Index { status: MISUSE }; }
+        let input = plan.fields[input_id];
+        if (field_id == input_id || (field.operand >= 0 && field.operand == input.operand)) &&
+            gs_cast::identical(field.descriptor,input.descriptor) { return gs_batch::Index { row: column }; }
+    }
+    return gs_batch::Index { status: MISUSE };
+}
+
+fn prepare_filter<C,Poll>(plan: const gs_relational::View&, fields: gs_relational::Span, predicate: i64, max_width: i64,
+    slot: Slot&, c: Scratch&, a: Accounting&, b: gs_memory::Broker&, meter: gs_work::Meter&, context: C&) -> i32 {
+    if predicate < 0 || slot.options.row_bytes < gs_value::MAX_ROW_BYTES { return 0; }
+    if predicate >= plan.expressions.len { return MISUSE; }
+    let spec = plan.expressions[predicate];
+    if spec.descriptor.tag != gs_value::BOOLEAN { return MISUSE; }
+    if !gs_query_vector::eligible(plan,spec,fields,meter,context,Poll) { return meter.status; }
+    let inputs = spec.inputs.count;
+    let admitted = gs_vector_pool::resize_metered(c.mapping,a.indices,b,slot.required + inputs,-1 as i64,meter,context,Poll);
+    if admitted != 0 { return admitted; }
+    let mapping = gs_vector_pool::items(c.mapping);
+    for input in inputs {
+        let ordinal = plan.ids[spec.inputs.start + input];
+        if ordinal < 0 || ordinal >= plan.operands.len { return MISUSE; }
+        let position = source_column(plan,fields,plan.operands[ordinal].source,meter,context,Poll);
+        if position.status != 0 { return position.status; }
+        mapping[slot.required + input] = position.row;
+    }
+    var width = min(max_width,gs_query_vector::MAX_LANES);
+    while gs_query_vector::layout(spec,width).entries == 0 { width /= 2; }
+    slot.predicate = predicate; slot.mask_inputs = inputs; slot.mask_limit = width; slot.selection_base = slot.required + inputs;
+    return 0;
+}
+fn output_expression<C,Poll>(plan: const gs_relational::View&, node: gs_relational::Node, expressions: gs_relational::Span,
+    field: i64, meter: gs_work::Meter&, context: C&) -> i64 {
+    for i in node.fields.count {
+        if !gs_work::spend(meter,context,1,Poll) { return -1; }
+        if plan.ids[node.fields.start + i] == field { return plan.ids[expressions.start + i]; }
+    }
+    return -1;
+}
+fn prepare_projection<C,Poll>(plan: const gs_relational::View&, fields: gs_relational::Span, source: gs_relational::Source, max_width: i64,
+    slot: Slot&, c: Scratch&, a: Accounting&, b: gs_memory::Broker&, meter: gs_work::Meter&, context: C&) -> i32 {
+    let node_id = source.batch_projection;
+    if node_id < 0 || slot.options.row_bytes < gs_value::MAX_ROW_BYTES { return 0; }
+    let node = plan.nodes[node_id]; let projection = plan.projections[node.spec];
+    if node.required.count == 0 || projection.index_fields.count != 0 { return 0; }
+    let start = slot.required + slot.mask_inputs;
+    var arguments: i64 = 0;
+    var width = if slot.predicate < 0 { min(max_width,gs_query_vector::MAX_LANES) } else { slot.mask_limit };
+    var computed = false;
+    for i in node.required.count {
+        let field_id = plan.ids[node.required.start + i];
+        let expression = output_expression(plan,node,projection.expressions,field_id,meter,context,Poll);
+        if expression < 0 { return if meter.status != 0 { meter.status } else { MISUSE }; }
+        let spec = plan.expressions[expression];
+        if !gs_query_vector::eligible(plan,spec,fields,meter,context,Poll) { return meter.status; }
+        let first = plan.instructions[spec.instructions.start];
+        if spec.instructions.count != 2 || first.opcode != gs_expression::LOAD_COLUMN {
+            computed = true;
+        } else {
+            let last = plan.instructions[spec.instructions.start + 1];
+            if last.opcode != gs_expression::RETURN || last.a != first.destination { computed = true; }
+        }
+        arguments += spec.inputs.count;
+        while gs_query_vector::layout(spec,width).entries == 0 { width /= 2; }
+    }
+    // Field-only output can borrow the input columns in Arrow mode; it
+    // needs column ordinals, not a second set of values/validity bitmaps.
+    if !computed && !source.batch_output { return 0; }
+    if computed {
+        while node.required.count * (width * 8 + (width + 7) / 8) > gs_query_vector::SCRATCH_BYTES { width /= 2; }
+    }
+    let headers = start + (if computed { 3 } else { 1 }) * node.required.count;
+    let end = if computed { headers + arguments } else { headers };
+    let admitted = gs_vector_pool::resize_metered(c.mapping,a.indices,b,end,-1 as i64,meter,context,Poll);
+    if admitted != 0 { return admitted; }
+    let mapping = gs_vector_pool::items(c.mapping);
+    var next = headers;
+    for i in node.required.count {
+        let expression = output_expression(plan,node,projection.expressions,plan.ids[node.required.start + i],meter,context,Poll);
+        if expression < 0 { return if meter.status != 0 { meter.status } else { MISUSE }; }
+        let spec = plan.expressions[expression];
+        if computed {
+            let at = start + 3 * i;
+            mapping[at] = expression; mapping[at + 1] = next; mapping[at + 2] = spec.inputs.count;
+            for j in spec.inputs.count {
+                let input = plan.operands[plan.ids[spec.inputs.start + j]].source;
+                let position = source_column(plan,fields,input,meter,context,Poll);
+                if position.status != 0 { return position.status; }
+                mapping[next] = position.row; next += 1;
+            }
+        } else {
+            let load = plan.instructions[spec.instructions.start];
+            let input = plan.operands[plan.ids[spec.inputs.start + load.index]].source;
+            let position = source_column(plan,fields,input,meter,context,Poll);
+            if position.status != 0 { return position.status; }
+            mapping[start + i] = position.row;
+        }
+    }
+    slot.projection = node_id; slot.project_fields = node.required; slot.project_direct = !computed;
+    slot.mask_limit = width; slot.selection_base = end;
+    return 0;
+}
+fn prepare_lanes<C,Poll>(plan: const gs_relational::View&, fields: gs_relational::Span, source: gs_relational::Source,
+    max_width: i64, slot: Slot&, c: Scratch&, a: Accounting&, b: gs_memory::Broker&, meter: gs_work::Meter&, context: C&) -> i32 {
+    let status = prepare_filter(plan,fields,source.batch_predicate,max_width,slot,c,a,b,meter,context,Poll);
+    if status != 0 || (source.batch_predicate >= 0 && slot.predicate < 0) { return status; }
+    return prepare_projection(plan,fields,source,max_width,slot,c,a,b,meter,context,Poll);
+}
+const TABLE_WINDOW: i64 = 32;
+fn prepare_table_window<C,Poll>(plan: const gs_relational::View&, fields: gs_relational::Span, source: gs_relational::Source,
+    descriptor: const gs_table_schema::Descriptor&, slot: Slot&, c: Scratch&, a: Accounting&,
+    b: gs_memory::Broker&, meter: gs_work::Meter&, context: C&) -> i32 {
+    if (source.batch_predicate < 0 && source.batch_projection < 0) || slot.options.row_bytes < gs_value::MAX_ROW_BYTES { return 0; }
+    // Bound the flat views and their per-lane metadata independent of table
+    // size. Inline payloads occupy at most one page and historical default
+    // bytes are copied once per cursor. Larger defaults use row-demand scans.
+    let fixed_cost = slot.required * (512 + TABLE_WINDOW * 8 + (TABLE_WINDOW + 7) / 8);
+    if fixed_cost > 65536 { return 0; }
+    for column in gs_vector_pool::items(c.mapping) {
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+        let field_type = descriptor.storage.bindings[column].descriptor;
+        if gs_expression::bytes_type(field_type.tag) {
+            slot.byte_columns += 1;
+            if descriptor.storage.layouts.len > 1 { slot.default_bytes += descriptor.storage.defaults[column].bytes.len; }
+            if slot.default_bytes > gs_page::PAGE_BYTES { return 0; }
+        } else if field_type.tag == gs_value::DOUBLE { slot.real_columns += 1; }
+    }
+    if fixed_cost + slot.byte_columns * (TABLE_WINDOW * 8 + 16) > 65536 { return 0; }
+    return prepare_lanes(plan,fields,source,TABLE_WINDOW,slot,c,a,b,meter,context,Poll);
 }
 fn close(p: Pool&, b: gs_memory::Broker&, host: gs_host::Registry&, tracker: gs_native_budget::Tracker&,
     identity: gs_query_execute::Identity, object: u64, primary: gs_query_execute::Diagnostic) -> gs_query_execute::Diagnostic {
@@ -326,6 +480,11 @@ fn generation_metered<C,Poll>(programs: gs_schema_program::Pool&, b: gs_memory::
     return 0;
 }
 const SINGLE_TARGET_ORDER: i64[1] = [0];
+fn table_probe(output: u8[:], row_id: u64) {
+    gs_page::write_u64(output,0,row_id); gs_page::write_u64(output,16,gs_page::NULL_PAGE);
+    gs_page::write_u32(output,24,1);
+}
+
 fn open<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager::Store&,
     host: gs_host::Registry&, tracker: gs_native_budget::Tracker&, programs: gs_schema_program::Pool&,
     schemas: const gs_table_schema::Descriptor[:],
@@ -339,6 +498,10 @@ fn open<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
        !gs_relational::contains(node.required,plan.ids.len) || !gs_relational::contains(source.fields,plan.ids.len) ||
        arguments.len > options.scalar_arguments || (node.kind == gs_relational::PROVIDER && source.index_id != 0) {
         return gs_query_execute::Opened { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } }; }
+    if source.covering && (node.kind != gs_relational::SCAN || source.index_id == 0 ||
+        source.index_projection.count != node.required.count || !gs_relational::contains(source.index_projection,plan.ids.len)) {
+        return gs_query_execute::Opened { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } };
+    }
     if !gs_work::poll(meter,context,Poll) { return gs_query_execute::Opened { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
     let i, allocated = allocate(p,a,b,owner,identity);
     if allocated != 0 { return gs_query_execute::Opened { diagnostic: gs_query_execute::Diagnostic { status: allocated } }; }
@@ -348,13 +511,20 @@ fn open<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
     if slot.policy.max_result_bytes > options.batch_bytes as u64 { slot.policy.max_result_bytes = options.batch_bytes as u64; }
     if slot.policy.max_error_bytes > options.error_bytes as u64 { slot.policy.max_error_bytes = options.error_bytes as u64; }
     slot.required = node.required.count;
+    slot.covering = source.covering; slot.index_reverse = source.index_reverse;
+    slot.row_id_only = source.row_identity >= 0 && source.index_id != 0;
+    slot.row_id_probe = source.row_identity >= 0 && source.index_id == 0;
+    slot.leaf.enabled = source.reuse_leaf && node.kind == gs_relational::SCAN && source.index_id == 0 && !slot.row_id_probe;
     var status: i32 = 0; var failure = gs_query_execute::Diagnostic {};
     if node.kind == gs_relational::SCAN {
         for s in schemas.len {
             if !gs_work::spend(meter,context,1,Poll) { status = meter.status; break; }
             if schemas[s].object == source.object_id { slot.schema = s; break; }
         }
-        if status == 0 && (slot.schema < 0 || (source.index_id == 0 && arguments.len != 0)) { status = MISUSE; }
+        let table_arguments: i64 = if slot.row_id_probe { 1 } else { 0 };
+        if status == 0 && (slot.schema < 0 || (source.index_id == 0 && arguments.len != table_arguments)) { status = MISUSE; }
+        if status == 0 && slot.row_id_probe && (arguments[0].descriptor.tag != gs_value::BIGINT ||
+            arguments[0].is_null || !gs_tree_page::valid_row_id(arguments[0].integer as u64)) { status = MISUSE; }
         if status == 0 {
             let descriptor .= schemas[slot.schema];
             if !descriptor.ready || descriptor.epoch != schema_epoch || !gs_memory::same(descriptor.owner,owner) ||
@@ -369,74 +539,109 @@ fn open<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
                     let table = gs_catalog::data(bytes,metadata,110); let root = gs_catalog::data(bytes,metadata,111);
                     if metadata.status != 0 { status = metadata.status; }
                     else if metadata.kind != gs_catalog::INDEX || table.len != 8 || root.len != 8 ||
-                        gs_page::read_u64(table,0) != source.object_id { status = MISUSE; }
+                        gs_page::read_u64(table,0) != source.object_id ||
+                        (source.bound_count == 0 && gs_catalog::data(bytes,metadata,115).len != 0) { status = MISUSE; }
                     else {
                         slot.index_tree = gs_btree::Tree { db: descriptor.db, root: gs_page::read_u64(root,0),
                             owner: source.index_id, kind: gs_page::TREE_INDEX };
-                        slot.interval = gs_query_index::interval(gs_catalog::data(bytes,metadata,112),source,arguments,meter,context,Poll);
+                        let terms = gs_catalog::data(bytes,metadata,112);
+                        slot.interval = gs_query_index::interval(terms,source,arguments,meter,context,Poll);
                         status = slot.interval.status; slot.done = slot.interval.empty;
+                        if status == 0 && slot.covering {
+                            slot.index_layout = gs_query_index::layout(terms,gs_catalog::data(bytes,metadata,116),meter,context,Poll);
+                            status = slot.index_layout.status;
+                        }
                     }
                 }
             }
         }
     } else { slot.columns = source.fields.count; }
-    if status == 0 && (slot.columns < 0 || slot.columns > 1024 || slot.required < 0 || slot.required > slot.columns) { status = MISUSE; }
-    if status == 0 { status = resize_metered(c.mapping,a.indices,b,slot.required,-1 as i64,meter,context,Poll); }
-    if status == 0 && node.kind == gs_relational::SCAN {
-        status = resize_metered(c.defined,a.defined,b,slot.columns,false,meter,context,Poll);
+    if status == 0 && (slot.columns < 0 || slot.columns > 1024 || slot.required < 0 || slot.required > 1024 ||
+        (!slot.covering && slot.required > slot.columns) ||
+        (slot.covering && (source.index_projection.count != slot.required ||
+             !gs_relational::contains(source.index_projection,plan.ids.len)))) { status = MISUSE; }
+    if status == 0 && slot.row_id_only && (node.kind != gs_relational::SCAN || slot.required != 1 ||
+        plan.ids[node.required.start] != source.row_identity) { status = MISUSE; }
+    if status == 0 && !slot.row_id_only { status = gs_vector_pool::resize_metered(c.mapping,a.indices,b,slot.required,-1 as i64,meter,context,Poll); }
+    if status == 0 && node.kind == gs_relational::SCAN && !slot.row_id_only {
+        if slot.covering {
+            status = gs_vector_pool::resize_metered(c.integers,a.indices,b,slot.required,0 as i64,meter,context,Poll);
+        } else {
+            status = gs_vector_pool::resize_metered(c.defined,a.defined,b,slot.columns,false,meter,context,Poll);
+        }
     }
     if status == 0 && node.kind == gs_relational::PROVIDER { status = buffers_metered(p,a,b,i,arguments.len,meter,context,Poll); }
-    if status == 0 {
+    if status == 0 && !slot.row_id_only {
         let mapping = gs_vector_pool::items(c.mapping);
         for output in slot.required {
             if !gs_work::spend(meter,context,1,Poll) { status = meter.status; break; }
             let field_id = plan.ids[node.required.start + output];
             if field_id < 0 || field_id >= plan.fields.len { status = MISUSE; break; }
             let field = plan.fields[field_id]; var column: i64 = -1;
+            let expression_key = slot.covering && field.column_id == 0;
             if node.kind == gs_relational::SCAN {
                 let descriptor .= schemas[slot.schema];
                 if field.object_id != source.object_id { status = MISUSE; break; }
-                column = gs_schema_compile::find_binding_metered(descriptor.storage.bindings,0,source.object_id,field.column_id,meter,context,Poll);
-                if column >= 0 && (descriptor.storage.columns[column].dropped ||
-                    !gs_cast::identical(field.descriptor,descriptor.storage.bindings[column].descriptor)) { column = -1; }
-            } else {
-                for source_column in source.fields.count {
-                    if !gs_work::spend(meter,context,1,Poll) { status = meter.status; break; }
-                    let source_id = plan.ids[source.fields.start + source_column];
-                    if source_id < 0 || source_id >= plan.fields.len { status = MISUSE; break; }
-                    if field_id == source_id || (field.operand >= 0 && field.operand == plan.fields[source_id].operand) {
-                        if gs_cast::identical(field.descriptor,plan.fields[source_id].descriptor) { column = source_column; } break;
-                    }
+                if !expression_key {
+                    column = gs_schema_compile::find_binding_metered(descriptor.storage.bindings,0,source.object_id,field.column_id,meter,context,Poll);
+                    if column >= 0 && (descriptor.storage.columns[column].dropped ||
+                        !gs_cast::identical(field.descriptor,descriptor.storage.bindings[column].descriptor)) { column = -1; }
                 }
+            } else {
+                let mapped = source_column(plan,source.fields,field_id,meter,context,Poll);
+                status = mapped.status; column = mapped.row;
             }
             if meter.status != 0 { status = meter.status; }
-            if status != 0 { break; } if column < 0 { status = MISUSE; break; } mapping[output] = column;
+            if status != 0 { break; } if column < 0 && !expression_key { status = MISUSE; break; } mapping[output] = column;
+            if slot.covering {
+                let position = plan.ids[source.index_projection.start + output];
+                if position < -slot.index_layout.count || position >= slot.index_layout.included ||
+                   (position >= 0 && expression_key) ||
+                   (position < 0 && (slot.index_layout.keys[-1 - position].column != field.column_id ||
+                       !gs_cast::identical(field.descriptor,slot.index_layout.keys[-1 - position].descriptor))) {
+                    status = MISUSE; break;
+                }
+                gs_vector_pool::items(c.integers)[output] = position;
+                slot.key_prefix = max(slot.key_prefix,-position);
+            }
         }
     }
     if status == 0 && node.kind == gs_relational::SCAN {
-        let needed = gs_vector_pool::items(c.defined);
-        status = generation_metered(programs,b,schemas[slot.schema],gs_vector_pool::items(c.mapping),needed,meter,context,Poll);
-        var any: bool = false;
-        for target in schemas[slot.schema].storage.targets { if needed[target.column] { any = true; break; } }
-        if status == 0 && any { status = resize_metered(c.arena,a.bytes,b,options.expression_bytes,0 as u8,meter,context,Poll); }
-        // VM Value arrays cannot persist references into a distinct immutable
-        // schema-program/catalog root. Admit exact invocation-local typed
-        // scratch before construction; only canonical owned bytes escape Next.
-        if status == 0 {
-            let admitted = gs_host::admit(b,owner,gs_memory::QUERY,262144 + slot.registers as u64 * 128,slot.transient);
-            status = admitted.status;
+        // Borrowed values live only in Next; admit invocation-local scratch.
+        var scratch: u64 = 65536;
+        if !slot.covering && !slot.row_id_only {
+            let needed = gs_vector_pool::items(c.defined);
+            status = generation_metered(programs,b,schemas[slot.schema],gs_vector_pool::items(c.mapping),needed,meter,context,Poll);
+            var any: bool = false;
+            for target in schemas[slot.schema].storage.targets { if needed[target.column] { any = true; break; } }
+            if status == 0 && any { status = gs_vector_pool::resize_metered(c.arena,a.bytes,b,options.expression_bytes,0 as u8,meter,context,Poll); }
+            scratch = 262144 + slot.registers as u64 * 128;
+            if status == 0 && !any && slot.index_tree.db < 0 && !slot.row_id_probe {
+                status = prepare_table_window(plan,node.required,source,schemas[slot.schema],slot,c,a,b,meter,context,Poll);
+                if slot.mask_limit != 0 { scratch = 65536; }
+            }
         }
+        if status == 0 && !slot.done { status = gs_host::admit(b,owner,gs_memory::QUERY,scratch,slot.transient).status; }
     }
     if status == 0 && node.kind == gs_relational::SCAN && !slot.done {
         status = gs_query_index::enter(pager,slot.tree.db,meter);
         if status == 0 {
             let found = if slot.index_tree.db >= 0 {
-                gs_query_index::seek(pager,b,slot.index_tree,slot.interval.lower[..slot.interval.lower_bytes])
+                let bound = if slot.index_reverse { slot.interval.upper[..slot.interval.upper_bytes] } else { slot.interval.lower[..slot.interval.lower_bytes] };
+                gs_query_index::seek(pager,b,slot.index_tree,bound,slot.index_reverse)
+            } else if slot.row_id_probe {
+                var probe: u8[32] = [0;32]; table_probe(probe,arguments[0].integer as u64);
+                gs_btree::seek(pager,b,slot.tree,probe)
             } else { gs_btree::edge(pager,b,slot.tree,false) };
             gs_query_index::leave(pager,slot.tree.db,meter); slot.position = found.cursor;
-            if found.status == gs_btree::NOT_FOUND { slot.done = true; }
+            if found.status == gs_btree::NOT_FOUND {
+                if slot.row_id_probe { status = gs_catalog::CORRUPT; } else { slot.done = true; }
+            }
             else if found.status != 0 { status = found.status; failure = pager_diagnostic(pager,slot.tree.db,status); }
         }
+    }
+    if status == 0 && node.kind == gs_relational::PROVIDER {
+        status = prepare_lanes(plan,source.fields,source,options.batch_rows,slot,c,a,b,meter,context,Poll);
     }
     if status == 0 && node.kind == gs_relational::PROVIDER {
         let id = gs_host::Id { source.registry_id,source.function_id };
@@ -452,10 +657,10 @@ fn open<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
             if field.descriptor.tag == gs_value::TEXT || field.descriptor.tag == gs_value::BLOB { spans += options.batch_rows; }
             else if field.descriptor.tag == gs_value::DOUBLE { reals += options.batch_rows; } else { integers += options.batch_rows; }
         } }
-        if status == 0 { status = resize_metered(c.integers,a.indices,b,integers,0 as i64,meter,context,Poll); }
-        if status == 0 { status = resize_metered(c.reals,a.reals,b,reals,0.0 as f64,meter,context,Poll); }
-        if status == 0 { status = resize_metered(c.spans,a.spans,b,spans,gs_batch::Span {},meter,context,Poll); }
-        if status == 0 { status = resize_metered(c.vectors,a.vectors,b,slot.columns,gs_batch::Vector {},meter,context,Poll); }
+        if status == 0 { status = gs_vector_pool::resize_metered(c.integers,a.indices,b,integers,0 as i64,meter,context,Poll); }
+        if status == 0 { status = gs_vector_pool::resize_metered(c.reals,a.reals,b,reals,0.0 as f64,meter,context,Poll); }
+        if status == 0 { status = gs_vector_pool::resize_metered(c.spans,a.spans,b,spans,gs_batch::Span {},meter,context,Poll); }
+        if status == 0 { status = gs_vector_pool::resize_metered(c.vectors,a.vectors,b,slot.columns,gs_batch::Vector {},meter,context,Poll); }
         if status == 0 {
             let begun = gs_host::snapshot_begin(host,b,tracker,id,arguments,gs_vector_pool::items(c.raw)[..arguments.len],
                 gs_host::align_buffer(gs_vector_pool::items(c.errors)),gs_host::align_buffer(gs_vector_pool::items(c.cleanup)),
@@ -467,14 +672,424 @@ fn open<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
         if failure.status == 0 { failure.status = status; }
         return gs_query_execute::Opened { diagnostic: close(p,b,host,tracker,identity,slot.object,failure) };
     }
-    return gs_query_execute::Opened { cursor: slot.object };
+    slot.batch_output = source.batch_output && slot.projection >= 0;
+    return gs_query_execute::Opened { cursor: slot.object, filtered: slot.predicate >= 0,
+        projected: slot.projection, batch_output: slot.batch_output };
+}
+fn scan_error(status: i32, subcode: u32 = 0) -> gs_query_execute::Pulled {
+    return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: status, subcode: subcode } };
+}
+fn row_limit(bytes: i64, cap: i64) -> gs_query_execute::Pulled {
+    return gs_query_execute::Pulled { diagnostic: gs_query_execute::row_limit(bytes,cap) };
+}
+fn scan_delivered(slot: Slot&, bytes: i64) -> gs_query_execute::Pulled {
+    slot.advance = true; slot.pending_bytes = 0;
+    return gs_query_execute::Pulled { bytes: bytes, required: bytes };
+}
+// The usual caller already has room. Only a size negotiation must own a copy
+// beyond this call, since table and generated-expression values borrow scratch.
+fn encode_scan<C,Poll>(slot: Slot&, c: Scratch&, a: Accounting&, b: gs_memory::Broker&,
+    values: const gs_value::Value[:], output: u8[:], meter: gs_work::Meter&, context: C&) -> gs_query_execute::Pulled {
+    let size = gs_value::row_size_metered(values,meter,context,Poll);
+    if size.status != 0 { return scan_error(size.status); }
+    if size.bytes > slot.options.row_bytes { return row_limit(size.bytes,slot.options.row_bytes); }
+    let pending = size.bytes > output.len;
+    if pending {
+        let cached = gs_vector_pool::resize_checked_metered(c.host_bytes,a.bytes,b,size.bytes,0 as u8,meter,context,Poll);
+        if cached.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::memory_error(cached) }; }
+    }
+    let destination = if pending { gs_vector_pool::items(c.host_bytes) } else { output };
+    let encoded = gs_value::encode_validated_row_metered(values,destination[..size.bytes],meter,context,Poll);
+    if encoded != 0 { return scan_error(encoded); }
+    if pending {
+        slot.pending_bytes = size.bytes;
+        return gs_query_execute::Pulled { required: size.bytes };
+    }
+    return scan_delivered(slot,size.bytes);
+}
+
+fn encode_covering<C,Poll>(slot: Slot&, c: Scratch&, a: Accounting&, b: gs_memory::Broker&,
+    descriptor: const gs_table_schema::Descriptor&, cell: const u8[:], entry: gs_tree_page::Cell,
+    output: u8[:], meter: gs_work::Meter&, context: C&) -> gs_query_execute::Pulled {
+    let key = cell[entry.key_offset..entry.key_offset + entry.key_length];
+    let payload = cell[entry.payload_offset..entry.payload_offset + entry.payload_length];
+    var key_space: u8[1024] = [0;1024];
+    var keys: gs_value::Value[32] = [gs_value::Value {};32];
+    var at: i64 = 0; var used: i64 = 0;
+    for i in slot.key_prefix {
+        let field = slot.index_layout.keys[i];
+        let decoded = gs_key::decode_term_metered(key,at,field.descriptor,field.descending,key_space[used..],meter,context,Poll);
+        if decoded.status != 0 { return scan_error(decoded.status,decoded.subcode); }
+        keys[i] = decoded.value; at = decoded.next;
+        used += decoded.value.bytes.len;
+    }
+    if slot.key_prefix == slot.index_layout.count && at != key.len { return scan_error(gs_catalog::CORRUPT); }
+    var directory = gs_value::RowDirectory {};
+    if slot.index_layout.included != 0 {
+        directory = gs_value::validate_directory_metered(payload,meter,context,Poll);
+        if directory.status != 0 { return scan_error(directory.status); }
+        if directory.fields != slot.index_layout.included { return scan_error(gs_catalog::CORRUPT); }
+    } else if payload.len != 0 { return scan_error(gs_catalog::CORRUPT); }
+    let mapping = gs_vector_pool::items(c.mapping); let positions = gs_vector_pool::items(c.integers);
+    var selected: gs_value::Value[1024] = [gs_value::Value {};1024];
+    for i in slot.required {
+        if !gs_work::spend(meter,context,1,Poll) { return scan_error(meter.status); }
+        let position = positions[i];
+        if position < 0 {
+            selected[i] = keys[-1 - position];
+        } else {
+            let value = gs_value::decode_field_metered(payload,directory,position,descriptor.storage.bindings[mapping[i]].descriptor,
+                meter,context,Poll);
+            if value.status != 0 { return scan_error(value.status,value.subcode); }
+            selected[i] = value.value;
+        }
+    }
+    return encode_scan(slot,c,a,b,selected[..slot.required],output,meter,context,Poll);
+}
+
+fn emit_pending_scan<C,Poll>(slot: Slot&, c: Scratch&, output: u8[:], meter: gs_work::Meter&, context: C&) -> gs_query_execute::Pulled {
+    if slot.pending_bytes > output.len { return gs_query_execute::Pulled { required: slot.pending_bytes }; }
+    let cached = gs_vector_pool::items(c.host_bytes);
+    for byte in slot.pending_bytes {
+        if !gs_work::spend(meter,context,1,Poll) { return scan_error(meter.status); }
+        output[byte] = cached[byte];
+    }
+    return scan_delivered(slot,slot.pending_bytes);
+}
+fn apply_lanes<C,Poll>(plan: const gs_relational::View&, slot: Slot&, c: Scratch&, a: Accounting&,
+    b: gs_memory::Broker&, first: i64, lanes: i64, meter: gs_work::Meter&, context: C&) -> gs_query_execute::Diagnostic {
+    let header = slot.required + slot.mask_inputs; let base = slot.selection_base;
+    let columns = if slot.project_direct { 0 } else { slot.project_fields.count };
+    let stride = (lanes + 7) / 8;
+    let cells = base + lanes; let workspace = cells + columns * lanes;
+    let validity_bytes = columns * stride;
+    var words: i64 = 0; var bytes: i64 = 0;
+    if slot.predicate >= 0 {
+        let size = gs_query_vector::layout(plan.expressions[slot.predicate],lanes);
+        words = size.entries - lanes; bytes = size.bitmap_bytes * 2;
+    }
+    for i in columns {
+        if !gs_work::spend(meter,context,1,Poll) { return gs_query_execute::Diagnostic { status: meter.status }; }
+        let spec = plan.expressions[gs_vector_pool::items(c.mapping)[header + 3 * i]];
+        let size = gs_query_vector::layout(spec,lanes);
+        words = max(words,size.entries - lanes); bytes = max(bytes,size.bitmap_bytes * 2);
+    }
+    var admitted = gs_vector_pool::resize_checked_metered(c.mapping,a.indices,b,workspace + words,0 as i64,meter,context,Poll);
+    if admitted.status == 0 {
+        admitted = gs_vector_pool::resize_checked_metered(c.payload,a.bytes,b,validity_bytes + bytes,0 as u8,meter,context,Poll);
+    }
+    if admitted.status != 0 { return gs_query_execute::memory_error(admitted); }
+    let mapping = gs_vector_pool::items(c.mapping);
+    let vectors = gs_vector_pool::items(c.vectors);
+    let masks = gs_vector_pool::items(c.payload);
+    let selection = mapping[base..cells];
+    let scratch = mapping[workspace..workspace + words];
+    let vm_bits = masks[validity_bytes..validity_bytes + bytes];
+    var kept = lanes; var fault = gs_error::Code {};
+    if slot.predicate >= 0 {
+        let spec = plan.expressions[slot.predicate];
+        let filtered = gs_query_vector::select_metered(plan,spec,vectors,mapping[slot.required..header],first,lanes,
+            selection,scratch,vm_bits,meter,context,Poll);
+        if filtered.status != 0 { return gs_query_execute::Diagnostic { status: filtered.status }; }
+        kept = filtered.rows; fault = filtered.fault;
+    } else {
+        for i in lanes {
+            if !gs_work::spend(meter,context,1,Poll) { return gs_query_execute::Diagnostic { status: meter.status }; }
+            selection[i] = first + i;
+        }
+    }
+    if kept != 0 {
+        for i in columns {
+            if kept == 0 { break; }
+            let at = header + 3 * i; let inputs = mapping[at + 1];
+            let spec = plan.expressions[mapping[at]];
+            let valid = masks[i * stride..(i + 1) * stride];
+            let output = mapping[cells + i * lanes..cells + (i + 1) * lanes];
+            var earliest = kept; var field_fault = gs_error::Code {};
+            fn save(lane: i64, error: gs_error::Code, cell: gs_query_vector::Cell) {
+                if error.status != 0 {
+                    if lane < earliest { earliest = lane; field_fault = error; }
+                } else {
+                    output[lane] = cell.bits; gs_query_vector::mark(valid,lane,cell.present);
+                }
+            }
+            // Projection order does not change row-order failure precedence:
+            // later fields run only for rows ahead of the earliest error so far.
+            let active = gs_query_vector::Lanes { count: kept, selection: gs_batch::Selection { active: true, indices: selection[..kept] } };
+            let status = gs_query_vector::execute_metered(plan,spec,vectors,mapping[inputs..inputs + mapping[at + 2]],
+                active,scratch,vm_bits,meter,context,save,Poll);
+            if status != 0 { return gs_query_execute::Diagnostic { status: status }; }
+            if earliest < kept { kept = earliest; fault = field_fault; }
+        }
+    }
+    slot.kept = kept; slot.keep_at = 0; slot.vector_width = lanes; slot.batch_fault = fault;
+    return gs_query_execute::Diagnostic {};
+}
+
+struct TableWave {
+    mapping: const i64[:], integers: i64[:], reals: f64[:], spans: gs_batch::Span[:],
+    defaults: const gs_batch::Span[:], bytes: u8[:], valid: u8[:], overflow_cell: u8[:],
+    default_bytes: i64, tail: i64, width: i64, bit_stride: i64,
+    rows: i64 = 0, overflow: i64 = 0, logical: i64 = 0, version: u32 = 0, subcode: u32 = 0
+}
+fn load_lane<C,Poll>(wave: TableWave&, descriptor: const gs_table_schema::Descriptor&, version: u32,
+    bytes: const u8[:], stored_at: i64, meter: gs_work::Meter&, context: C&) -> gs_error::Code {
+    let layout_index = gs_table_schema::layout(descriptor,version,meter,context,Poll);
+    if layout_index < 0 { return gs_error::Code { status: if meter.status != 0 { meter.status } else { gs_catalog::CORRUPT } }; }
+    let physical = descriptor.storage.layouts[layout_index];
+    let layout = gs_row_layout::Layout { version: physical.version, stored_fields: physical.fields,
+        bindings: descriptor.storage.bindings, defaults: descriptor.storage.defaults,
+        ordinals: descriptor.storage.ordinals[physical.start..physical.start + descriptor.storage.bindings.len] };
+    let directory = gs_value::validate_directory_metered(bytes,meter,context,Poll);
+    if directory.status != 0 { return gs_error::Code { status: directory.status }; }
+    if directory.fields != physical.fields { return gs_error::Code { status: gs_catalog::CORRUPT }; }
+    var real_column: i64 = 0; var byte_column: i64 = 0;
+    // Only a near-maximum overflow row can exceed the canonical row limit
+    // after adding synthesized defaults and the projection's directory.
+    let prefix = gs_value::row_prefix_size(wave.mapping.len);
+    let measure = bytes.len > gs_value::MAX_ROW_BYTES - prefix - wave.default_bytes - 8 * wave.mapping.len;
+    var size = prefix;
+    for i in wave.mapping.len {
+        if !gs_work::spend(meter,context,1,Poll) { return gs_error::Code { status: meter.status }; }
+        let located = gs_row_layout::field_metered(layout,bytes,directory,wave.mapping[i],meter,context,Poll);
+        let decoded = located.result;
+        if decoded.status != 0 { return gs_error::Code { status: decoded.status, subcode: decoded.subcode }; }
+        let scalar = decoded.value; let tag = scalar.descriptor.tag;
+        if measure { size += gs_value::payload_size(scalar); }
+        if gs_expression::bytes_type(tag) {
+            if !scalar.is_null {
+                let at = byte_column * wave.width + wave.rows;
+                if located.offset < 0 { wave.spans[at] = wave.defaults[byte_column]; }
+                else if stored_at >= 0 {
+                    wave.spans[at] = gs_batch::Span { offset: stored_at + located.offset, length: scalar.bytes.len };
+                } else {
+                    let end = wave.tail + scalar.bytes.len;
+                    let copied = gs_catalog::copy_metered(wave.bytes[wave.tail..end],scalar.bytes,meter,context,Poll);
+                    if copied != 0 { return gs_error::Code { status: copied }; }
+                    wave.spans[at] = gs_batch::Span { offset: wave.tail, length: scalar.bytes.len };
+                    wave.tail = end;
+                }
+            }
+            byte_column += 1;
+        } else if tag == gs_value::DOUBLE {
+            wave.reals[real_column * wave.width + wave.rows] = scalar.real; real_column += 1;
+        } else { wave.integers[(i - real_column - byte_column) * wave.width + wave.rows] = scalar.integer; }
+        gs_query_vector::mark(wave.valid,i * wave.bit_stride * 8 + wave.rows,!scalar.is_null);
+    }
+    if size > gs_value::MAX_ROW_BYTES { return gs_error::Code { status: LIMIT }; }
+    wave.rows += 1; return gs_error::Code {};
+}
+// Fill one typed window within a single authenticated table leaf. A bad row
+// encountered while filling is not allowed to overtake an already loaded
+// prefix. Resume at that row after draining the prefix. Overflow is fetched
+// only when its row is at the head of demand, outside the borrowed leaf.
+fn table_window<C,Poll>(plan: const gs_relational::View&, descriptor: const gs_table_schema::Descriptor&, slot: Slot&,
+    c: Scratch&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager::Store&,
+    width: i64, meter: gs_work::Meter&, context: C&) -> gs_query_execute::Pulled {
+    let bit_stride = (width + 7) / 8;
+    for &vector in gs_vector_pool::items(c.vectors) { vector = gs_batch::Vector {}; }
+    var allocation = gs_vector_pool::resize_checked_metered(c.integers,a.indices,b,(slot.required - slot.real_columns - slot.byte_columns) * width,0 as i64,meter,context,Poll);
+    if allocation.status == 0 { allocation = gs_vector_pool::resize_checked_metered(c.reals,a.reals,b,slot.real_columns * width,0.0 as f64,meter,context,Poll); }
+    if allocation.status == 0 { allocation = gs_vector_pool::resize_checked_metered(c.spans,a.spans,b,slot.byte_columns * (width + 1),gs_batch::Span {},meter,context,Poll); }
+    if allocation.status == 0 { allocation = gs_vector_pool::resize_checked_metered(c.arena,a.bytes,b,slot.required * bit_stride,0 as u8,meter,context,Poll); }
+    if allocation.status == 0 { allocation = gs_vector_pool::resize_checked_metered(c.vectors,a.vectors,b,slot.required,gs_batch::Vector {},meter,context,Poll); }
+    if allocation.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::memory_error(allocation) }; }
+    var status: i32 = 0;
+    let mapping = gs_vector_pool::items(c.mapping)[..slot.required];
+    let spans = gs_vector_pool::items(c.spans);
+    if slot.byte_columns != 0 && c.host_bytes.len == 0 {
+        allocation = gs_vector_pool::resize_checked_metered(c.host_bytes,a.bytes,b,slot.default_bytes + gs_page::PAGE_BYTES,0 as u8,meter,context,Poll);
+        if allocation.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::memory_error(allocation) }; }
+        if slot.default_bytes != 0 {
+            let owned = gs_vector_pool::items(c.host_bytes);
+            var at: i64 = 0; var ordinal: i64 = 0;
+            for column in mapping {
+                if !gs_work::spend(meter,context,1,Poll) { return scan_error(meter.status); }
+                let fallback = descriptor.storage.defaults[column];
+                if !gs_expression::bytes_type(fallback.descriptor.tag) { continue; }
+                let end = at + fallback.bytes.len;
+                status = gs_catalog::copy_metered(owned[at..end],fallback.bytes,meter,context,Poll);
+                if status != 0 { return scan_error(status); }
+                spans[ordinal] = gs_batch::Span { offset: at, length: fallback.bytes.len };
+                at = end; ordinal += 1;
+            }
+        }
+    }
+    let validity = gs_vector_pool::items(c.arena); let integers = gs_vector_pool::items(c.integers); let reals = gs_vector_pool::items(c.reals);
+    for &byte in validity {
+        if !gs_work::spend(meter,context,1,Poll) { return scan_error(meter.status); }
+        byte = 0;
+    }
+    let db = slot.tree.db; let d .= pager.databases[db];
+    let entered = gs_query_index::enter(pager,db,meter);
+    if entered != 0 { return scan_error(entered); }
+    var overflow: u8[32 + gs_tree_page::MAX_INLINE_BYTES] = [0;32 + gs_tree_page::MAX_INLINE_BYTES];
+    var wave = TableWave { mapping: mapping, integers: integers, reals: reals,
+        spans: spans[slot.byte_columns..], defaults: spans[..slot.byte_columns], bytes: gs_vector_pool::items(c.host_bytes),
+        valid: validity, overflow_cell: overflow, width: width, bit_stride: bit_stride,
+        default_bytes: slot.default_bytes, tail: slot.default_bytes };
+    fn inspect(w: TableWave&, bytes: const u8[:], h: gs_page::Header, start: i64) -> i32 {
+        for i in min(w.width,h.item_count as i64 - start) {
+            if !gs_work::spend(d.work,context,1,Poll) { return d.work.status; }
+            let span = gs_tree_page::slot_at(bytes,start + i);
+            let cell = bytes[span.offset..span.offset + span.length];
+            let entry = gs_tree_page::decode_cell(cell,h);
+            if entry.status != 0 { return if w.rows == 0 { entry.status } else { 0 }; }
+            if entry.logical_length != entry.payload_length {
+                if w.rows == 0 {
+                    w.overflow_cell[..cell.len].move_from(cell);
+                    w.overflow = cell.len; w.logical = entry.logical_length; w.version = entry.layout_version;
+                }
+                break;
+            }
+            let result = load_lane(w,descriptor,entry.layout_version,
+                cell[entry.payload_offset..entry.payload_offset + entry.payload_length],-1,d.work,context,Poll);
+            if result.status != 0 {
+                if d.work.status == 0 && w.rows != 0 { break; }
+                w.subcode = result.subcode; return result.status;
+            }
+        }
+        return 0;
+    }
+    let found = gs_btree::cursor_visit(pager,b,slot.tree,slot.position,if slot.advance { 1 } else { 0 },slot.leaf,wave,inspect);
+    gs_query_index::leave(pager,db,meter);
+    if found.status == gs_btree::NOT_FOUND { slot.done = true; return gs_query_execute::Pulled { done: true }; }
+    if found.status != 0 {
+        var error = pager_diagnostic(pager,db,found.status); error.subcode = wave.subcode;
+        return gs_query_execute::Pulled { diagnostic: error };
+    }
+    if wave.overflow != 0 {
+        gs_work::count(meter.physical.rows_scanned);
+        let owned = if slot.byte_columns == 0 { c.payload } else { c.host_bytes };
+        let start = slot.default_bytes;
+        // Only the historical prefix can survive an overflow resize. The
+        // earlier inline bytes are already consumed or were never published.
+        wave.bytes = overflow[..0];
+        if start + wave.logical > gs_vector_pool::capacity(owned) { gs_vector_pool::truncate(owned,start); }
+        allocation = gs_vector_pool::resize_checked_metered(owned,a.bytes,b,start + wave.logical,0 as u8,meter,context,Poll);
+        if allocation.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::memory_error(allocation) }; }
+        let payload = gs_vector_pool::items(owned)[start..start + wave.logical];
+        status = gs_query_index::enter(pager,db,meter);
+        if status != 0 { return scan_error(status); }
+        let length, read = gs_btree::read_row(pager,b,slot.tree,overflow[..wave.overflow],payload);
+        gs_query_index::leave(pager,db,meter);
+        if read != 0 { return gs_query_execute::Pulled { diagnostic: pager_diagnostic(pager,db,read) }; }
+        let loaded = load_lane(wave,descriptor,wave.version,payload[..length],start,meter,context,Poll);
+        if loaded.status != 0 { return scan_error(loaded.status,loaded.subcode); }
+    } else { gs_work::count(meter.physical.rows_scanned,wave.rows as u64); }
+    let vectors = gs_vector_pool::items(c.vectors);
+    let bitmap = (wave.rows + 7) / 8;
+    var real_column: i64 = 0; var byte_column: i64 = 0;
+    let owned = gs_vector_pool::items(c.host_bytes);
+    let bytes_end = if wave.overflow != 0 && slot.byte_columns != 0 { slot.default_bytes + wave.logical } else { wave.tail };
+    for i in slot.required {
+        if !gs_work::spend(meter,context,1,Poll) { return scan_error(meter.status); }
+        let bits = validity[i * bit_stride..i * bit_stride + bitmap];
+        if wave.rows % 8 != 0 { bits[bitmap - 1] &= (1 as u8 << (wave.rows % 8)) - 1; }
+        let field_type = descriptor.storage.bindings[wave.mapping[i]].descriptor;
+        if gs_expression::bytes_type(field_type.tag) {
+            let start = slot.byte_columns + byte_column * width; byte_column += 1;
+            vectors[i] = gs_batch::Vector { descriptor: field_type, rows: wave.rows, validity: bits,
+                spans: spans[start..start + wave.rows], bytes: owned[..bytes_end] };
+        } else if field_type.tag == gs_value::DOUBLE {
+            let start = real_column * width; real_column += 1;
+            vectors[i] = gs_batch::Vector { descriptor: field_type, rows: wave.rows, validity: bits, reals: reals[start..start + wave.rows] };
+        } else {
+            let start = (i - real_column - byte_column) * width;
+            vectors[i] = gs_batch::Vector { descriptor: field_type, rows: wave.rows, validity: bits, integers: integers[start..start + wave.rows] };
+        }
+    }
+    slot.position = found.cursor; slot.position.position += wave.rows - 1; slot.advance = true;
+    return gs_query_execute::Pulled { diagnostic: apply_lanes(plan,slot,c,a,b,0,wave.rows,meter,context,Poll) };
+}
+
+struct ProjectionView {
+    words: const i64[:], valid: const u8[:], fields: const gs_relational::Field[:], ids: const i64[:],
+    selection: const i64[:], direct: const i64[:], width: i64, stride: i64, input: gs_query_vector::Inputs
+}
+struct ProjectedRow { wave: ProjectionView, position: i64 }
+fn projection_view(plan: const gs_relational::View&, slot: const Slot&, scratch: Scratch&) -> ProjectionView {
+    let mapping = gs_vector_pool::items(scratch.mapping);
+    let fields = slot.project_fields; let width = slot.vector_width; let stride = (width + 7) / 8;
+    let at = slot.selection_base + width;
+    let computed = if slot.project_direct { 0 } else { fields.count };
+    let direct = if slot.project_direct { fields.count } else { 0 };
+    return ProjectionView { words: mapping[at..at + computed * width], valid: gs_vector_pool::items(scratch.payload)[..computed * stride],
+        fields: plan.fields, ids: plan.ids[fields.start..fields.start + fields.count],
+        selection: mapping[slot.selection_base..slot.selection_base + slot.kept],
+        direct: mapping[slot.selection_base - direct..slot.selection_base], width: width, stride: stride,
+        input: gs_query_vector::Inputs { columns: gs_vector_pool::items(scratch.vectors), constants: plan.constants, bytes: plan.bytes } };
+}
+fn projected_value(row: ProjectedRow, index: i64) -> gs_value::ValueResult {
+    let wave = row.wave;
+    let lane = wave.selection[row.position];
+    if wave.direct.len != 0 { return gs_batch::at(wave.input.columns[wave.direct[index]],lane); }
+    let cell = gs_query_vector::Cell { bits: wave.words[index * wave.width + row.position],
+        present: gs_batch::present(wave.valid,index * wave.stride * 8 + row.position) };
+    return gs_query_vector::value(wave.input,lane,wave.fields[wave.ids[index]].descriptor,cell);
+}
+fn visit_projection<Take>(p: Pool&, b: gs_memory::Broker&, plan: const gs_relational::View&,
+    identity: gs_query_execute::Identity, batch: gs_query_execute::SourceBatch) -> i32 {
+    let i = locate(p,b,identity,batch.cursor); if i < 0 { return MISUSE; }
+    let slot .= p.slots[i];
+    if !slot.batch_output || batch.first < 0 || batch.rows < 1 || batch.first >= slot.keep_at ||
+       batch.rows != slot.keep_at - batch.first { return MISUSE; }
+    Take(projection_view(plan,slot,p.contexts[i])); return 0;
+}
+fn pack_batch_row<R,Value,C,Poll>(count: i64, row: R, cap: i64, output: u8[:],
+    meter: gs_work::Meter&, context: C&) -> gs_query_execute::Pulled {
+    let size = gs_value::row_size_source_metered(count,row,meter,context,Poll,Value);
+    if size.status != 0 { return scan_error(size.status); }
+    if size.bytes > cap { return row_limit(size.bytes,cap); }
+    if size.bytes > output.len { return gs_query_execute::Pulled { required: size.bytes }; }
+    let encoded = gs_value::encode_validated_source_metered(count,row,output[..size.bytes],meter,context,Poll,Value);
+    return if encoded != 0 { scan_error(encoded) } else { gs_query_execute::Pulled { bytes: size.bytes, required: size.bytes } };
+}
+fn emit_batch_row<C,Poll>(plan: const gs_relational::View&, slot: Slot&, c: Scratch&, output: u8[:],
+    demand: gs_query_execute::Demand, meter: gs_work::Meter&, context: C&) -> gs_query_execute::Pulled {
+    if slot.keep_at == slot.kept && slot.batch_fault.status != 0 {
+        return scan_error(slot.batch_fault.status,slot.batch_fault.subcode);
+    }
+    if slot.batch_output {
+        let count = min((slot.kept - slot.keep_at) as u64,demand.rows) as i64;
+        if demand.discard != 0 {
+            let wave = projection_view(plan,slot,c);
+            // Skipped rows still run their expressions and obey the SQL row
+            // limit. They do not need canonical buffers or Arrow conversion.
+            for i in min(count as u64,demand.discard) {
+                let row = ProjectedRow { wave: wave, position: slot.keep_at + i as i64 };
+                let size = gs_value::row_size_source_metered(wave.ids.len,row,meter,context,Poll,projected_value);
+                if size.status != 0 { return scan_error(size.status); }
+                if size.bytes > slot.options.row_bytes { return row_limit(size.bytes,slot.options.row_bytes); }
+            }
+        }
+        let batch = gs_query_execute::SourceBatch { cursor: slot.object, first: slot.keep_at, rows: count };
+        slot.keep_at += count;
+        return gs_query_execute::Pulled { batch: batch };
+    }
+    let mapping = gs_vector_pool::items(c.mapping);
+    let position = if slot.mask_limit == 0 { slot.batch_position } else { mapping[slot.selection_base + slot.keep_at] };
+    var result = gs_query_execute::Pulled {};
+    if slot.projection >= 0 {
+        let row = ProjectedRow { wave: projection_view(plan,slot,c), position: slot.keep_at };
+        result = pack_batch_row(row.wave.ids.len,row,slot.options.row_bytes,output,meter,context,projected_value,Poll);
+    } else {
+        let row = BatchRow { vectors: gs_vector_pool::items(c.vectors), mapping: mapping[..slot.required],
+            position: position, projected: slot.kind == gs_relational::SCAN };
+        result = pack_batch_row(slot.required,row,slot.options.row_bytes,output,meter,context,batch_value,Poll);
+    }
+    if result.bytes == 0 { return result; }
+    if slot.mask_limit == 0 { slot.batch_position += 1; gs_work::count(meter.physical.rows_scanned); }
+    else { slot.keep_at += 1; }
+    return result;
 }
 fn next<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager::Store&,
     host: gs_host::Registry&, tracker: gs_native_budget::Tracker&, programs: gs_schema_program::Pool&,
-    schemas: const gs_table_schema::Descriptor[:], schema_epoch: u64, identity: gs_query_execute::Identity,
-    object: u64, output: u8[:], json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&,
-    meter: gs_work::Meter&, context: C&) -> gs_query_execute::Pulled {
-    let i = locate(p,b,identity,object); if i < 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } }; }
+    schemas: const gs_table_schema::Descriptor[:], schema_epoch: u64, plan: const gs_relational::View&, identity: gs_query_execute::Identity,
+    object: u64, output: u8[:], json: gs_json::Budget?, clock: const gs_builtin::StatementClock&,
+    meter: gs_work::Meter&, context: C&, demand: gs_query_execute::Demand) -> gs_query_execute::Pulled {
+    let i = locate(p,b,identity,object);
+    if i < 0 || demand.rows == 0 || demand.discard > demand.rows { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } }; }
     let slot .= p.slots[i]; let c .= p.contexts[i];
     if slot.epoch != schema_epoch || slot.host_epoch != host.epoch { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } }; }
     if !gs_work::poll(meter,context,Poll) { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
@@ -486,52 +1101,72 @@ fn next<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
            descriptor.view_generation != pager.databases[slot.tree.db].view_generation ||
            (!slot.done && slot.position.epoch != pager.databases[slot.tree.db].view_generation) {
             return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } }; }
-        if slot.advance && !slot.done {
-            let entered = gs_query_index::enter(pager,slot.tree.db,meter);
-            if entered != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: entered } }; }
-            let status = gs_btree::advance(pager,b,if slot.index_tree.db >= 0 { slot.index_tree } else { slot.tree },slot.position,false);
-            gs_query_index::leave(pager,slot.tree.db,meter); slot.advance = false;
-            if status == gs_btree::NOT_FOUND { slot.done = true; }
-            else if status != 0 { return gs_query_execute::Pulled { diagnostic: pager_diagnostic(pager,slot.tree.db,status) }; }
-        }
+        if slot.advance && slot.row_id_probe { slot.done = true; }
         if slot.done { return gs_query_execute::Pulled { done: true }; }
-        if !slot.pending {
+        if slot.mask_limit != 0 {
+            while slot.keep_at == slot.kept && slot.batch_fault.status == 0 {
+                let filled = table_window(plan,descriptor,slot,c,a,b,pager,min(slot.mask_limit as u64,demand.rows) as i64,meter,context,Poll);
+                if filled.diagnostic.status != 0 || filled.done { return filled; }
+            }
+            return emit_batch_row(plan,slot,c,output,demand,meter,context,Poll);
+        }
+        if slot.pending_bytes == 0 {
             let entered = gs_query_index::enter(pager,slot.tree.db,meter);
             if entered != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: entered } }; }
             var cell: u8[2048] = [0;2048];
-            var current = gs_btree::current(pager,b,if slot.index_tree.db >= 0 { slot.index_tree } else { slot.tree },slot.position,cell);
+            let tree = if slot.index_tree.db >= 0 { slot.index_tree } else { slot.tree };
+            let delta = if !slot.advance { 0 } else if slot.index_reverse { -1 } else { 1 };
+            var current = gs_btree::cursor_read(pager,b,tree,slot.position,cell,delta,true,slot.leaf);
             gs_query_index::leave(pager,slot.tree.db,meter);
+            if slot.advance && current.status == gs_btree::NOT_FOUND {
+                slot.done = true; return gs_query_execute::Pulled { done: true };
+            }
+            if current.status == 0 { slot.position = current.cursor; slot.advance = false; }
             if current.status == 0 && slot.index_tree.db >= 0 {
                 let entry_header = gs_btree::probe_header(slot.index_tree);
                 let entry = gs_tree_page::decode_cell(cell[..current.length],entry_header);
                 if entry.status == 0 && !gs_work::spend(meter,context,entry.key_length as u64,Poll) {
                     return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
                 if entry.status != 0 { current.status = entry.status; }
-                else if slot.interval.upper_bytes != 0 && gs_key::compare_metered(cell[entry.key_offset..entry.key_offset + entry.key_length],
-                    slot.interval.upper[..slot.interval.upper_bytes],meter) >= 0 { slot.done = true; }
                 else {
-                    var probe: u8[32] = [0;32]; gs_page::write_u64(probe,0,entry.row_id);
-                    gs_page::write_u64(probe,16,gs_page::NULL_PAGE); gs_page::write_u32(probe,24,1);
-                    let admitted = gs_query_index::enter(pager,slot.tree.db,meter);
-                    if admitted != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: admitted } }; }
-                    current = gs_btree::lookup(pager,b,slot.tree,probe,cell);
-                    gs_query_index::leave(pager,slot.tree.db,meter);
-                    if current.status == gs_btree::NOT_FOUND { current.status = gs_catalog::CORRUPT; }
+                    let bound = if slot.index_reverse { slot.interval.lower[..slot.interval.lower_bytes] } else { slot.interval.upper[..slot.interval.upper_bytes] };
+                    if bound.len != 0 {
+                        let comparison = gs_key::compare_metered(cell[entry.key_offset..entry.key_offset + entry.key_length],bound,meter);
+                        if meter.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
+                        slot.done = if slot.index_reverse { comparison < 0 } else { comparison >= 0 };
+                    }
+                    if !slot.done {
+                        if slot.covering || slot.row_id_only {
+                            gs_work::count(meter.physical.rows_scanned);
+                            if slot.row_id_only {
+                                let id = [gs_value::Value { is_null: false, integer: entry.row_id as i64 }];
+                                return encode_scan(slot,c,a,b,id,output,meter,context,Poll);
+                            }
+                            return encode_covering(slot,c,a,b,descriptor,cell[..current.length],entry,output,meter,context,Poll);
+                        }
+                        var probe: u8[32] = [0;32]; table_probe(probe,entry.row_id);
+                        let admitted = gs_query_index::enter(pager,slot.tree.db,meter);
+                        if admitted != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: admitted } }; }
+                        current = gs_btree::lookup(pager,b,slot.tree,probe,cell);
+                        gs_query_index::leave(pager,slot.tree.db,meter);
+                        if current.status == gs_btree::NOT_FOUND { current.status = gs_catalog::CORRUPT; }
+                    }
                 }
             }
             if current.status != 0 { return gs_query_execute::Pulled { diagnostic: pager_diagnostic(pager,slot.tree.db,current.status) }; }
             if slot.done { return gs_query_execute::Pulled { done: true }; }
-            let header = gs_btree::probe_header(slot.tree); let decoded = gs_tree_page::decode_cell(cell[..current.length],header);
+            let encoded_cell = cell[..current.length];
+            let header = gs_btree::probe_header(slot.tree); let decoded = gs_tree_page::decode_cell(encoded_cell,header);
             if decoded.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: decoded.status } }; }
-            if decoded.logical_length > slot.options.row_bytes { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: LIMIT } }; }
+            if decoded.logical_length > slot.options.row_bytes { return row_limit(decoded.logical_length,slot.options.row_bytes); }
             // Physical payload and pending canonical bytes are runtime-owned.
             // Borrowed defaults/VM constants exist only in the local row bank.
-            let ready = resize_metered(c.payload,a.bytes,b,decoded.logical_length,0 as u8,meter,context,Poll);
-            if ready != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: ready } }; }
+            let ready = gs_vector_pool::resize_checked_metered(c.payload,a.bytes,b,decoded.logical_length,0 as u8,meter,context,Poll);
+            if ready.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::memory_error(ready) }; }
             let payload = gs_vector_pool::items(c.payload);
             let admitted = gs_query_index::enter(pager,slot.tree.db,meter);
             if admitted != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: admitted } }; }
-            let length, read = gs_btree::read_row(pager,b,slot.tree,cell[..current.length],payload);
+            let length, read = gs_btree::read_row(pager,b,slot.tree,encoded_cell,payload);
             gs_query_index::leave(pager,slot.tree.db,meter);
             if read != 0 { return gs_query_execute::Pulled { diagnostic: pager_diagnostic(pager,slot.tree.db,read) }; }
             let layout_index = gs_table_schema::layout(descriptor,decoded.layout_version,meter,context,Poll);
@@ -547,9 +1182,11 @@ fn next<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
                 if !gs_work::spend(meter,context,1,Poll) { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
                 registers.push(gs_value::Value {}); defined.push(false);
             }
-            let status = gs_row_layout::decode_metered(layout,payload[..length],values[..slot.columns],meter,context,Poll);
-            if status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: status } }; }
-            let needed = gs_vector_pool::items(c.defined); let arena = gs_vector_pool::items(c.arena); var used: i64 = 0;
+            let needed = gs_vector_pool::items(c.defined);
+            let checked = gs_row_layout::decode_metered(layout,payload[..length],values[..slot.columns],meter,context,needed,Poll);
+            if checked.status != 0 { return gs_query_execute::Pulled {
+                diagnostic: gs_query_execute::Diagnostic { status: checked.status, subcode: checked.subcode } }; }
+            let arena = gs_vector_pool::items(c.arena); var used: i64 = 0;
             for ordered in descriptor.storage.order {
                 if !gs_work::spend(meter,context,1,Poll) { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
                 let target = descriptor.storage.targets[ordered];
@@ -557,7 +1194,7 @@ fn next<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
                 let generated = gs_generated_row::evaluate_metered(programs,b,descriptor.storage.targets[ordered..ordered + 1],SINGLE_TARGET_ORDER,
                     values[..slot.columns],registers[..],defined[..],
                     arena[used..],json,clock,meter,context,Poll);
-                if generated.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: generated.status } }; }
+                if generated.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: generated.status, subcode: generated.subcode } }; }
                 used += generated.bytes_used;
             }
             let mapping = gs_vector_pool::items(c.mapping);
@@ -565,52 +1202,35 @@ fn next<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
                 if !gs_work::spend(meter,context,1,Poll) { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
                 selected[column] = values[mapping[column]];
             }
-            let size = gs_value::row_size_metered(selected[..slot.required],meter,context,Poll);
-            if size.status != 0 || size.bytes > slot.options.row_bytes {
-                return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: if size.status != 0 { size.status } else { LIMIT } } };
-            }
-            let cached = resize_metered(c.host_bytes,a.bytes,b,size.bytes,0 as u8,meter,context,Poll);
-            if cached != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: cached } }; }
-            let encoded = gs_value::encode_validated_row_metered(selected[..slot.required],gs_vector_pool::items(c.host_bytes)[..size.bytes],meter,context,Poll);
-            if encoded != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: encoded } }; }
-            slot.pending_bytes = size.bytes;
-            slot.pending = true;
+            return encode_scan(slot,c,a,b,selected[..slot.required],output,meter,context,Poll);
         }
-        if slot.pending_bytes > output.len { return gs_query_execute::Pulled { required: slot.pending_bytes }; }
-        let cached = gs_vector_pool::items(c.host_bytes);
-        for byte in slot.pending_bytes {
-            if !gs_work::spend(meter,context,1,Poll) { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: meter.status } }; }
-            output[byte] = cached[byte];
-        }
-        slot.pending = false; slot.advance = true;
-        return gs_query_execute::Pulled { bytes: slot.pending_bytes, required: slot.pending_bytes };
+        return emit_pending_scan(slot,c,output,meter,context,Poll);
     } else if slot.kind == gs_relational::PROVIDER {
         if slot.done { return gs_query_execute::Pulled { done: true }; }
-        if slot.batch_position == slot.batch_rows {
-            // Discard all borrows before snapshot_next overwrites copied bytes.
-            for &vector in gs_vector_pool::items(c.vectors) { vector = gs_batch::Vector {}; }
-            let pulled = gs_host::snapshot_next(host,b,tracker,slot.snapshot,slot.options.batch_rows as u64,slot.options.batch_bytes as u64,
-                gs_host::align_buffer(gs_vector_pool::items(c.host_bytes)),gs_vector_pool::items(c.vectors),
-                gs_vector_pool::items(c.integers),gs_vector_pool::items(c.reals),gs_vector_pool::items(c.spans),
-                gs_host::align_buffer(gs_vector_pool::items(c.errors)),gs_host::align_buffer(gs_vector_pool::items(c.cleanup)),
-                lease(p,i),slot.policy,meter,context,Poll);
-            c.report = pulled.result;
-            if pulled.result.status == gs_host::DONE { slot.done = true; return gs_query_execute::Pulled { done: true }; }
-            if pulled.result.status != gs_host::ROW { return gs_query_execute::Pulled { diagnostic: diagnostic(pulled.result) }; }
-            if pulled.batch.rows < 1 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } }; }
-            slot.batch_rows = pulled.batch.rows; slot.batch_position = 0;
+        while slot.keep_at == slot.kept && slot.batch_fault.status == 0 {
+            if slot.batch_position == slot.batch_rows {
+                // Discard all borrows before snapshot_next overwrites copied bytes.
+                for &vector in gs_vector_pool::items(c.vectors) { vector = gs_batch::Vector {}; }
+                let pulled = gs_host::snapshot_next(host,b,tracker,slot.snapshot,slot.options.batch_rows as u64,slot.options.batch_bytes as u64,
+                    gs_host::align_buffer(gs_vector_pool::items(c.host_bytes)),gs_vector_pool::items(c.vectors),
+                    gs_vector_pool::items(c.integers),gs_vector_pool::items(c.reals),gs_vector_pool::items(c.spans),
+                    gs_host::align_buffer(gs_vector_pool::items(c.errors)),gs_host::align_buffer(gs_vector_pool::items(c.cleanup)),
+                    lease(p,i),slot.policy,meter,context,Poll);
+                c.report = pulled.result;
+                if pulled.result.status == gs_host::DONE { slot.done = true; return gs_query_execute::Pulled { done: true }; }
+                if pulled.result.status != gs_host::ROW { return gs_query_execute::Pulled { diagnostic: diagnostic(pulled.result) }; }
+                if pulled.batch.rows < 1 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } }; }
+                slot.batch_rows = pulled.batch.rows; slot.batch_position = 0;
+            }
+            if slot.mask_limit == 0 { break; }
+            let lanes = min(min(slot.batch_rows - slot.batch_position,slot.mask_limit) as u64,demand.rows) as i64;
+            let filtered = apply_lanes(plan,slot,c,a,b,slot.batch_position,lanes,meter,context,Poll);
+            if filtered.status != 0 { return gs_query_execute::Pulled { diagnostic: filtered }; }
+            slot.batch_position += lanes;
+            gs_work::count(meter.physical.rows_scanned,lanes as u64);
         }
     } else { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: MISUSE } }; }
-    let projected = ProviderRow { vectors: gs_vector_pool::items(c.vectors), mapping: gs_vector_pool::items(c.mapping), position: slot.batch_position };
-    let size = gs_value::row_size_source_metered(slot.required,projected,meter,context,Poll,provider_value);
-    if size.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: size.status } }; }
-    if size.bytes > slot.options.row_bytes { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: LIMIT } }; }
-    if size.bytes > output.len { return gs_query_execute::Pulled { required: size.bytes }; }
-    let encoded = gs_value::encode_validated_source_metered(slot.required,projected,output[..size.bytes],meter,context,Poll,provider_value);
-    if encoded != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: encoded } }; }
-    slot.batch_position += 1;
-    gs_work::count(meter.physical.rows_scanned);
-    return gs_query_execute::Pulled { bytes: size.bytes, required: size.bytes };
+    return emit_batch_row(plan,slot,c,output,demand,meter,context,Poll);
 }
 fn call<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, host: gs_host::Registry&,
     owner: gs_memory::Handle, identity: gs_query_execute::Identity, function_epoch: u64, registry_id: u64, function_id: u64,

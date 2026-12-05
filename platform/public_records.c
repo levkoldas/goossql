@@ -2,19 +2,20 @@
 
 /* Stable-record marshalling only. This backend also serves ordinary Goose/JIT
  * users and deliberately does not include any generated compiler header. */
-int32_t goose_sql_public_many_count(uint64_t pointer, uint64_t row, uint64_t *out)
+int32_t goose_sql_public_many_count(uint64_t pointer, uint64_t row, void *out)
 {
     const struct public_many_input *input = (const void *)(uintptr_t)pointer;
     if (input == NULL || out == NULL || row >= input->count) return GS_MISUSE;
-    *out = input->sets[row].count; return GS_OK;
+    memcpy(out, &input->sets[row].count, sizeof input->sets[row].count);
+    return GS_OK;
 }
-int32_t goose_sql_public_many_value(uint64_t pointer, uint64_t row, uint64_t column, gs_value *out)
+int32_t goose_sql_public_many_value(uint64_t pointer, uint64_t row, uint64_t column, void *out)
 {
     const struct public_many_input *input = (const void *)(uintptr_t)pointer;
     if (input == NULL || out == NULL || row >= input->count || column >= input->sets[row].count) return GS_MISUSE;
     const gs_value *v = &input->sets[row].values[column];
     if (!value_shape(v)) return GS_MISUSE;
-    *out = *v;
+    memcpy(out, v, sizeof *v);
     return GS_OK;
 }
 int32_t goose_sql_public_many_copy(uint64_t pointer, uint64_t row, uint64_t column, uint64_t offset, gs_public_slice output)
@@ -27,17 +28,23 @@ int32_t goose_sql_public_many_copy(uint64_t pointer, uint64_t row, uint64_t colu
     return GS_OK;
 }
 int32_t goose_sql_public_manifest_read(uint64_t address, gs_public_slice source_uuid, gs_public_slice backup_uuid,
-    gs_public_slice registry, gs_public_slice sha256, uint64_t *sequence, uint32_t *format, uint32_t *page_bytes,
-    uint32_t *sql, uint32_t *catalog, uint32_t *key, uint32_t *checksum, uint64_t *file_bytes, uint32_t *restored)
+    gs_public_slice registry, gs_public_slice sha256, void *sequence, void *format, void *page_bytes,
+    void *sql, void *catalog, void *key, void *checksum, void *file_bytes, void *restored)
 {
     const gs_backup_manifest *p = (const void *)(uintptr_t)address;
     if (!manifest_header_valid(p) || p->restored > 1 || source_uuid.len != 16 || backup_uuid.len != 16 ||
         registry.len != 16 || sha256.len != 32) return GS_MISUSE;
     memcpy(source_uuid.data, p->source_uuid, 16); memcpy(backup_uuid.data, p->backup_uuid, 16);
     memcpy(registry.data, p->registry, 16); memcpy(sha256.data, p->sha256, 32);
-    *sequence = p->source_sequence; *format = p->format_revision; *page_bytes = p->page_bytes;
-    *sql = p->sql_revision; *catalog = p->catalog_revision; *key = p->key_revision;
-    *checksum = p->checksum_revision; *file_bytes = p->file_bytes; *restored = p->restored;
+    memcpy(sequence, &p->source_sequence, sizeof p->source_sequence);
+    memcpy(format, &p->format_revision, sizeof p->format_revision);
+    memcpy(page_bytes, &p->page_bytes, sizeof p->page_bytes);
+    memcpy(sql, &p->sql_revision, sizeof p->sql_revision);
+    memcpy(catalog, &p->catalog_revision, sizeof p->catalog_revision);
+    memcpy(key, &p->key_revision, sizeof p->key_revision);
+    memcpy(checksum, &p->checksum_revision, sizeof p->checksum_revision);
+    memcpy(file_bytes, &p->file_bytes, sizeof p->file_bytes);
+    memcpy(restored, &p->restored, sizeof p->restored);
     return GS_OK;
 }
 int32_t goose_sql_public_progress_write(uint64_t address, int32_t category, uint32_t subcode,

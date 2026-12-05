@@ -394,20 +394,21 @@ fn failed_fill(c: View, frame: i64, status: i32) -> Result {
 fn validate_fill<C,Poll>(bytes: const u8[:], page_id: u64, sequence: u64,
     meter: gs_work::Meter&, context: C&) -> gs_page::DecodedHeader {
     if bytes.len != gs_page::PAGE_BYTES { return gs_page::DecodedHeader { status: CORRUPT }; }
-    let crc, status = gs_page::crc32c_update_metered(0xffffffff,bytes,32,meter,context,Poll);
+    let end = gs_page::overflow_payload_end(bytes);
+    let prefix_crc, status = gs_page::crc32c_update_metered(0xffffffff,bytes[..end],32,meter,context,Poll);
     if status != 0 { return gs_page::DecodedHeader { status: status }; }
+    var crc = prefix_crc; var padding: u8 = 0;
+    // Hash even nonzero padding, so checksum and version errors keep their
+    // priority. Each tail byte is read and admitted only once.
+    for byte in bytes[end..] {
+        if !gs_work::spend(meter,context,1,Poll) { return gs_page::DecodedHeader { status: meter.status }; }
+        padding |= byte;
+        crc = gs_page::crc32c_byte(crc,byte);
+    }
     if bytes[0] != 'G' || bytes[1] != 'S' || bytes[2] != 'P' || bytes[3] != 'G' ||
         (crc ^ 0xffffffff) != gs_page::read_u32(bytes,32) { return gs_page::DecodedHeader { status: CORRUPT }; }
-    if gs_page::read_u16(bytes,6) != gs_page::HEADER_BYTES { return gs_page::DecodedHeader { status: gs_page::FORMAT_UNSUPPORTED }; }
-    let header = gs_page::Header {
-        type_id: gs_page::read_u16(bytes,4), page_id: gs_page::read_u64(bytes,8),
-        owner_id: gs_page::read_u64(bytes,16), sequence: gs_page::read_u64(bytes,24),
-        flags: gs_page::read_u32(bytes,36), lower: gs_page::read_u16(bytes,40),
-        upper: gs_page::read_u16(bytes,42), item_count: gs_page::read_u16(bytes,44),
-        level: gs_page::read_u16(bytes,46), auxiliary_zero: gs_page::read_u64(bytes,48),
-        auxiliary_one: gs_page::read_u64(bytes,56)
-    };
-    return gs_page::DecodedHeader { gs_page::validate_header_fields(header,page_id,sequence),header };
+    let decoded = gs_page::decode_checksummed_header(bytes,page_id,sequence);
+    return if decoded.status == OK && padding != 0 { gs_page::DecodedHeader { status: CORRUPT } } else { decoded };
 }
 fn acquire_metered<C,Load,Poll>(c: View, b: const gs_memory::Broker&, page_id: u64,
     committed_sequence: u64, scan: bool, meter: gs_work::Meter&, context: C&) -> Result {

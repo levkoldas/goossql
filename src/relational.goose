@@ -27,6 +27,10 @@ const SET: u8 = 12;
 const WINDOW: u8 = 13;
 const CTE_READ: u8 = 14;
 const RECURSIVE_READ: u8 = 15;
+const INDEX_UNION: u8 = 16;
+const JOIN_CHOICE: u8 = 17;
+const SUBSET_DP: i64 = 1;
+const JOIN_BEAM: i64 = 2;
 const INNER: u8 = 1;
 const LEFT: u8 = 2;
 const RIGHT: u8 = 3;
@@ -85,16 +89,35 @@ struct Source {
     object_id: u64 = 0, name: Span = Span {}, fields: Span = Span {},
     arguments: Span = Span {}, registry_id: u64 = 0, function_id: u64 = 0,
     index_id: u64 = 0, bound_count: i64 = 0, bounds: IndexBound[32] = [IndexBound {};32],
+    // In required-field order: INCLUDE ordinals are nonnegative, key
+    // ordinals are -1 minus the position. A covered COUNT(*) needs no fields.
+    covering: bool = false, index_reverse: bool = false, index_projection: Span = Span {},
+    // Private physical field ID: an index interval emits only this row ID;
+    // a table source takes it from the outer invocation to fetch one row.
+    row_identity: i64 = -1,
+    // Physical hints on the runtime's source copy, never stored in logical IR.
+    reuse_leaf: bool = false,
+    batch_predicate: i64 = -1,
+    batch_projection: i64 = -1,
+    batch_output: bool = false,
     estimated_rows: u64 = 0, estimated_bytes: u64 = 0
 }
 struct Values { expressions: Span = Span {}, rows: i64 = 0, columns: i64 = 0 }
-struct Projection { expressions: Span = Span {} }
+struct Projection {
+    expressions: Span = Span {},
+    // Optional physical field IDs in output ordinal order (-1: evaluate
+    // the original expression). Logical schemas and reference plans are unchanged.
+    index_fields: Span = Span {}
+}
 struct Join {
     kind: u8 = INNER, predicate: i64 = -1, access_path: u8 = NESTED,
     // Matched USING fields retain both qualified originals. Merged output
     // expressions implement LEFT/RIGHT/FULL coalescing, never a name rewrite.
     merged_expressions: Span = Span {}, merged_fields: Span = Span {},
-    left_keys: Span = Span {}, right_keys: Span = Span {}, null_safe: bool = false
+    left_keys: Span = Span {}, right_keys: Span = Span {}, null_safe: bool = false,
+    // Physical extraction from ON: the unchanged predicate is authoritative
+    // for scan/reference execution. USING has no such residual expression.
+    predicate_keys: bool = false
 }
 struct Aggregate {
     kind: u8 = 0, argument: i64 = -1, filter: i64 = -1, distinct: bool = false,
@@ -102,7 +125,7 @@ struct Aggregate {
 }
 struct Group { keys: Span = Span {}, key_fields: Span = Span {}, aggregates: Span = Span {} }
 struct OrderTerm { expression: i64 = -1, descending: bool = false, nulls_first: bool = false }
-struct Sort { terms: Span = Span {} }
+struct Sort { terms: Span = Span {}, supplied_by_index: bool = false }
 struct Limit { limit: i64 = -1, offset: i64 = -1 }
 struct SetOperation { kind: u8 = UNION_DISTINCT }
 struct WindowCall {

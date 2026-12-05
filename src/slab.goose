@@ -35,7 +35,7 @@ root struct Pool {
     free_heads: i64[26] = [-1;26],
     bytes: u8[>..] = [], slots: Slot[>..] = []
 }
-struct Result { status: i32 = 0, handle: Handle = Handle {}, required: u64 = 0, available: u64 = 0 }
+struct Result { status: i32 = 0, handle: Handle = Handle {}, required: u64 = 0, available: u64 = 0, subcode: u32 = 0 }
 struct View { status: i32, bytes: u8[:] }
 fn init(p: Pool&, b: gs_memory::Broker&, identity: u64) -> i32 {
     if p.identity != 0 || identity == 0 || b.identity == 0 { return gs_memory::MISUSE; }
@@ -212,7 +212,9 @@ fn allocate_checked(p: Pool&, b: gs_memory::Broker&, owner: gs_memory::Handle, c
     }
     let reservation = if op_index >= 0 { gs_memory::reserve_operator(b,op,charge,length as u64 + SLOT_CHARGE) }
         else { gs_memory::reserve(b,owner,category,charge,length as u64 + SLOT_CHARGE) };
-    if reservation.status != 0 { return Result { status: reservation.status, required: reservation.required, available: reservation.available }; }
+    if reservation.status != 0 {
+        return Result { status: reservation.status, required: reservation.required, available: reservation.available, subcode: reservation.subcode };
+    }
     var token = reservation.handle;
     let status = gs_memory::commit(b,token);
     if status != 0 { return Result { status: status }; }

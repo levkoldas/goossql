@@ -4,11 +4,29 @@ import goossql.native;
 import goossql.budget_io;
 import goossql.statement_metrics;
 
+struct PackedNative {
+    tag: u8 = 194, result: u64 = 0, stats: gs_native::MemoryStats = gs_native::MemoryStats {},
+    error: gs_native::Error = gs_native::Error {}
+}
+
+fn packed_native_fields(fields: PackedNative&) {
+    assert(gs_native::runtime_identity(fields.result,fields.error) == 0 && fields.result != 0);
+    assert(gs_native::memory_stats(fields.stats,fields.error) == 0 && fields.stats.ceiling_bytes == gs_native::DEFAULT_METADATA_CEILING);
+    let original = fields.result;
+    assert(gs_native::cancel_generation(0,fields.result,fields.error) == gs_native::INVALID);
+    assert(fields.result == original && fields.tag == 194 && fields.error.code == gs_native::INVALID);
+}
+
 fn main() {
     let arguments = args();
     assert(arguments.len == 2);
     var error = gs_native::Error {};
     assert(gs_native::init(error) == 0);
+    // The 105-byte stride puts the second carrier at a different residue mod 8.
+    // At least one call supplies deliberately unaligned outputs.
+    var packed: PackedNative[2] = [PackedNative {};2];
+    packed_native_fields(packed[0]);
+    packed_native_fields(packed[1]);
     var capabilities = gs_native::Capabilities {};
     assert(gs_native::capabilities(capabilities,error) == 0);
     assert(capabilities.abi_revision == 1 && capabilities.qualified_durable == 0);

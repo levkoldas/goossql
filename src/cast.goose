@@ -17,7 +17,7 @@ namespace gs_cast;
 const TYPE: i32 = 1004;
 const RANGE: i32 = 1005;
 const LIMIT: i32 = 1011;
-struct CastResult { status: i32 = 0, value: gs_value::Value = gs_value::Value {}, required: i64 = 0 }
+struct CastResult { status: i32 = 0, value: gs_value::Value = gs_value::Value {}, required: i64 = 0, subcode: u32 = 0 }
 struct RenderResult { status: i32 = 0, required: i64 = 0 }
 
 fn identical(a: gs_value::Type, b: gs_value::Type) -> bool {
@@ -34,8 +34,8 @@ fn assign(value: gs_value::Value, target: gs_value::Type) -> gs_value::ValueResu
 fn assign_metered<Ctx,Poll>(value: gs_value::Value, target: gs_value::Type, meter: gs_work::Meter&, context: Ctx&) -> gs_value::ValueResult {
     if meter.status != 0 { return gs_value::ValueResult { status: meter.status }; }
     if !gs_value::valid_type(target) { return gs_value::ValueResult { status: TYPE }; }
-    let status = gs_value::validate_metered(value,meter,context,Poll);
-    if status != 0 { return gs_value::ValueResult { status: status }; }
+    let validation = gs_value::validation_metered(value,meter,context,Poll);
+    if validation.status != 0 { return gs_value::ValueResult { status: validation.status, subcode: validation.subcode }; }
     if value.is_null { return gs_value::ValueResult { value: gs_value::Value { descriptor: target } }; }
     if identical(value.descriptor,target) { return gs_value::ValueResult { value: value }; }
     if value.descriptor.tag != gs_value::BIGINT || target.tag != gs_value::DECIMAL {
@@ -249,8 +249,8 @@ fn cast(value: gs_value::Value, target: gs_value::Type, scratch: u8[:]) -> CastR
 fn cast_metered<Ctx,Poll>(value: gs_value::Value, target: gs_value::Type, scratch: u8[:], meter: gs_work::Meter&, context: Ctx&) -> CastResult {
     if meter.status != 0 { return CastResult { status: meter.status }; }
     if !gs_value::valid_type(target) { return CastResult { status: TYPE }; }
-    let status = gs_value::validate_metered(value,meter,context,Poll);
-    if status != 0 { return CastResult { status: status }; }
+    let validation = gs_value::validation_metered(value,meter,context,Poll);
+    if validation.status != 0 { return CastResult { status: validation.status, subcode: validation.subcode }; }
     var result = gs_value::Value { descriptor: target, is_null: value.is_null };
     if value.is_null { return CastResult { value: result }; }
     let source = value.descriptor.tag;
@@ -258,8 +258,8 @@ fn cast_metered<Ctx,Poll>(value: gs_value::Value, target: gs_value::Type, scratc
     if identical(value.descriptor,target) { return CastResult { value: value }; }
     if destination == gs_value::TEXT {
         if source == gs_value::BLOB {
-            let validated = goossql::utf8_validate_metered(value.bytes,meter,context,Poll);
-            if validated.status != 0 { return CastResult { status: validated.status }; }
+            let validated = gs_value::text_validation_metered(value.bytes,meter,context,Poll);
+            if validated.status != 0 { return CastResult { status: validated.status, subcode: validated.subcode }; }
             result.bytes = value.bytes;
             return CastResult { value: result };
         }

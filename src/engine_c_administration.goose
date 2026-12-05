@@ -81,14 +81,14 @@ fn admitted(connection: gs_runtime::Handle, kind: u8, options: gs_c_administrati
     r.result.status = gs_operation::begin(r.source.work,r.polling,r.io,options.operation);
     return snapshot(index);
 }
-fn external(index: i64) -> gs_integrity_ownership::External {
+fn external(index: i64) -> gs_query_sort::Workspace {
     let r .= gs_c_administration_state::directory.records[index];
     let ci = gs_engine_connection::context_index(r.connection); let c .= gs_engine_runtime::connections.contexts[ci];
-    return gs_integrity_ownership::External { slab: gs_engine_runtime::slab, tracker: gs_engine_runtime::tracker,
+    return gs_query_sort::Workspace { slab: gs_engine_runtime::slab, tracker: gs_engine_runtime::tracker,
         run: gs_engine_runtime::runs.runs[r.run.index], quota: c.quota, rows: gs_engine_runtime::rows,
         sorter: gs_engine_runtime::sorts, io: r.io, owner: r.owner,
-        runtime: gs_engine_runtime::runtime.identity, invocation: r.job.object_id,
-        options: gs_query_sort::Options { memory_bytes: r.options.sort_bytes, hard_row_bytes: 4096, temp_parent: r.options.temp_parent } };
+        runtime: gs_engine_runtime::runtime.identity, invocation: gs_temporary::external_invocation(r.run),
+        options: gs_query_sort::Options { memory_bytes: r.options.sort_bytes, hard_row_bytes: 4096, temp_parent: c.temporary_directory } };
 }
 // Only numeric handles outlive verification's admitted local backing. Cleanup
 // reconstructs the ownership carrier with an empty bitmap; close never reads it.
@@ -326,12 +326,10 @@ fn check_image(index: i64, file: u64, manifest: const gs_backup::Manifest&, atta
         if attach && meter.status == 0 {
             var adapter = gs_c_administration_io::Adapter { native: gs_budget_io::Adapter { broker: gs_engine_runtime::broker,
                 tracker: gs_engine_runtime::tracker, budget: r.io }, polling: r.polling };
-            let image = gs_pager::UnpublishedImage { file: file, uuid: manifest.backup_uuid, sequence: manifest.source_sequence,
-                bytes: manifest.file_bytes, contract: gs_format::Contract { digest: manifest.registry } };
-            let attached = gs_pager::attach_unpublished_native(gs_engine_runtime::pager,gs_engine_runtime::broker,r.owner,adapter,image,
-                2,2,gs_pager::DIRTY_DEFAULT,r.job.object_id,gs_engine_runtime::runtime.key0,gs_engine_runtime::runtime.key1,meter,r.polling,r.io);
-            if attached.index >= 0 { r.attachment.db = attached.index; }
-            db = attached.index; result.status = attached.status; result.cleanup_status = attached.cleanup_status; accounting(index,adapter);
+            result = gs_integrity_backup::attach(gs_engine_runtime::pager,gs_engine_runtime::broker,r.owner,adapter,file,manifest,
+                gs_integrity_backup::Options { r.job.object_id,gs_engine_runtime::runtime.key0,gs_engine_runtime::runtime.key1 },
+                r.attachment,meter,r.polling,r.io);
+            db = r.attachment.db; accounting(index,adapter);
         }
         if result.status == 0 { result.status = meter.status; }
         if result.status == 0 {
@@ -341,20 +339,9 @@ fn check_image(index: i64, file: u64, manifest: const gs_backup::Manifest&, atta
                 r.physical_lease,cache,physical,e,meter,r.polling,gs_polling::poll);
             r.ownership_input = physical.ownership.input; r.ownership_sorted = physical.ownership.sorted;
             if result.status == 0 && full {
-                // Real canonical SQL rebinding, including persisted views and
-                // triggers; integrity_logical.full's unsupported hook is not
-                // used as a substitute for this production verifier.
-                var hosts = gs_query_catalog::Hosts {}; let schema = gs_catalog::view(cache);
-                for entry in schema.entries {
-                    if !gs_work::spend(meter,r.polling,1,gs_polling::poll) { result.status = meter.status; break; }
-                    if entry.kind == gs_catalog::STATISTICS { continue; }
-                    let checked = gs_schema_verify::verify_metered(schema.bytes[entry.offset..entry.offset + entry.length],
-                        schema,hosts,c.verify.config,gs_engine_runtime::broker,r.owner,meter,r.polling,gs_polling::poll);
-                    if checked.status != 0 {
-                        gs_integrity::fail(result,checked.status,gs_integrity::CATALOG,gs_page::NULL_PAGE,entry.id,0,"canonical catalog definition validation");
-                        break;
-                    }
-                }
+                let schema = gs_catalog::view(cache);
+                gs_integrity_logical::verify_catalog(gs_engine_runtime::broker,r.owner,schema,
+                    c.verify.config,result,meter,r.polling,gs_polling::poll);
                 if result.status == 0 {
                     var bindings = gs_schema_verify::filled_metered(size.columns,gs_schema_compile::Binding {},meter,r.polling,gs_polling::poll);
                     var columns = gs_schema_verify::filled_metered(size.columns,gs_integrity_logical::Column {},meter,r.polling,gs_polling::poll);
@@ -379,9 +366,10 @@ fn check_image(index: i64, file: u64, manifest: const gs_backup::Manifest&, atta
                     var included = gs_schema_verify::filled_metered(size.columns,gs_value::Value {},meter,r.polling,gs_polling::poll);
                     var terms: gs_key::Term[32] = [gs_key::Term { value: gs_value::Value {} };32];
                     if meter.status == 0 {
+                        var json = gs_json::Budget { gs_engine_runtime::broker,r.owner };
                         let checked = gs_integrity_logical::check(gs_engine_runtime::pager,gs_engine_runtime::broker,db,cache,
                             r.logical_lease,scratch,defaults,row,registers,terms,included,gs_engine_runtime::programs,
-                            gs_engine_runtime::program_accounting,gs_engine_runtime::json,e,r.comparison,meter,r.polling,gs_polling::poll);
+                            gs_engine_runtime::program_accounting,json,e,r.comparison,meter,r.polling,gs_polling::poll);
                         let pages = result.pages_read; result = checked; result.pages_read += pages;
                     } else { result.status = meter.status; }
                 }
@@ -598,15 +586,35 @@ fn retry_cleanup(connection: gs_runtime::Handle,
         }
         return retry_job(job);
     }
-    if c.memory { return invalid(); }
+    let transaction = gs_transaction_pool::index(gs_engine_runtime::transactions,gs_engine_runtime::broker,c.transaction);
+    let visibility = !c.retiring && transaction >= 0 && gs_engine_runtime::transactions.slots[transaction].state.visibility_pending;
+    if c.memory && !visibility { return invalid(); }
     var result = gs_c_administration_state::Result {};
     let committed = c.database >= 0 && c.native.recovery.cleanup_pending && !c.native.recovery.retired &&
         gs_engine_runtime::pager.databases[c.database].committed_sequence > c.native.recovery.original_sequence;
     if committed { result.recovery.effect = gs_recovery::COMMITTED; }
-    result.status = gs_engine_connection::begin(c,operation); if result.status != 0 { return result; }
-    if gs_engine_runtime::tracker.in_flight {
+    result.status = gs_engine_connection::begin(c,operation);
+    if result.status != 0 {
+        if visibility { result.recovery.status = result.status; result.polling = c.polling; }
+        return result;
+    }
+    if !c.memory && gs_engine_runtime::tracker.in_flight {
         result.accounting = gs_native_budget::reconcile(gs_engine_runtime::broker,gs_engine_runtime::tracker);
         result.status = gs_host::status_of(result.accounting,0); if result.status != 0 { return result; }
+    }
+    if visibility {
+        // Physical undo already completed. Restore only the catalog view
+        // under this maintenance call's budget; do not roll back older writes.
+        var verify_context = c.verify;
+        let restored = gs_engine_transaction::retry_visibility(gs_engine_runtime::transactions,gs_engine_runtime::broker,
+            c.transaction,c,gs_engine_runtime::pager,c.work,c.polling,c.io,verify_context,gs_schema_verify::verify);
+        result.status = restored.status; result.restore_status = restored.restore_status; result.polling = c.polling;
+        if restored.status == gs_work::LIMIT && restored.native_status == 0 && c.work.status == gs_work::LIMIT {
+            result.subcode = gs_error::WORK;
+        }
+        result.recovery = gs_recovery::Result { status: restored.status, effect: restored.effect, native_status: restored.native_status,
+            error: restored.error, cleanup_pending: restored.cleanup_pending };
+        return result;
     }
     if c.transaction.pool != 0 {
         let cleaned = gs_engine_transaction::retry_cleanup(gs_engine_runtime::transactions,gs_engine_runtime::broker,
@@ -628,4 +636,74 @@ fn retry_cleanup(connection: gs_runtime::Handle,
     if committed { result.recovery.effect = gs_recovery::COMMITTED; }
     result.status = result.recovery.status; result.accounting = adapter.native.accounting_failure;
     retain(result,gs_host::status_of(result.accounting,0)); return result;
+}
+
+fn remember(connection: gs_runtime::Handle, result: gs_c_administration_state::Result) -> gs_c_administration_state::Result {
+    if !gs_engine_runtime::usable() { return result; }
+    let backup = result.backup;
+    var info = gs_error::Info { status: result.status, subcode: if result.subcode == 0 { backup.subcode as u32 } else { result.subcode },
+        phase: gs_error::COPY, effect: backup.effect, cleanup_status: result.cleanup_status, restore_status: result.restore_status,
+        native_status: backup.native_status, platform_code: backup.error.platform_code,
+        native_cleanup_code: backup.cleanup_error.platform_code };
+    if result.status == gs_memory::BUSY {
+        if backup.subcode == gs_backup::BUSY_BACKUP_ACTIVE { info.subcode = gs_error::BACKUP; }
+        else if backup.subcode == gs_backup::ALIAS { info.subcode = gs_error::LOCK; }
+    }
+    if result.recovery.status != 0 || result.recovery.effect != gs_recovery::UNCHANGED {
+        info.effect = result.recovery.effect; info.phase = gs_error::CLEANUP;
+        info.secondary_platform_code = result.recovery.secondary_error.platform_code;
+        if info.cleanup_status == 0 { info.cleanup_status = result.recovery.secondary_status; }
+        if info.native_status == 0 {
+            info.native_status = result.recovery.native_status; info.platform_code = result.recovery.error.platform_code;
+            info.native_cleanup_code = result.recovery.error.cleanup_platform_code;
+        }
+    }
+    if result.integrity.status != 0 && result.integrity.status == info.status {
+        if info.subcode == 0 { info.subcode = result.integrity.subcode; }
+        info.object = result.integrity.finding.object_id; info.row = result.integrity.finding.row_id;
+    }
+    if info.native_status == 0 && result.integrity.native_status != 0 {
+        info.native_status = result.integrity.native_status; info.platform_code = result.integrity.native_error.platform_code;
+    }
+    if info.native_status == 0 && result.accounting.native_status != 0 {
+        info.native_status = result.accounting.native_status; info.platform_code = result.accounting.error.platform_code;
+    }
+    if info.native_status == 0 && result.polling.native_status != 0 {
+        info.native_status = result.polling.native_status; info.platform_code = result.polling.error.platform_code;
+    }
+    var retained = result;
+    if gs_runtime::connection_index(gs_engine_runtime::runtime,connection) >= 0 {
+        let status = gs_runtime::remember(gs_engine_runtime::runtime,connection,gs_runtime::CONNECTION,info);
+        if status != 0 { if retained.status == 0 { retained.status = status; } else if retained.cleanup_status == 0 { retained.cleanup_status = status; } }
+    }
+    if result.job.object_id != 0 && gs_runtime::child_index(gs_engine_runtime::runtime,result.job,gs_runtime::BACKUP) >= 0 {
+        let status = gs_runtime::remember(gs_engine_runtime::runtime,result.job,gs_runtime::BACKUP,info);
+        if status != 0 { if retained.status == 0 { retained.status = status; } else if retained.cleanup_status == 0 { retained.cleanup_status = status; } }
+    }
+    return retained;
+}
+
+struct Opened { handle: gs_runtime::Handle = gs_runtime::Handle {}, info: gs_error::Info = gs_error::Info {} }
+fn open_created(directory: const u8[:], name: const u8[:], opts: gs_engine_connection::Options) -> Opened {
+    if opts.readonly || opts.immutable { return Opened { info: gs_error::Info { status: gs_memory::MISUSE, phase: gs_error::OPEN } }; }
+    let allocated = gs_engine_connection::allocate(opts);
+    if allocated.status != 0 { return Opened { handle: allocated.handle, info: gs_engine_connection::operation_info(allocated,gs_error::OPEN) }; }
+    let created = remember(allocated.handle,create_at(allocated.handle,directory,name,
+        gs_c_administration_state::Options { operation: opts.operation }));
+    var info = gs_runtime::diagnostic(gs_engine_runtime::runtime,allocated.handle,gs_runtime::CONNECTION); info.phase = gs_error::OPEN;
+    if info.status == 0 { info.status = created.status; }
+    if info.cleanup_status == 0 { info.cleanup_status = created.cleanup_status; }
+    if created.status != 0 || created.job.object_id != 0 {
+        if created.job.object_id != 0 {
+            if info.status == 0 { info.status = gs_memory::BUSY; }
+            return Opened { handle: allocated.handle, info: info };
+        }
+        let failed = gs_engine_connection::failed(allocated.handle,gs_engine_connection::Result {
+            status: created.status, cleanup_status: info.cleanup_status, native_status: info.native_status,
+            error: gs_native::Error { code: info.native_status, platform_code: info.platform_code } });
+        if info.cleanup_status == 0 { info.cleanup_status = failed.cleanup_status; }
+        return Opened { handle: failed.handle, info: info };
+    }
+    let opened = gs_engine_connection::open_admitted(allocated.handle,directory,name,opts);
+    return Opened { handle: opened.handle, info: gs_engine_connection::operation_info(opened,gs_error::OPEN) };
 }

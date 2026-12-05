@@ -9,6 +9,8 @@ import .operation;
 import .mutation_rows;
 import .explain;
 import .error;
+import .query_execute;
+import .schema_migrate;
 namespace gs_statement_pool;
 
 // Same flat-owner/segregated-region model as vector_pool, bindings and
@@ -43,12 +45,14 @@ struct Context {
     kind: i32 = 0, state: u8 = PREPARED, retiring: bool = false,
     iteration: u8 = 0, control_kind: u8 = 0, control_name: gs_relational::Span = gs_relational::Span {},
     batch_pending: bool = false, batch_done: bool = false,
-    write_pending: bool = false,
+    source_batch: gs_query_execute::SourceBatch = gs_query_execute::SourceBatch {},
+    write_pending: bool = false, write_effect: i32 = 0,
     read_counted: bool = false,
     operation: gs_operation::Options = gs_operation::Options {}, budget_ready: bool = false,
     plan: gs_plan_store::Handle = gs_plan_store::Handle {}, bindings: gs_bindings::Handle = gs_bindings::Handle {},
     cursor: gs_query_execute::CursorHandle = gs_query_execute::CursorHandle {}, spill: gs_temporary::RunHandle = gs_temporary::RunHandle {},
     ddl: gs_ddl_store::Handle = gs_ddl_store::Handle {}, mutation: gs_mutation_store::Handle = gs_mutation_store::Handle {},
+    ddl_spill: gs_schema_migrate::IndexSpill = gs_schema_migrate::IndexSpill {},
     schemas: gs_table_schema_pool::Handle = gs_table_schema_pool::Handle {},
     mutation_snapshot: gs_mutation_rows::Snapshot = gs_mutation_rows::Snapshot {},
     returning_active: bool = false, returning_next: u64 = 0,
@@ -138,6 +142,7 @@ fn allocate(p: Pool&, a: Accounting&, b: gs_memory::Broker&, owner: gs_memory::H
 fn clear_output(p: Pool&, b: gs_memory::Broker&, h: Handle) -> i32 {
     let i = index(p,b,h); if i < 0 { return gs_memory::MISUSE; } let c .= p.contexts[i];
     gs_vector_pool::clear(c.values,b); gs_vector_pool::clear(c.bytes,b);
+    c.source_batch = gs_query_execute::SourceBatch {};
     c.output_admitted = false; c.output_fields = 0; if c.state == ROW { c.state = READY; } return 0;
 }
 fn output_failure(p: Pool&, b: gs_memory::Broker&, h: Handle, status: i32) -> i32 {
@@ -157,9 +162,12 @@ fn admit_output_metered<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&,
     if fields < 0 || fields > gs_value::MAX_ROW_FIELDS || bytes < gs_value::row_prefix_size(fields) || bytes > gs_value::MAX_ROW_BYTES { return output_failure(p,b,h,gs_memory::LIMIT); }
     if !gs_work::poll(meter,caller,Poll) { return output_failure(p,b,h,meter.status); }
     let c .= p.contexts[i];
-    var status = gs_vector_pool::reserve_metered(c.values,a.values,b,fields,meter,caller,Poll);
-    if status == 0 { status = gs_query_source::resize_metered(c.bytes,a.bytes,b,bytes,0 as u8,meter,caller,Poll); }
-    if status != 0 { return output_failure(p,b,h,status); }
+    var admission = gs_vector_pool::reserve_checked_metered(c.values,a.values,b,fields,meter,caller,Poll);
+    if admission.status == 0 { admission = gs_vector_pool::resize_checked_metered(c.bytes,a.bytes,b,bytes,0 as u8,meter,caller,Poll); }
+    if admission.status != 0 {
+        if c.diagnostic.query.status == 0 { c.diagnostic.query = gs_query_execute::memory_error(admission); }
+        return output_failure(p,b,h,admission.status);
+    }
     c.output_fields = fields; c.output_admitted = true; c.state = READY; return 0;
 }
 fn decode_output_metered<C,Poll>(p: Pool&, b: gs_memory::Broker&, h: Handle, descriptors: const gs_value::Type[:],
@@ -261,16 +269,22 @@ fn mutation_children(c: const Context&) -> bool {
     return c.returning_active || c.mutation_snapshot.identity.runtime != 0 || c.mutation_snapshot.old.runtime != 0 ||
         c.mutation_snapshot.new.runtime != 0 || c.mutation_snapshot.returning.runtime != 0;
 }
-fn children(c: const Context&) -> bool { return c.write_pending || mutation_children(c) || c.read_counted || c.plan.store != 0 || c.bindings.pool != 0 || c.cursor.pool != 0 || c.spill.pool != 0 || c.ddl.pool != 0 || c.mutation.pool != 0 || c.schemas.pool != 0; }
+fn children(c: const Context&) -> bool {
+    return c.write_pending || mutation_children(c) || c.read_counted || c.plan.store != 0 ||
+        c.bindings.pool != 0 || c.cursor.pool != 0 || c.spill.pool != 0 || c.ddl_spill.run.pool != 0 ||
+        c.ddl.pool != 0 || c.mutation.pool != 0 || c.schemas.pool != 0;
+}
 // Caller closes execution resources before reset, and all children before
 // release. Pool cleanup never impersonates another owner's close operation.
 fn reset(p: Pool&, b: gs_memory::Broker&, h: Handle) -> i32 {
     let i = index(p,b,h); if i < 0 || p.contexts[i].retiring { return gs_memory::MISUSE; } let c .= p.contexts[i];
-    if c.write_pending || mutation_children(c) || c.read_counted || c.cursor.pool != 0 || c.spill.pool != 0 || c.schemas.pool != 0 { return gs_memory::BUSY; }
+    if c.write_pending || mutation_children(c) || c.read_counted || c.cursor.pool != 0 || c.spill.pool != 0 ||
+       c.ddl_spill.run.pool != 0 || c.schemas.pool != 0 { return gs_memory::BUSY; }
     c.budget_ready = false;
     var status = clear_output(p,b,h); if status != 0 { return status; }
     status = clear_message(p,b,h); if status != 0 { return status; }
     c.state = PREPARED; c.clock = gs_builtin::StatementClock {}; c.affected_rows = 0; c.diagnostic = Diagnostic {};
+    c.write_effect = 0;
     c.iteration = 0; c.batch_pending = false; c.batch_done = false;
     c.work = gs_work::Meter {}; c.polling = gs_polling::Native {}; c.io = gs_native::IOBudget {};
     c.mutation_snapshot = gs_mutation_rows::Snapshot {}; c.returning_active = false; c.returning_next = 0;

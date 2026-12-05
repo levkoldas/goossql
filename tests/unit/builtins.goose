@@ -64,7 +64,8 @@ fn numeric_cases() {
     assert(quotient.value.descriptor.precision == 18 && quotient.value.descriptor.scale == 2);
     expect_integer(gs_builtin::decimal_div(decimal(3,1,0),decimal(8,1,0),2),38);
     expect_integer(gs_builtin::decimal_div(decimal(-3,1,0),decimal(8,1,0),2),-38);
-    assert(gs_builtin::decimal_div(decimal(1,1,0),decimal(0,1,0),2).status == 1005);
+    let zero = gs_builtin::decimal_div(decimal(1,1,0),decimal(0,1,0),2);
+    assert(zero.status == 1005 && zero.subcode == gs_error::DIVIDE_BY_ZERO);
     assert(gs_builtin::decimal_div(decimal(1,1,0),decimal(1,1,0),19).status == 1004);
     let nil_decimal = gs_value::Value { descriptor: decimal(0,3,2).descriptor };
     expect_null(gs_builtin::abs(nil_decimal),nil_decimal.descriptor);

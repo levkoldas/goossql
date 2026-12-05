@@ -10,7 +10,7 @@ static const gs_field fields[] = {
     {{GS_TYPE_TEXT,0,0,GS_COLLATION_BINARY},1,0,{(const uint8_t *)"s",1}},
     {{GS_TYPE_BLOB,0,0,0},1,0,{(const uint8_t *)"b",1}}
 };
-struct snapshot { unsigned active, emitted; };
+struct snapshot { unsigned active, emitted; uint64_t sequence; };
 static struct snapshot snapshots[8];
 static uint64_t begins, nexts, ends, last_reason, calls;
 static uint32_t mode;
@@ -33,16 +33,68 @@ static int32_t begin(void *user, uint64_t count, const gs_value *args,
     if (mode == 1) return error(out,0);
     for (unsigned i = 0; i < 8; ++i) {
         if (!snapshots[i].active) {
-            snapshots[i] = (struct snapshot){1,0}; *snapshot = &snapshots[i]; return GS_OK;
+            snapshots[i] = (struct snapshot){.active = 1, .sequence = begins};
+            *snapshot = &snapshots[i]; return GS_OK;
         }
     }
     return GS_LIMIT;
 }
+static int32_t wide(struct snapshot *snapshot, uint64_t max_rows, uint64_t budget,
+                    gs_host_batch_builder *out, gs_result_builder *diagnostic)
+{
+    const unsigned offset = snapshot->emitted++;
+    if (offset >= (mode == 8 ? 2u : 1u)) return mode == 7 ? error(diagnostic,0) : GS_DONE;
+    enum { rows = 4, width = 1300 };
+    int64_t numbers[rows];
+    uint8_t text[rows * width];
+    uint64_t text_offsets[rows + 1], empty_offsets[rows + 1] = {0};
+    assert(max_rows >= rows && budget > sizeof text);
+    for (uint64_t i = 0; i < rows; ++i) {
+        numbers[i] = (int64_t)(snapshot->sequence * 10 + rows * offset + i);
+        memset(text + i * width, (int)('a' + i), width);
+        text_offsets[i] = i * width;
+    }
+    text_offsets[rows] = sizeof text;
+    gs_column_view columns[3] = {
+        {.descriptor = fields[0].descriptor, .integers = {numbers, rows}},
+        {.descriptor = fields[1].descriptor, .bytes = {text, sizeof text}, .offsets = {text_offsets, rows + 1}},
+        {.descriptor = fields[2].descriptor, .offsets = {empty_offsets, rows + 1}}
+    };
+    gs_batch_view batch = {HEADER(gs_batch_view), .rows = rows, .column_count = 3, .columns = columns};
+    int32_t status = gs_host_batch_publish(out,&batch);
+    return status == GS_OK ? GS_ROW : status;
+}
+static int32_t dense(struct snapshot *snapshot, uint64_t max_rows, gs_host_batch_builder *out)
+{
+    enum { total = 2053, capacity = 2048 };
+    assert(max_rows <= capacity);
+    if (snapshot->emitted >= total) return GS_DONE;
+    uint64_t remaining = total - snapshot->emitted;
+    uint64_t rows = remaining < max_rows ? remaining : max_rows;
+    int64_t numbers[capacity];
+    uint8_t validity[capacity / 8] = {0};
+    uint64_t offsets[capacity + 1] = {0};
+    for (uint64_t i = 0; i < rows; ++i) {
+        numbers[i] = (int64_t)(snapshot->emitted + i);
+        if (numbers[i] % 5) validity[i / 8] |= (uint8_t)(1u << (i % 8));
+    }
+    snapshot->emitted += (unsigned)rows;
+    gs_column_view columns[3] = {
+        {.descriptor = fields[0].descriptor, .integers = {numbers, rows}, .validity = {validity, (rows + 7) / 8}},
+        {.descriptor = fields[1].descriptor, .offsets = {offsets, rows + 1}},
+        {.descriptor = fields[2].descriptor, .offsets = {offsets, rows + 1}}
+    };
+    gs_batch_view batch = {HEADER(gs_batch_view), .rows = rows, .column_count = 3, .columns = columns};
+    int32_t status = gs_host_batch_publish(out,&batch);
+    return status == GS_OK ? GS_ROW : status;
+}
 static int32_t next(void *user, void *opaque, uint64_t max_rows, uint64_t bytes,
                     gs_host_batch_builder *out, gs_result_builder *diagnostic)
 {
-    (void)user; (void)bytes; ++nexts; struct snapshot *snapshot = opaque;
+    (void)user; ++nexts; struct snapshot *snapshot = opaque;
     assert(snapshot && snapshot->active && max_rows >= 3);
+    if (mode >= 6 && mode <= 8) return wide(snapshot,max_rows,bytes,out,diagnostic);
+    if (mode == 9) return dense(snapshot,max_rows,out);
     if (mode == 2) return error(diagnostic,0);
     if (snapshot->emitted++) return GS_DONE;
     int64_t integers[] = {1,0,3};
@@ -71,7 +123,9 @@ static void scalar(void *user, uint64_t count, const gs_value *arguments, gs_res
     (void)user; ++calls; assert(count == 1 && !arguments[0].is_null);
     if (mode == 4) { (void)error(out,0); return; }
     uint8_t bytes[512]; assert(arguments[0].bytes.size <= sizeof(bytes)-5);
-    memcpy(bytes,"echo:",5); memcpy(bytes+5,arguments[0].bytes.data,(size_t)arguments[0].bytes.size);
+    memcpy(bytes,"echo:",5);
+    if (arguments[0].bytes.size)
+        memcpy(bytes+5,arguments[0].bytes.data,(size_t)arguments[0].bytes.size);
     gs_value value = {.descriptor = text_type,.bytes = {bytes,5+arguments[0].bytes.size}};
     assert(gs_host_result_value(out,&value) == GS_OK); memset(bytes,'x',sizeof(bytes));
 }

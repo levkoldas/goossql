@@ -115,15 +115,19 @@ fn memory_only() {
     assert(gs_query_rows::close(b,slab,t,r,q,p,h,meter,context,io,gs_work::uninterrupted).status == 0);
     // A required spill with quota zero fails without a directory or native IO.
     h = gs_query_rows::open(b,p,owner,2404,4,1,4096).handle;
-    assert(gs_query_rows::append(b,slab,t,r,q,p,h,other_values,0,meter,context,io,gs_work::uninterrupted).status == gs_temporary::LIMIT);
+    let needs_spill = gs_query_rows::append(b,slab,t,r,q,p,h,other_values,0,meter,context,io,gs_work::uninterrupted);
+    assert(needs_spill.status == gs_temporary::LIMIT && needs_spill.subcode == gs_error::QUERY_MEMORY);
     assert(!r.active && r.directory == 0 && q.used == 0 && io.calls_left == calls);
     assert(gs_query_rows::close(b,slab,t,r,q,p,h,meter,context,io,gs_work::uninterrupted).status == 0);
     h = gs_query_rows::open(b,p,owner,2404,5,4096,12).handle;
-    assert(gs_query_rows::append(b,slab,t,r,q,p,h,other_values,0,meter,context,io,gs_work::uninterrupted).status == gs_temporary::LIMIT);
+    let too_wide = gs_query_rows::append(b,slab,t,r,q,p,h,other_values,0,meter,context,io,gs_work::uninterrupted);
+    assert(too_wide.status == gs_temporary::LIMIT && too_wide.subcode == gs_error::ROW_BYTES);
+    assert(too_wide.required == gs_value::row_size(other_values).bytes as u64 && too_wide.available == 12);
     assert(gs_query_rows::close(b,slab,t,r,q,p,h,meter,context,io,gs_work::uninterrupted).status == 0);
     h = gs_query_rows::open(b,p,owner,2404,6,4096,4096).handle;
     var limited = gs_work::Meter { remaining: 1 };
-    assert(gs_query_rows::append(b,slab,t,r,q,p,h,other_values,0,limited,context,io,gs_work::uninterrupted).status == gs_work::LIMIT);
+    let work_limit = gs_query_rows::append(b,slab,t,r,q,p,h,other_values,0,limited,context,io,gs_work::uninterrupted);
+    assert(work_limit.status == gs_work::LIMIT && work_limit.subcode == 0);
     assert(gs_query_rows::close(b,slab,t,r,q,p,h,limited,context,io,gs_work::uninterrupted).status == 0);
     assert(gs_temporary::release_run(temporary_pool,b,temporary_lease.handle) == 0);
     assert(gs_temporary::close_quota(b,owner,q) == 0);
@@ -260,8 +264,14 @@ fn descriptor_pressure(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native
     h = gs_query_rows::open(b,p,owner,2444,2,0,8192).handle;
     let next_id = r.next_id; let calls = io.calls_left; let native_live = t.live;
     let failed = gs_query_rows::append(b,slab,t,r,q,p,h,held_values,parent,meter,context,io,gs_work::uninterrupted);
-    assert(failed.status == gs_temporary::LIMIT && failed.native_status == 0);
+    assert(failed.status == gs_temporary::LIMIT && failed.subcode == gs_error::TEMP_DESCRIPTORS && failed.native_status == 0);
     assert(r.next_id == next_id && io.calls_left == calls && t.live == native_live);
+    assert(gs_query_rows::close(b,slab,t,r,q,p,h,meter,context,io,gs_work::uninterrupted).status == 0);
+    q.descriptor_limit = gs_temporary::DEFAULT_DESCRIPTORS;
+    q.limit = q.used + 1;
+    h = gs_query_rows::open(b,p,owner,2444,3,0,8192).handle;
+    let out_of_bytes = gs_query_rows::append(b,slab,t,r,q,p,h,held_values,parent,meter,context,io,gs_work::uninterrupted);
+    assert(out_of_bytes.status == gs_temporary::LIMIT && out_of_bytes.subcode == gs_error::TEMP_BYTES && out_of_bytes.native_status == 0);
     assert(gs_query_rows::close(b,slab,t,r,q,p,h,meter,context,io,gs_work::uninterrupted).status == 0);
     assert(gs_temporary::cleanup(b,t,r,q).status == 0 && q.descriptor_used == 0 && q.used == 0);
     assert(gs_temporary::release_run(temporary_pool,b,temporary_lease.handle) == 0);

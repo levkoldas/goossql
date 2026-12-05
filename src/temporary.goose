@@ -42,6 +42,7 @@ struct Result {
     status: i32 = 0, native_status: i32 = 0, error: gs_native::Error = gs_native::Error {},
     secondary: i32 = 0, secondary_native_status: i32 = 0,
     secondary_error: gs_native::Error = gs_native::Error {}, file: Handle = Handle {},
+    subcode: u32 = 0, required: u64 = 0, available: u64 = 0,
     // Preserve the entire secondary close, including its own reconciliation
     // error, when a preceding identity/validation error is already primary.
     cleanup: gs_native_budget::Result = gs_native_budget::Result {}
@@ -85,6 +86,10 @@ root struct RunAccounting {
 }
 struct RunHandle { pool: u64 = 0, index: i64 = -1, generation: u64 = 0, owner: gs_memory::Handle = gs_memory::Handle {} }
 struct RunAllocation { status: i32 = 0, handle: RunHandle = RunHandle {} }
+// The upper half of invocation IDs belongs to standalone temporary owners.
+// SQL execution cursors use the lower half, including successive cursors of one mutation.
+const EXTERNAL_INVOCATION_BASE: u64 = 9223372036854775808;
+fn external_invocation(h: RunHandle) -> u64 { return EXTERNAL_INVOCATION_BASE + h.generation; }
 fn init_pool(p: RunPool&, a: RunAccounting&, b: gs_memory::Broker&, owner: gs_memory::Handle, identity: u64) -> i32 {
     if p.identity != 0 || a.slots.identity != 0 || identity == 0 || identity > 9223372036854775807 ||
        gs_memory::connection_index(b,owner) < 0 { return MISUSE; }
@@ -108,7 +113,7 @@ fn run_index(p: const RunPool&, b: const gs_memory::Broker&, h: RunHandle) -> i6
 fn allocate_run(p: RunPool&, a: RunAccounting&, b: gs_memory::Broker&, owner: gs_memory::Handle) -> RunAllocation {
     if !p.ready || p.closed || p.broker != b.identity || a.slots.identity != p.identity * 2 + 1 || a.slots.retired ||
        gs_memory::connection_index(b,owner) < 0 { return RunAllocation { status: MISUSE }; }
-    if p.next_generation == 18446744073709551615 { return RunAllocation { status: LIMIT }; }
+    if p.next_generation == EXTERNAL_INVOCATION_BASE { return RunAllocation { status: LIMIT }; }
     var slot = p.free_slot; let physical = gs_memory::retained_owner(b,owner);
     if slot < 0 {
         var admitted = gs_memory::reserve(b,owner,gs_memory::METADATA,ROOT_CHARGE,ROOT_CHARGE);
@@ -264,7 +269,7 @@ fn create<C,Poll>(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, r: Run&,
                   q: Quota&, parent: u64, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> Result {
     if !gs_work::poll(meter,context,Poll) { return Result { status: meter.status }; }
     let prepared = prepare(b,r,owner,q);
-    if prepared != 0 { return Result { status: prepared }; }
+    if prepared != 0 { return Result { status: prepared, subcode: if prepared == LIMIT { gs_error::TEMP_DESCRIPTORS } else { 0 } }; }
     // parent is borrowed and must outlive Run, including failed cleanup.
     r.parent = parent;
     var error = gs_native::Error {};
@@ -278,7 +283,7 @@ fn create<C,Poll>(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, r: Run&,
     if status != 0 { return native(status,error); }
     r.directory_identified = true;
     let admitted = reserve(q,MANIFEST_BYTES as u64);
-    if admitted != 0 { return Result { status: admitted }; }
+    if admitted != 0 { return Result { status: admitted, subcode: if admitted == LIMIT { gs_error::TEMP_BYTES } else { 0 } }; }
     r.manifest_bytes = MANIFEST_BYTES as u64;
     let made = gs_native_budget::create_exclusive(b,t,r.directory,"manifest",r.manifest);
     if made.status != 0 { return tracked(made); }
@@ -313,7 +318,7 @@ fn create_file<C,Poll>(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, r: 
                        meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> Result {
     if !check(r,q) || !r.writable || r.directory == 0 || r.manifest == 0 || r.next_id >= (9223372036854775807 - MANIFEST_BYTES as u64) / ENTRY_BYTES as u64 { return Result { status: MISUSE }; }
     if !gs_work::poll(meter,context,Poll) { return Result { status: meter.status }; }
-    if descriptors_available(q) == 0 { return Result { status: LIMIT }; }
+    if descriptors_available(q) == 0 { return Result { status: LIMIT, subcode: gs_error::TEMP_DESCRIPTORS }; }
     if r.file_generation == 18446744073709551615 { return Result { status: LIMIT }; }
     var slot: i64 = -1;
     for i in r.files.len {
@@ -344,7 +349,7 @@ fn create_file<C,Poll>(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, r: 
     if identified != 0 { return native(identified,error); }
     r.files[slot].identified = true;
     let admitted = reserve(q,ENTRY_BYTES as u64);
-    if admitted != 0 { return Result { status: admitted }; }
+    if admitted != 0 { return Result { status: admitted, subcode: if admitted == LIMIT { gs_error::TEMP_BYTES } else { 0 } }; }
     r.manifest_bytes += ENTRY_BYTES as u64;
     for &byte in r.scratch { byte = 0; }
     gs_page::write_u64(r.scratch,96,id); put_identity(r.scratch,104,r.files[slot].identity);
@@ -359,13 +364,13 @@ fn create_file<C,Poll>(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, r: 
 // Reserve BEFORE every write. Any short/failed write leaves the full reservation
 // charged and the file poisoned; only proved unlink releases it. Thus old runs
 // and merge output coexist in the SAME shared Quota until removal succeeds.
-fn charge_file(r: Run&, q: Quota&, h: Handle, bytes: u64) -> i32 {
+fn charge_file(r: Run&, q: Quota&, h: Handle, bytes: u64) -> gs_error::Code {
     let i = lookup(r,h);
-    if !check(r,q) || i < 0 || r.files[i].poisoned || r.files[i].sealed { return MISUSE; }
-    if bytes > 9223372036854775807 - r.files[i].bytes { return LIMIT; }
+    if !check(r,q) || i < 0 || r.files[i].poisoned || r.files[i].sealed { return gs_error::Code { status: MISUSE }; }
+    if bytes > 9223372036854775807 - r.files[i].bytes { return gs_error::Code { status: LIMIT }; }
     let status = reserve(q,bytes);
-    if status != 0 { return status; }
-    r.files[i].bytes += bytes; return 0;
+    if status != 0 { return gs_error::Code { status: status, subcode: if status == LIMIT { gs_error::TEMP_BYTES } else { 0 } }; }
+    r.files[i].bytes += bytes; return gs_error::Code {};
 }
 // Probe handles belong to Run even when an open's secondary reconciliation or a
 // Windows close fails. Reconcile an in-flight Tracker before retrying any API.

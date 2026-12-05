@@ -27,7 +27,7 @@ import time
 import dataset
 from build_metadata import identity
 import peers
-from support import ROOT, configure_sqlite, oracle, preload_sqlite, repo_path, save_json
+from support import ROOT, configure_sqlite, oracle, preload_sqlite, repo_path, save_json, statements
 from workloads import corpus, write_tsv
 
 SUCCESS = {"ok", "pass", "PASS"}
@@ -71,29 +71,111 @@ def process(command, directory, timeout):
             "io_scope": "whole child block I/O operation counts, not sync count or physical write amplification"}
 
 
-def read_record(path, case, backend, mode, repetitions):
-    lines = path.read_text(encoding="utf-8").splitlines()
-    if len(lines) != 1:
-        raise ValueError("driver must emit exactly one JSONL record for the selected case")
-    record = json.loads(lines[0])
+def check_record(record, case, backend, mode, repetitions, expected):
     if (record.get("name"), record.get("backend"), record.get("mode")) != (case.name, backend, mode):
         raise ValueError("driver result identity mismatch")
     status = record.get("status")
-    samples = record.get("rawsamples_ns")
-    if not isinstance(samples, list) or len(samples) != repetitions or any(type(value) is not int or value < 0 for value in samples):
-        raise ValueError("missing/invalid raw timing samples")
-    if status == "expected_limit" and case.expected_error == "work_limit":
-        return record
-    if status not in SUCCESS:
+    limited = status == "expected_limit" and case.expected_error == "work_limit"
+    if not limited and status not in SUCCESS:
         raise ValueError(f"driver reported {status}: {record.get('error', record.get('reason', 'see raw JSONL'))}")
-    if case.expected_error:
+    if not limited and case.expected_error:
         raise ValueError("bounded-work case returned normal success instead of the required limit")
+    samples = record.get("rawsamples_ns")
+    verified = record.get("verification_samples")
+    if (record.get("repetitions_requested") != repetitions or not isinstance(samples, list) or
+            len(samples) != repetitions or any(type(value) is not int or value < 0 for value in samples)):
+        raise ValueError("missing/invalid raw timing samples")
+    if not isinstance(verified, list) or len(verified) != len(samples):
+        raise ValueError("missing/invalid per-repetition verification samples")
+    for sample in verified:
+        if (not isinstance(sample, dict) or any(type(sample.get(key)) is not int or sample[key] < 0
+                                                for key in ("rows", "timed_rows")) or "checksum" not in sample):
+            raise ValueError("missing/invalid timed or replayed row count/checksum")
+    if limited:
+        if record.get("checksum") is not None or any(sample["checksum"] is not None for sample in verified):
+            raise ValueError("work-limit verification must not report a complete result checksum")
+        return record
     if type(record.get("rows")) is not int or record["rows"] < 0 or not isinstance(record.get("checksum"), str) or len(record["checksum"]) != 64:
         raise ValueError("missing typed rows/checksum verification")
-    for sample in record.get("verification_samples", []):
-        if sample["rows"] != record["rows"] or sample["checksum"] != record["checksum"]:
-            raise ValueError("verification changed across repetitions")
+    for sample in verified:
+        if sample["timed_rows"] != sample["rows"] or sample["rows"] != record["rows"] or sample["checksum"] != record["checksum"]:
+            raise ValueError("timed drain or replayed verification changed across repetitions")
+    if {"rows": record["rows"], "checksum": record["checksum"]} != expected:
+        raise ValueError(f"independent oracle mismatch: expected {expected}, got rows={record['rows']} checksum={record['checksum']}")
     return record
+
+def read_records(path, cases, backend, mode, repetitions, expected):
+    with path.open(encoding="utf-8") as stream:
+        records = {}
+        for case, line in zip(cases, stream, strict=True):
+            try:
+                records[case.name] = check_record(json.loads(line), case, backend, mode, repetitions,
+                                                  expected[case.name])
+            except (ValueError, TypeError, KeyError) as error:
+                raise ValueError(f"{case.name}: {error}") from error
+    return records
+
+
+def native_command(args, backend, mode, source, baseline, database, workload, output, repetitions):
+    if backend == "sqlite":
+        shutil.copyfile(baseline, database)
+    return [str(args.driver), "--backend", backend, "--dataset", str(source), "--mode", mode,
+            "--database", str(database), "--workloads", str(workload), "--output", str(output),
+            "--repetitions", str(repetitions), "--build-metadata", str(args.build_metadata)]
+
+
+def complete_result(result):
+    result["rawsamples_ns"] = result["measurement"]["driver"].get("rawsamples_ns", [])
+    result["distribution"] = distribution(result["rawsamples_ns"])
+    calibration = result["measurement"]["driver"].get("wrapper_calibration")
+    if calibration:
+        result["wrapper_calibration"] = {**calibration, "distribution": distribution(calibration["rawsamples_ns"])}
+    result["status"] = "PASS"
+
+
+def benchmark_pairs(cases, backends, modes):
+    """Classify only inherent non-comparables. Never infer away a runtime failure."""
+    jobs, excluded = [], []
+    for case in cases:
+        for backend in dict.fromkeys(backends):
+            for mode in dict.fromkeys(modes):
+                reason = None
+                if case.native_required and mode == "memory":
+                    reason = "requires persistent storage; memory is not a substitute"
+                elif backend == "sqlite" and not case.sqlite_comparable:
+                    reason = ("Goose journal state/format has no SQLite equivalent" if case.family == "operations"
+                              else "SQLite lacks the required exact DECIMAL/DATE type semantics")
+                elif backend in ("duckdb", "h2") and (case.family == "embedding" or case.measured.startswith("@")):
+                    reason = "frontend does not implement the required native API"
+                elif backend == "duckdb" and not case.peer_scan_join:
+                    reason = "outside the DuckDB scan/join/aggregation comparison"
+                if reason is None:
+                    jobs.append((case, backend, mode))
+                else:
+                    excluded.append({"name": case.name, "backend": backend, "mode": mode, "reason": reason})
+    return jobs, excluded
+
+
+def read_only_case(case):
+    return (not case.setup and not case.teardown and
+            all(sql.split(None, 1)[0].upper() == "SELECT" for sql in statements(case.measured)))
+
+def batches(jobs, expected):
+    """Group trusted SELECT-only corpus families; never share fixture mutations or native runs."""
+    groups = {}
+    ordered = []
+    for case, backend, mode in jobs:
+        if (backend in ("goose", "sqlite") and mode == "memory"
+                and expected[case.name] is not None and read_only_case(case)):
+            key = (backend, case.family)
+            if key not in groups:
+                groups[key] = []
+                ordered.append((groups[key], backend, mode))
+            groups[key].append(case)
+        else:
+            ordered.append(([case], backend, mode))
+    return ordered
+
 
 
 def expected_case(case):
@@ -111,6 +193,19 @@ def expected_case(case):
     return replace(case, measured=measured)
 
 
+def bounded_oracle(connection, case, timeout):
+    deadline = time.monotonic() + timeout
+    connection.set_progress_handler(lambda: time.monotonic() >= deadline, 1024)
+    try:
+        return oracle(connection, case)
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT:
+            raise ValueError(f"SQLite oracle exceeded the predeclared {timeout:g}s deadline") from error
+        raise
+    finally:
+        connection.set_progress_handler(None, 0)
+
+
 def disk_files(directory):
     result = []
     for path in sorted(directory.rglob("*")):
@@ -120,33 +215,34 @@ def disk_files(directory):
     return result
 
 
-def run_case(args, case, backend, mode, directory, source, baseline, h2_input, h2_schema, expected):
-    directory.mkdir()
-    workload = directory / "workload.tsv"
-    write_tsv(workload, case)
-    result = {"name": case.name, "family": case.family, "backend": backend, "mode": mode, "status": "FAIL", "adaptation": case.adaptation,
+def case_result(case, backend, mode):
+    return {"name": case.name, "family": case.family, "backend": backend, "mode": mode, "status": "FAIL", "adaptation": case.adaptation,
               "comparison_class": "native C" if backend in ("goose", "sqlite") else "separate frontend-inclusive measurement, not native engine ranking",
               "cache_state": {"engine": "requested connection-reopened query; success requires actual native reopen; catalog/configuration may warm pages" if case.measured.startswith("@enginecold:") else "warm after untimed verification; no engine-cold measurement", "os": "uncontrolled; dataset preload warms OS; no OS-cold measurement"},
               "unavailable_metrics": {"cold_os": "cache eviction not performed or proven", "hardware_qualification": "not established by benchmarks"},
               "metric_definitions": {"sync_operations": "actual instrumented file/directory fsync attempts, including failed attempts; never inferred from time or block I/O",
                                      "logical_mutation_bytes": "canonical NEW image bytes per successfully applied INSERT/UPDATE and OLD per DELETE; trigger/cascade and later-rolled-back work included, coalesced actions excluded",
                                      "write_amplification": "actual native_write_bytes/logical_mutation_bytes only when instrumented and denominator>0; otherwise unavailable, never zero; native API transfer amplification, not physical-device amplification"}}
+
+
+def run_cases(args, cases, backend, mode, directory, source, baseline, h2_input, h2_schema, expected):
+    directory.mkdir()
+    workload = directory / "workload.tsv"
+    write_tsv(workload, cases)
+    results = [case_result(case, backend, mode) for case in cases]
+    shared = len(cases) > 1
+    phases = {}
     try:
-        if backend == "sqlite" and case.name in ("aggregate.exact_decimal", "point.date_decimal"):
-            raise ValueError("prerequisite FAIL: SQLite lacks native exact DECIMAL/DATE; coefficient/day storage cannot benchmark those type semantics")
-        if expected is None and not case.expected_error:
-            raise ValueError("independent correctness oracle unavailable; refusing timing")
-        if backend in ("duckdb", "h2") and case.measured.startswith("@"):
-            raise ValueError("prerequisite FAIL: peer frontend cannot impersonate native operations, work-limit or embedding APIs")
+        for case in cases:
+            if expected[case.name] is None and not case.expected_error:
+                raise ValueError("independent correctness oracle unavailable; refusing timing")
         for phase, repetitions in (("preflight", 1), ("measurement", args.repetitions)):
             target = directory / phase
             target.mkdir()
             database = target / "database.db"
             output = target / "raw.jsonl"
             if backend in ("goose", "sqlite"):
-                if backend == "sqlite":
-                    shutil.copyfile(baseline, database)
-                command = [str(args.driver), "--backend", backend, "--dataset", str(source), "--mode", mode, "--database", str(database), "--workloads", str(workload), "--output", str(output), "--repetitions", str(repetitions), "--build-metadata", str(args.build_metadata)]
+                command = native_command(args, backend, mode, source, baseline, database, workload, output, repetitions)
             elif backend == "duckdb":
                 peers.check_tools(args.peer_tools, "duckdb")
                 command = [sys.executable, str(ROOT / "bench/peers.py"), "duckdb", "--tools", str(args.peer_tools), "--dataset", str(source), "--mode", mode, "--database", str(database), "--workload", str(workload), "--output", str(output), "--repetitions", str(repetitions)]
@@ -158,27 +254,36 @@ def run_case(args, case, backend, mode, directory, source, baseline, h2_input, h
                 url += ";WRITE_DELAY=0;DB_CLOSE_ON_EXIT=FALSE"
                 command = [str(args.java), "-XX:-UsePerfData", f"-Djava.io.tmpdir={target}", "--class-path", str(jar), str(ROOT / "bench/H2Bench.java"), url, str(h2_schema), str(h2_input), str(workload), str(output), str(repetitions), mode]
             invocation = process(command, target, args.timeout)
-            result[phase] = invocation
-            result[phase]["disk_files"] = disk_files(target)
+            invocation["disk_files"] = disk_files(target)
+            phases[phase] = invocation
+            if shared:
+                invocation["rss_scope"] = "whole group, including one validated preload and all listed cases; not per-case RSS"
+            else:
+                results[0][phase] = invocation
             if invocation["returncode"] != 0:
                 raise ValueError(f"{phase} child failed ({invocation['returncode']}); see {target.relative_to(args.output)}/stderr.log and raw.jsonl")
-            record = read_record(output, case, backend, mode, repetitions)
-            if not case.expected_error and {"rows": record["rows"], "checksum": record["checksum"]} != expected:
-                raise ValueError(f"{phase} independent oracle mismatch: expected {expected}, got rows={record['rows']} checksum={record['checksum']}")
-            result[phase]["driver"] = record
+            records = read_records(output, cases, backend, mode, repetitions, expected)
+            for result in results:
+                if shared:
+                    result[phase] = {}
+                result[phase]["driver"] = records[result["name"]]
             if not args.retain_databases:
-                for item in result[phase]["disk_files"]:
+                for item in invocation["disk_files"]:
                     (target / item["path"]).unlink()
-        result["status"] = "PASS"
-        result["rawsamples_ns"] = result["measurement"]["driver"].get("rawsamples_ns", [])
-        result["distribution"] = distribution(result["rawsamples_ns"])
-        calibration = result["measurement"]["driver"].get("wrapper_calibration")
-        if calibration:
-            result["wrapper_calibration"] = {**calibration, "distribution": distribution(calibration["rawsamples_ns"])}
+        for result in results:
+            complete_result(result)
     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
-        result["error"] = str(error)
-    save_json(directory / "evidence.json", result)
-    return result
+        for result in results:
+            result["error"] = str(error)
+    evidence = directory / "evidence.json"
+    if shared:
+        for result in results:
+            result["cache_state"]["engine"] = "warm after validation and any earlier cases in this group; no engine-cold measurement"
+            result["process_scope"] = {"kind": "shared-read-only-memory-preload",
+                                       "evidence": str(evidence.relative_to(args.output))}
+    save_json(evidence, {"cases": results, "phases": phases} if shared else results[0])
+    return results
+
 
 
 def system_metadata(output):
@@ -206,13 +311,13 @@ def main():
     parser.add_argument("--case", action="append", default=[], help="explicit glob selection; evidence discloses a partial matrix")
     parser.add_argument("--peer-tools", type=repo_path, default=ROOT / "build/tools/benchmark-peers")
     parser.add_argument("--java", type=repo_path)
-    parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--timeout", type=float, default=600, help="seconds per benchmark child and per independent SQLite oracle")
     parser.add_argument("--retain-databases", action="store_true")
     args = parser.parse_args()
     if platform.system() != "Linux":
         parser.error("current evidence sampler uses Linux wait4 RSS and /proc; no unlabelled platform fallback")
-    if args.repetitions < 1 or args.timeout <= 0 or args.rows < 100 or not 0 <= args.seed < 2**64:
-        parser.error("positive repetitions/timeout, rows>=100, unsigned 64-bit seed required")
+    if args.repetitions < 1 or not math.isfinite(args.timeout) or args.timeout <= 0 or args.rows < 100 or not 0 <= args.seed < 2**64:
+        parser.error("positive repetitions/finite timeout, rows>=100, unsigned 64-bit seed required")
     if args.holdout_seed is not None and (not 0 <= args.holdout_seed < 2**64 or args.holdout_seed == args.seed):
         parser.error("holdout must be a distinct unsigned 64-bit seed")
     args.output.mkdir()
@@ -278,48 +383,74 @@ def main():
             target = args.output / f"matrix-{dataset_index}-{manifest['distribution']}-{role}"
             target.mkdir()
             save_json(target / "corpus.json", {"seed": workload_seed, "cases": [case.record() for case in cases], "selected": [case.name for case in selected]})
+            jobs, excluded = benchmark_pairs(selected, args.backends, args.modes)
+            save_json(target / "not-applicable.json", excluded)
+            evidence.setdefault("not_applicable", []).extend({**item, "dataset_index": dataset_index} for item in excluded)
+            if not jobs:
+                raise ValueError("case/backend/mode selection has no applicable workloads")
+            applicable = {case.name for case, _, _ in jobs}
             baseline = target / "sqlite-preload.db"
             sqlite_options = preload_sqlite(source, manifest, baseline)
             h2_input = target / "h2-input.bin"
             h2_schema = target / "h2-schema.sql"
-            if "h2" in args.backends:
+            if any(backend == "h2" for _, backend, _ in jobs):
                 peers.write_h2_input(source, manifest, h2_input)
                 with h2_schema.open("x", encoding="utf-8") as stream:
                     stream.write(peers.peer_schema(source))
             oracles = {}
             oracle_errors = {}
-            with closing(sqlite3.connect(baseline, isolation_level=None)) as source_connection:
+            with closing(sqlite3.connect(f"{baseline.as_uri()}?mode=ro", uri=True, isolation_level=None)) as source_connection:
                 for case in selected:
+                    if case.name not in applicable:
+                        continue
                     if case.expected_error:
                         oracles[case.name] = None
                         continue
-                    # A disposable clone prevents failed/unsupported fixture SQL
-                    # from contaminating subsequent cases or the preload image.
-                    with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
-                        source_connection.backup(connection)
-                        configure_sqlite(connection, memory=True)
-                        try:
-                            oracles[case.name] = oracle(connection, expected_case(case))
-                        except (ValueError, TypeError, OverflowError, sqlite3.Error) as error:
-                            oracles[case.name] = None
-                            oracle_errors[case.name] = str(error)
+                    adapted = expected_case(case)
+                    try:
+                        if read_only_case(adapted):
+                            oracles[case.name] = bounded_oracle(source_connection, adapted, args.timeout)
+                        else:
+                            # Failed fixture or measured DML must not affect a
+                            # later case, even when setup or teardown fails.
+                            with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+                                source_connection.backup(connection)
+                                configure_sqlite(connection, memory=True)
+                                oracles[case.name] = bounded_oracle(connection, adapted, args.timeout)
+                    except (ValueError, TypeError, OverflowError, sqlite3.Error) as error:
+                        oracles[case.name] = None
+                        oracle_errors[case.name] = str(error)
             save_json(target / "oracles.json", oracles)
             save_json(target / "oracle-errors.json", oracle_errors)
-            evidence["datasets"].append({"path": str(source), "role": role, "manifest": manifest, "manifest_identity": identity(source / "manifest.json"), "corpus_identity": identity(target / "corpus.json"), "sqlite_preload_options": sqlite_options, "sqlite_adaptation": "DECIMAL stored as exact cents INTEGER; DATE as epoch-day INTEGER; INCLUDE columns appended to secondary index keys; type-specific SQLite performance cases FAIL prerequisite", "full_corpus_cases": len(cases), "selected_cases": len(selected), "scale_qualified": manifest["rows"] == 1000000})
-            jobs = [(case, backend, mode) for case in selected for backend in dict.fromkeys(args.backends) if backend != "duckdb" or case.peer_scan_join for mode in dict.fromkeys(args.modes)]
+            evidence["datasets"].append({"path": str(source), "role": role, "manifest": manifest, "manifest_identity": identity(source / "manifest.json"), "corpus_identity": identity(target / "corpus.json"), "sqlite_preload_options": sqlite_options, "sqlite_adaptation": "DECIMAL stored as exact cents INTEGER; DATE as epoch-day INTEGER; INCLUDE columns appended to secondary index keys; no SQLite measurement for exact type semantics", "full_corpus_cases": len(cases), "selected_cases": len(selected), "scale_qualified": manifest["rows"] == 1000000})
             rng.shuffle(jobs)
-            save_json(target / "run-order.json", [{"case": case.name, "backend": backend, "mode": mode} for case, backend, mode in jobs])
-            for index, (case, backend, mode) in enumerate(jobs):
-                result = run_case(args, case, backend, mode, target / f"case-{index:04d}-{backend}-{mode}", source, baseline, h2_input, h2_schema, oracles[case.name])
-                result.update({"dataset_index": dataset_index, "dataset_role": role, "dataset_seed": manifest["seed"], "workload_seed": workload_seed, "distribution_name": manifest["distribution"]})
-                evidence["results"].append(result)
+            scheduled = batches(jobs, oracles)
+            save_json(target / "run-order.json", [{"cases": [case.name for case in group], "backend": backend,
+                                                   "mode": mode} for group, backend, mode in scheduled])
+            for index, (group, backend, mode) in enumerate(scheduled):
+                directory = target / f"case-{index:04d}-{backend}-{mode}"
+                results = run_cases(args, group, backend, mode, directory, source, baseline, h2_input, h2_schema, oracles)
                 with (args.output / "results.jsonl").open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(result, sort_keys=True) + "\n")
+                    for result in results:
+                        result.update({"dataset_index": dataset_index, "dataset_role": role, "dataset_seed": manifest["seed"],
+                                       "workload_seed": workload_seed, "distribution_name": manifest["distribution"]})
+                        evidence["results"].append(result)
+                        stream.write(json.dumps(result, sort_keys=True) + "\n")
         evidence["status"] = "PASS" if evidence["results"] and all(result["status"] == "PASS" for result in evidence["results"]) else "FAIL"
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
         evidence["fatal_error"] = str(error)
     finally:
-        evidence["summary"] = {"passed": sum(result["status"] == "PASS" for result in evidence["results"]), "failed": sum(result["status"] != "PASS" for result in evidence["results"]), "partial_matrix": bool(args.case or set(args.backends) != {"goose", "sqlite", "duckdb", "h2"} or set(args.modes) != {"memory", "native"}), "holdout_validated": args.holdout_seed is not None and any(result["dataset_role"] == "holdout" for result in evidence["results"]) and all(result["status"] == "PASS" for result in evidence["results"] if result["dataset_role"] == "holdout")}
+        holdout = [result for result in evidence["results"] if result["dataset_role"] == "holdout"]
+        evidence["summary"] = {
+            "passed": sum(result["status"] == "PASS" for result in evidence["results"]),
+            "failed": sum(result["status"] != "PASS" for result in evidence["results"]),
+            "not_applicable": len(evidence.get("not_applicable", [])),
+            "partial_matrix": bool(args.case or args.dataset or args.rows != 1000000 or args.repetitions < 20
+                                   or args.holdout_seed is None
+                                   or set(args.backends) != {"goose", "sqlite", "duckdb", "h2"}
+                                   or set(args.modes) != {"memory", "native"}),
+            "holdout_validated": bool(holdout) and "fatal_error" not in evidence and all(result["status"] == "PASS" for result in holdout),
+        }
         save_json(args.output / "evidence.json", evidence)
     print(json.dumps({"status": evidence["status"], "output": str(args.output), **evidence["summary"]}))
     return 0 if evidence["status"] == "PASS" else 1

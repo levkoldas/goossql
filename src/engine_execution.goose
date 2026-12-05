@@ -32,6 +32,7 @@ fn query(value: gs_query_execute::Diagnostic, phase: u32 = gs_error::EXECUTE) ->
     let primary = value.status != 0; let error = if primary { value.error } else { value.secondary_error };
     return gs_error::Info { status: if primary { value.status } else { value.secondary },
         subcode: if primary { value.subcode } else { value.secondary_subcode }, phase: phase,
+        required: value.required, available: value.available,
         native_status: if primary { value.native_status } else { value.secondary_native_status },
         platform_code: error.platform_code, native_cleanup_code: error.cleanup_platform_code,
         cleanup_status: if primary { value.secondary } else { 0 },
@@ -96,17 +97,31 @@ fn abort_pending(h: gs_statement_pool::Handle, primary: gs_error::Info) -> gs_er
 }
 fn close_execution(h: gs_statement_pool::Handle) -> gs_query_execute::Diagnostic {
     let s .= gs_engine_runtime::statements.contexts[h.index];
+    if s.ddl_spill.run.pool != 0 {
+        let ended = gs_engine_ddl::close_spill(s.connection,s.ddl_spill,s.io);
+        s.diagnostic.query = gs_query_execute::retain(s.diagnostic.query,gs_query_execute::temporary(ended));
+    }
     return if s.mutation.pool != 0 || gs_statement_pool::mutation_children(s) {
         gs_engine_mutation::close(h).diagnostic
     } else { gs_engine_query::close(h).diagnostic };
 }
 fn failed(h: gs_statement_pool::Handle, value: gs_error::Info) -> Result {
     let s .= gs_engine_runtime::statements.contexts[h.index]; var info = value;
-    if info.status == gs_work::LIMIT && info.subcode == 0 && info.native_status == 0 && s.work.status == gs_work::LIMIT {
-        info.subcode = gs_error::WORK;
+    if info.effect == gs_recovery::UNCHANGED { info.effect = s.write_effect; }
+    if info.status == gs_work::LIMIT && info.subcode == 0 && info.native_status == 0 {
+        if s.work.status == gs_work::LIMIT { info.subcode = gs_error::WORK; }
+        else {
+            let db = gs_engine_runtime::connections.contexts[s.connection.index].database;
+            if gs_pager::valid(gs_engine_runtime::pager,db) {
+                let refused = gs_engine_runtime::pager.databases[db].admission;
+                info.subcode = refused.subcode;
+                if info.required == 0 { info.required = refused.required; info.available = refused.available; }
+            }
+        }
     }
     if s.diagnostic.query.status == 0 {
         s.diagnostic.query = gs_query_execute::Diagnostic { status: info.status, subcode: info.subcode,
+            required: info.required, available: info.available,
             native_status: info.native_status, error: gs_native::Error { code: info.native_status,
                 platform_code: info.platform_code, cleanup_platform_code: info.native_cleanup_code },
             secondary: info.cleanup_status, secondary_subcode: info.secondary_subcode,
@@ -155,8 +170,19 @@ fn control(h: gs_statement_pool::Handle) -> Result {
     let info = transaction(value,callbacks,phase);
     if info.status != 0 { return failed(h,info); } s.state = gs_statement_pool::DONE; return Result { info: info, done: true };
 }
-fn run(h: gs_statement_pool::Handle) -> Result {
+fn next_returning(h: gs_statement_pool::Handle) -> Result {
+    let effect = gs_engine_runtime::statements.contexts[h.index].write_effect;
+    let output = gs_engine_mutation::pull(h); var info = query(output.diagnostic); info.effect = effect;
+    if info.status != 0 { return failed(h,info); }
+    return Result { info: info, done: output.done };
+}
+fn run(h: gs_statement_pool::Handle, batch_rows: u64 = 0) -> Result {
     let s .= gs_engine_runtime::statements.contexts[h.index]; let c .= gs_engine_runtime::connections.contexts[s.connection.index];
+    // A page-capacity refusal belongs to this execution only. Meter and I/O
+    // handoffs within it (including undo) must not discard the primary packet.
+    if gs_pager::valid(gs_engine_runtime::pager,c.database) {
+        gs_engine_runtime::pager.databases[c.database].admission = gs_pager::AdmissionFailure {};
+    }
     if s.control_kind != gs_engine_prepare::ROLLBACK {
         let generation = gs_engine_query::generations(h.index);
         if generation != 0 { return failed(h,gs_error::Info { status: generation, phase: gs_error::EXECUTE }); }
@@ -170,17 +196,14 @@ fn run(h: gs_statement_pool::Handle) -> Result {
             let opened = gs_engine_query::open(h,s.execution_options); let info = query(opened.diagnostic);
             if info.status != 0 { return failed(h,info); }
         }
-        let pulled = gs_engine_query::pull(h,s.source_options,s.host_policy); let info = query(pulled.diagnostic);
+        let pulled = gs_engine_query::pull(h,s.source_options,s.host_policy,batch_rows); let info = query(pulled.diagnostic);
         if info.status != 0 { return failed(h,info); } return Result { info: info, done: pulled.done };
     }
     if s.kind == gs_parser::EXPLAIN {
         let output = gs_engine_administration::step_explain(h); let info = query(output.diagnostic);
         if info.status != 0 { return failed(h,info); } return Result { info: info, done: output.done };
     }
-    if s.returning_active {
-        let output = gs_engine_mutation::pull(h); let info = query(output.diagnostic);
-        if info.status != 0 { return failed(h,info); } return Result { info: info, done: output.done };
-    }
+    if s.returning_active { return next_returning(h); }
     if c.native.cursors != 0 { return failed(h,gs_error::Info { status: gs_memory::BUSY, subcode: gs_error::ACTIVE_CURSOR, phase: gs_error::EXECUTE }); }
     if c.native.backup != 0 { return failed(h,gs_error::Info { status: gs_memory::BUSY, subcode: gs_error::BACKUP, phase: gs_error::EXECUTE }); }
     if s.kind != gs_parser::TRANSACTION && (c.native.readonly || c.native.immutable || gs_engine_runtime::pager.databases[c.database].readonly) {
@@ -205,8 +228,11 @@ fn run(h: gs_statement_pool::Handle) -> Result {
     if s.mutation.pool != 0 {
         let changed = gs_engine_mutation::execute(h); info = query(changed.diagnostic);
     } else if s.ddl.pool != 0 {
-        let changed = gs_engine_ddl::execute(s.connection,s.ddl,s.work,s.polling,s.io,s.clock);
-        info.status = changed.status; info.subcode = changed.subcode; info.cleanup_status = changed.cleanup_status; info.object = changed.object;
+        let changed = gs_engine_ddl::execute(s.connection,s.ddl,s.work,s.polling,s.io,s.clock,s.ddl_spill,s.execution_options);
+        info = query(gs_query_execute::temporary(changed.spill));
+        info.status = changed.status; if changed.subcode != 0 { info.subcode = changed.subcode; }
+        if changed.cleanup_status != 0 { info.cleanup_status = changed.cleanup_status; }
+        info.object = changed.object;
         info.constraint = changed.constraint; info.row = changed.row;
         if changed.node >= 0 || changed.end > changed.start { info.start = changed.start; info.end = changed.end; }
     } else if s.kind == gs_parser::ANALYZE {
@@ -217,14 +243,14 @@ fn run(h: gs_statement_pool::Handle) -> Result {
     let committed = gs_engine_transaction::finish_write(gs_engine_runtime::transactions,gs_engine_runtime::broker,c.transaction,c,
         gs_engine_runtime::pager,gs_engine_runtime::tracker,s.work,s.polling,s.io,callbacks,deferred,verify); update_pending(h);
     let outcome = transaction(committed,callbacks,gs_error::COMMIT);
+    // Output reads and Arrow export can fail independently of a completed
+    // write. Keep the outcome apart from the mutable last diagnostic.
+    if outcome.status == 0 || outcome.effect == gs_recovery::COMMITTED { s.write_effect = outcome.effect; }
     if outcome.status != 0 { return failed(h,outcome); }
     if s.mutation.pool != 0 {
         let activated = gs_engine_mutation::activate(h); info = query(activated.diagnostic);
-        if info.status != 0 { info.effect = outcome.effect; return failed(h,info); }
-        if !activated.done {
-            let output = gs_engine_mutation::pull(h); info = query(output.diagnostic); info.effect = outcome.effect;
-            if info.status != 0 { return failed(h,info); } return Result { info: info, done: output.done };
-        }
+        if info.status != 0 { return failed(h,info); }
+        if !activated.done { return next_returning(h); }
     }
     s.state = gs_statement_pool::DONE; return Result { info: outcome, done: true };
 }

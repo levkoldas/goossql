@@ -436,6 +436,16 @@ static void array_release(struct ArrowArray *array)
     node_free(&node->allocation, 0);
 }
 
+int32_t gs_arrow_release_export(struct ArrowSchema *schema, struct ArrowArray *array)
+{
+    if ((schema->release != NULL && schema->release != schema_release) ||
+        (array->release != NULL && array->release != array_release))
+        return GS_MISUSE;
+    schema_release(schema);
+    array_release(array);
+    return GS_OK;
+}
+
 static struct schema_node *schema_create(struct arrow_context *context, uint64_t children,
                                          const gs_arrow_column *column)
 {
@@ -561,6 +571,89 @@ failure:
         array_release(&array_root->value);
     return result(error, GS_LIMIT);
 }
+
+/* Goose carries Arrow roots in packed records. Take ownership of neither the
+ * caller's descriptor nor the borrowed column array while marshalling. */
+_Static_assert(sizeof(gs_arrow_column) == 112 && sizeof(gs_arrow_batch) == 56 &&
+    sizeof(gs_arrow_capacity) == 48 && sizeof(gs_arrow_stats) == 72 &&
+    sizeof(struct ArrowSchema) == 72 && sizeof(struct ArrowArray) == 80, "Goose Arrow carriers");
+
+#define FROM_GOOSE(type, name) type name; memcpy(&name, goose_##name, sizeof(name))
+#define TO_GOOSE(name) memcpy(goose_##name, &name, sizeof(name))
+#define ARROW_CALL(call) \
+    gs_native_error error; \
+    int32_t status = (call); \
+    TO_GOOSE(error)
+
+int32_t goose_sql_arrow_context_create(uint64_t cap, uint64_t budget, uint64_t ceiling,
+    void *goose_id, void *goose_error)
+{
+    FROM_GOOSE(gs_native_handle, id);
+    ARROW_CALL(gs_arrow_context_create(cap, budget, ceiling, &id, &error));
+    if (status == GS_OK) TO_GOOSE(id);
+    return status;
+}
+
+int32_t goose_sql_arrow_context_destroy(void *goose_id, void *goose_error)
+{
+    FROM_GOOSE(gs_native_handle, id);
+    ARROW_CALL(gs_arrow_context_destroy(&id, &error));
+    if (status == GS_OK) TO_GOOSE(id);
+    return status;
+}
+
+int32_t goose_sql_arrow_set_cap(uint64_t id, uint64_t cap, void *goose_error)
+{
+    ARROW_CALL(gs_arrow_set_cap(id, cap, &error));
+    return status;
+}
+
+int32_t goose_sql_arrow_memory_stats(uint64_t id, void *goose_out, void *goose_error)
+{
+    FROM_GOOSE(gs_arrow_stats, out);
+    ARROW_CALL(gs_arrow_memory_stats(id, &out, &error));
+    if (status == GS_OK) TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_arrow_required(const void *goose_batch, void *goose_out, void *goose_error)
+{
+    FROM_GOOSE(gs_arrow_batch, batch);
+    FROM_GOOSE(gs_arrow_capacity, out);
+    ARROW_CALL(gs_arrow_required(&batch, &out, &error));
+    if (status == GS_OK) TO_GOOSE(out);
+    return status;
+}
+
+int32_t goose_sql_arrow_export(uint64_t id, const void *goose_batch, uint64_t budget,
+    uint64_t ceiling, void *goose_schema, void *goose_array, void *goose_error)
+{
+    FROM_GOOSE(gs_arrow_batch, batch);
+    FROM_GOOSE(struct ArrowSchema, schema);
+    FROM_GOOSE(struct ArrowArray, array);
+    ARROW_CALL(gs_arrow_export(id, &batch, budget, ceiling, &schema, &array, &error));
+    if (status == GS_OK) {
+        TO_GOOSE(schema);
+        TO_GOOSE(array);
+    }
+    return status;
+}
+
+int32_t goose_sql_arrow_release_export(void *goose_schema, void *goose_array)
+{
+    FROM_GOOSE(struct ArrowSchema, schema);
+    FROM_GOOSE(struct ArrowArray, array);
+    int32_t status = gs_arrow_release_export(&schema, &array);
+    if (status == GS_OK) {
+        TO_GOOSE(schema);
+        TO_GOOSE(array);
+    }
+    return status;
+}
+
+#undef FROM_GOOSE
+#undef TO_GOOSE
+#undef ARROW_CALL
 
 /* Sources: https://arrow.apache.org/docs/format/CDataInterface.html (ownership,
  * moving children/base structs, exact ABI) and

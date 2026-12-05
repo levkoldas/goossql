@@ -10,19 +10,13 @@ namespace gs_integrity_ownership;
 // stream references through the existing quota-governed external sorter:
 // O(P log P) comparisons, O(M) RAM, O(P) temporary bytes. No hash collisions,
 // probabilistic summaries, page-count-sized allocation, or recursive stack.
-struct External {
-    slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&, run: gs_temporary::Run&,
-    quota: gs_temporary::Quota&, rows: gs_query_rows::Pool&, sorter: gs_query_sort::Cursor&,
-    io: gs_native::IOBudget&, owner: gs_memory::Handle, runtime: u64, invocation: u64,
-    options: gs_query_sort::Options = gs_query_sort::Options {}
-}
 struct State {
     bitmap: u8[:], pages: u64 = 0, visits: u64 = 0, external: bool = false,
     input: gs_query_rows::Handle = gs_query_rows::Handle {},
     sorted: gs_query_sort::Handle = gs_query_sort::Handle {},
     diagnostic: gs_temporary::Result = gs_temporary::Result {}, bad_page: u64 = gs_page::NULL_PAGE
 }
-fn begin(b: gs_memory::Broker&, e: External, s: State&, pages: u64) -> i32 {
+fn begin(b: gs_memory::Broker&, e: gs_query_sort::Workspace, s: State&, pages: u64) -> i32 {
     if s.input.runtime != 0 || s.sorted.runtime != 0 || pages < 3 || pages > gs_pager::MAX_PAGES {
         return gs_memory::MISUSE;
     }
@@ -37,7 +31,7 @@ fn clear<C,Poll>(s: State&, meter: gs_work::Meter&, context: C&) -> i32 {
         if !gs_work::spend(meter,context,1,Poll) { return meter.status; } s.bitmap[i] = 0;
     } } return 0;
 }
-fn visit<C,Poll>(b: gs_memory::Broker&, e: External, s: State&, page: u64,
+fn visit<C,Poll>(b: gs_memory::Broker&, e: gs_query_sort::Workspace, s: State&, page: u64,
     meter: gs_work::Meter&, context: C&) -> i32 {
     s.bad_page = page;
     if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
@@ -55,7 +49,7 @@ fn visit<C,Poll>(b: gs_memory::Broker&, e: External, s: State&, page: u64,
     }
     s.visits += 1; return 0;
 }
-fn finish<C,Poll>(b: gs_memory::Broker&, e: External, s: State&, meter: gs_work::Meter&, context: C&) -> i32 {
+fn finish<C,Poll>(b: gs_memory::Broker&, e: gs_query_sort::Workspace, s: State&, meter: gs_work::Meter&, context: C&) -> i32 {
     if !s.external {
         for id in s.pages as i64 {
             if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
@@ -83,17 +77,7 @@ fn finish<C,Poll>(b: gs_memory::Broker&, e: External, s: State&, meter: gs_work:
     return 0;
 }
 // Failure never hides a live cleanup handle. Retry close with the same State.
-fn close(b: gs_memory::Broker&, e: External, s: State&) -> i32 {
-    var meter = gs_work::unlimited(); var context = gs_work::Pure {};
-    let masked = e.io.mask_cancellation; e.io.mask_cancellation = true;
-    defer e.io.mask_cancellation = masked;
-    if s.sorted.runtime != 0 {
-        s.diagnostic = gs_query_sort::close(b,e.slab,e.tracker,e.run,e.quota,e.rows,e.sorter,s.sorted,meter,context,e.io,gs_work::uninterrupted);
-        if s.diagnostic.status != 0 { return s.diagnostic.status; }
-    }
-    if s.input.runtime != 0 {
-        s.diagnostic = gs_query_rows::close(b,e.slab,e.tracker,e.run,e.quota,e.rows,s.input,meter,context,e.io,gs_work::uninterrupted);
-        if s.diagnostic.status != 0 { return s.diagnostic.status; }
-    }
-    return 0;
+fn close(b: gs_memory::Broker&, e: gs_query_sort::Workspace, s: State&) -> i32 {
+    s.diagnostic = gs_query_sort::close_pair(b,e,s.input,s.sorted);
+    return if s.diagnostic.status != 0 { s.diagnostic.status } else { s.diagnostic.secondary };
 }

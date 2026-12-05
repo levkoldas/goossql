@@ -12,9 +12,11 @@ current public function declarations before accepting the shared artifact.
 
 ## ABI, initialization and handles
 
-`gs_version_info(uint32_t *, uint32_t *)` is the only pre-initialization inspection call. It reports exact ABI/format revisions, not a compatibility range. `GS_ABI_REVISION` is currently 1. For every extensible record, zero-initialize it, set `struct_size=sizeof(record_type)` and `abi_revision=GS_ABI_REVISION`, then call its default initializer where provided. Nested option records also require valid headers; the top-level default routines initialize them. Unknown sizes/revisions/flags and nonzero reserved members are rejected. Fixed `gs_type`, `gs_value`, field and batch descriptors are not extensible records.
+Call `gs_version_info(&abi, 0, NULL)` before initialization to discover the exact ABI. For full details, pass `sizeof(gs_version_details)` and a record initialized with the discovered revision. The record includes exact API/ABI and format/SQL/catalog/key/checksum/schema-expression/statistics revisions, registry SHA-256 and length, Goose compiler revision, SDK build-input SHA-256, and native adapter qualification. Compiler revision bytes are borrowed for the loaded library's lifetime. The build-input hash is not the final archive hash; `build/public/build-metadata.json` records the build and artifact identity separately. This function is stateless and callable on any thread.
 
-Initialize with `gs_runtime_options_default` and `gs_init`. Initialization is once per loaded library: successful shutdown does not permit reinitialization. All API calls require the initializing thread except `gs_cancel_request` and Arrow release callbacks. User/trace/provider callback reentry into the same runtime is rejected; a mutex around calls from different threads does not transfer ownership.
+`GS_ABI_REVISION` is currently 2. For every extensible record, zero-initialize it, set `struct_size=sizeof(record_type)` and `abi_revision=GS_ABI_REVISION`, then call its default initializer where provided. Nested option records also require valid headers; the top-level default routines initialize them. Unknown sizes/revisions/flags and nonzero reserved members are rejected. Fixed `gs_type`, `gs_value`, field and batch descriptors are not extensible records.
+
+Initialize with `gs_runtime_options_default` and `gs_init`. Initialization is once per loaded library: successful shutdown does not permit reinitialization. All other API calls require the initializing thread except `gs_cancel_request` and Arrow release callbacks. User/trace/provider callback reentry into the same runtime is rejected; a mutex around calls from different threads does not transfer ownership.
 
 Connections, statements, backup jobs, scalar registrations and table-function registrations are distinct **by-value numeric types**. Each has two reserved `uint64_t` words, `runtime_id` and `object_id`; all-zero is null. They are not object pointers or packed pool indices. Public object IDs are monotonically issued, while private pool generations independently prevent stale-slot reuse. Do not construct nonzero handles, cast one kind into another, serialize them, or infer an address from an ID. Stale/wrong-kind/wrong-runtime handles produce `GS_MISUSE`.
 
@@ -48,6 +50,12 @@ Exports copy into native storage and survive statement reset/finalize, provider 
 
 Release callbacks may run on foreign native threads and never enter Goose. Join/quiesce consumers before unloading the library. Shutdown remains BUSY while any export node, including detached children, remains live. `gs_export_memory_stats` and `gs_set_export_limit` account retained export capacity separately from query workspace and against the runtime cap.
 
+`byte_budget` limits the Arrow payload, independently of the SQL row ceiling
+and the connection's query workspace. If query workspace cannot be reserved,
+`gs_error_info` reports `GS_SUBCODE_LIMIT_QUERY_MEMORY` with the required and
+available bytes. A failing batch publishes neither schema nor array and does
+not invalidate earlier exported batches or undo a completed `RETURNING` write.
+
 Mappings are BOOLEAN→`b`, BIGINT→`l`, DOUBLE→`g`, DECIMAL→`d:p,s` (sign-extended Decimal128), TEXT→`u`, BLOB→`z`, DATE→`tdD` (days since Unix epoch), TIMESTAMP→`tsu:UTC`, with a `+s` record batch. SQL DATE's native integer ordinal uses 0001-01-01 instead; never reinterpret it directly as Arrow date32. Export uses validity bitmaps and checked 32-bit variable offsets, not persisted row layout.
 
 ## Callbacks and capabilities
@@ -62,11 +70,26 @@ Providers must establish a stable snapshot at successful begin, honor both row a
 
 `gs_open_options` combines `gs_limits`, execution defaults, private-memory/cache/catalog sizing, temporary bytes and descriptor limits. `gs_get_limits`/`gs_set_limits` inspect/change connection grants; lowering a limit is not permission to discard live allocations. `gs_prepare_with_options` supplies per-statement limits for compilation/execution bytes, work, polls, I/O calls, deadlines, SQL/parser/binder size/nesting, rows/values, recursion, provider batches and callback result/error bytes. Use default initializers rather than treating zeroed options as unlimited. `deadline_ns` is a native monotonic-clock deadline, not wall-clock time.
 
+When checked row bytes exceed `row_bytes`, `gs_error_info` reports
+`GS_LIMIT` / `GS_SUBCODE_LIMIT_ROW_BYTES` with the required and allowed
+byte counts. This can happen while reading a stored row, producing a
+projection, or collecting `RETURNING` results before the write completes.
+
+The default execution nesting limit is 128 active frames. This is independent of the 64-input limit per SQL query block; a left-deep join uses one frame per input before SELECT operators.
+Exceeding this limit, the recursive CTE row limit (anchor and recursive rows
+combined), or the recursive iteration limit returns
+`GS_LIMIT` / `GS_SUBCODE_LIMIT_RECURSION`. Iterations count recursive-term
+invocations, including the one that discovers an empty frontier, but not the
+anchor. Refused recursive CTEs emit no partial results.
+
 `gs_memory_stats` reports live, retained, pending and grants for domains 0–5: clean pages, dirty pages, query, metadata, private database and exports. Retained capacity can outlive logical rows. Temporary spills require an explicitly configured host directory through `gs_set_temporary_directory`; quotas and descriptor limits remain separate. See [resource operations](operations.md#resources-and-temporary-storage).
 
 Create a token with `gs_cancel_token_create`, capture `gs_cancel_generation`, and supply it in execution options. Only `gs_cancel_request(token, expected_generation)` is cross-thread callable. Before owner-thread reset/destroy, join or quiesce **every** requester; stale generation requests cannot cancel new work. Reset advances a nonwrapping generation. Destroy is BUSY while statements, connection defaults or administration retain the token. Cancellation during commit/publication cannot be interpreted as proof of rollback.
 
-`gs_statement_counters` returns a versioned record with an epoch, work/row/index/cache/spill/memory counters, four phase timings (prepare, execution, sync, cleanup) and active flags. Read it before finalization; active timings are not fabricated completed intervals. `gs_build_info` exposes exact current format/SQL/catalog/key/checksum/schema-expression/statistics revisions and registry size/SHA-256; `build/public/build-metadata.json` records the compiler and link identity.
+`gs_statement_counters` returns a versioned record with an epoch, work/row/index/cache/spill/memory counters, four phase timings (prepare, execution, sync, cleanup) and active flags. Read it before finalization; active timings are not fabricated completed intervals.
+The fixed-size snapshot is available after work exhaustion or cancellation and does not debit the statement's budget.
+`rows_scanned` includes table-row reads, in-range entries consumed by a
+covering index scan, and provider rows. It excludes output-buffer retries.
 
 `native_read_bytes` and `native_write_bytes` count completed native transfers, including known prefixes before a later failure; they are not device-sector traffic. `sync_operations` counts actual file/directory synchronization attempts, including failed attempts. `journal_bytes_written` is the journal subset, not main-file or temporary-spool traffic.
 
@@ -79,6 +102,23 @@ Create a token with `gs_cancel_token_create`, capture `gs_cancel_generation`, an
 Read `gs_error_info` for a statement, `gs_connection_error_info` for connection operations, and `gs_runtime_error_info` for runtime/boundary failures. Each has an exact-size message-copy counterpart. Read diagnostics before another operation overwrites them. Primary category/subcode and phase are separate from cleanup, rollback, restore, thaw and native/platform failures; preserve secondary failures rather than replacing the primary error.
 
 The current categories are `GS_SYNTAX`, `GS_UNSUPPORTED`, `GS_NAME`, `GS_TYPE`, `GS_RANGE`, `GS_CONSTRAINT`, `GS_BUSY`, `GS_READ_ONLY`, `GS_SCHEMA_CHANGED`, `GS_CANCELLED`, `GS_LIMIT`, `GS_IO`, `GS_CORRUPT`, `GS_FORMAT_UNSUPPORTED`, `GS_RECOVERY_REQUIRED`, `GS_MISUSE`, and `GS_COMMIT_UNKNOWN` (1001–1017 in that order). Subcodes qualify their category, not a shared global numbering scheme. Error spans are source byte offsets; object/constraint/row IDs and required/available bytes provide structured context.
+
+For an explicit non-`DEFAULT` assignment to a generated column, preparation
+reports `GS_CONSTRAINT` / `GS_SUBCODE_CONSTRAINT_GENERATED_COLUMN` without
+performing the write. Index construction and mutation report `GS_LIMIT` /
+`GS_SUBCODE_LIMIT_INDEX_KEY` for a key exceeding 1024 encoded bytes, or
+`GS_SUBCODE_LIMIT_INDEX_CELL` for a complete index entry exceeding 2000
+bytes (including its envelope and INCLUDE payload).
+Malformed SQL UTF-8 reports `GS_SYNTAX` /
+`GS_SUBCODE_SYNTAX_INVALID_UTF8`. Binding malformed TEXT reports `GS_TYPE` /
+`GS_SUBCODE_TYPE_INVALID_UTF8` without replacing a previous binding.
+Explicit BLOB-to-TEXT casts use the same UTF-8 subcode at execution. Invalid
+UTF-8 found while reading stored TEXT (including index keys and INCLUDE values)
+reports `GS_CORRUPT` / `GS_SUBCODE_CORRUPT_INVALID_UTF8`.
+JSON extraction distinguishes malformed documents
+(`GS_SUBCODE_TYPE_INVALID_JSON`), malformed pointers
+(`GS_SUBCODE_TYPE_INVALID_JSON_POINTER`), and incompatible JSON kinds
+(`GS_SUBCODE_TYPE_JSON_KIND`), all under `GS_TYPE`.
 
 Never infer transaction state solely from category. `effect` is `GS_EFFECT_UNCHANGED` (0), `STATEMENT_ROLLED_BACK` (1), `TRANSACTION_ROLLED_BACK` (2), `TRANSACTION_OPEN` (3), `COMMITTED` (4), `RETIRED` (5), or `UNKNOWN` (6), all with the `GS_EFFECT_` prefix. Inspect `gs_transaction_state` too: AUTOCOMMIT, TRANSACTION, COMMITTING, CLEANUP_PENDING, RETIRED and ROLLBACK_ONLY are distinct states.
 
@@ -95,6 +135,30 @@ Real public-only entrypoints:
 - [`tests/abi/public_consumer.c`](../tests/abi/public_consumer.c): initialization, typed binding, exact-size copies, ROW/DONE/reset and stale-handle checks; `make check-public` also exercises callback/batch, cancellation, administration, many and trace consumers, static/shared.
 - [`examples/inventory/inventory.c`](../examples/inventory/inventory.c): `inventory memory`, plus qualified-native `create`, UUID-aware `place`, `reconcile`, and integrated `native` workflow.
 - [`examples/inventory/report.c`](../examples/inventory/report.c): standalone `inventory-report`; set `INVENTORY_DATABASE` to an existing database.
-- [`examples/inventory/report.goose`](../examples/inventory/report.goose): `inventory-goose-report`, an independent Goose program calling its own `inventory_public_report` C adapter against this same SDK. Build with `make examples`; its Makefile demonstrates `--standalone`, C adapter compilation and public-library linkage without private headers.
+- [`examples/inventory/report.goose`](../examples/inventory/report.goose): `inventory-goose-report`, an independent Goose application consuming the source package. Build with `make examples`; use `--memory` to report on a private demonstration database, or `INVENTORY_DATABASE` to report on an existing file.
 
-The source package's `import goossql from "../../src"` pattern appears in engine fixtures, but its internal modules and `gs_c_api` compiler ABI are not a second stable application SDK. The shipped independent Goose consuming example deliberately uses the public C boundary rather than promising an unimplemented high-level Goose facade.
+## Goose source package
+
+Use `import goossql from "<path-to-src>"` followed by `import goossql.api` in the application's root source file. Keep `platform/` and `include/` alongside `src/`; the Goose build compiles the package's native sidecar and does not link `libgoossql`. The `api` module provides runtime, connection and prepared-statement operations. Other modules and the compiler ABI are not application entrypoints.
+
+Call `goossql::init` before opening a connection and `goossql::shutdown` after closing all handles. Use `open_memory` or `open_at(directory, name, options)`. Connection and statement tokens are distinct types with reserved fields. Close/finalize update the passed handle; retain any handle left live after a cleanup error.
+
+Prepare exactly one statement. Parameter indexes start at 1 and column indexes at 0; `bind` also accepts a case-sensitive parameter name. `step` returns `ROW`, `DONE`, or an error status. `reset` keeps bindings; `clear_bindings` removes them. `execute` accepts statements without result columns. The connection or statement can supply structured diagnostics through `error_info`.
+
+`query(connection, sql, values)` copies typed input bindings and returns the first `ROW` or `DONE` with an owned statement; consume subsequent rows with `step` and always `finalize`. A prepare/bind/step error attempts to finalize and preserves a still-live token if cleanup fails.
+
+`execute_many(statement, sets, mode)` takes positional `ParameterSet` values. The default `ATOMIC` mode rolls back the whole batch on failure, or just its scope if the caller already has a transaction. `EACH_AUTOCOMMIT` commits each successful input independently and is rejected inside a transaction. `failed_index` is zero-based; `completed` counts input executions even if the batch is rolled back. Use `error_info` to check the transaction effect, and reset a failed statement before reuse.
+
+`parameter`, `column_metadata` and `column` copy into caller-owned buffers. Pass a zero-length buffer to obtain the byte length, then an exact-size buffer to copy. `column(statement, index)` also returns the type, scalar or payload size without a buffer. A wrong nonempty buffer size returns `MISUSE` without truncation. Copied bytes remain valid after the cursor advances or the statement closes.
+
+After initialization, use `capabilities` to inspect the native adapter, `get_limits` and `set_limits` to read or change connection quotas, and `transaction_state` to distinguish autocommit, a live transaction, rollback-only, cleanup-pending, or retired state. `statement_counters` returns a snapshot; `reset` starts a new counter epoch.
+
+`create_at` opens a newly published database only on a qualified durable adapter. `ConnectionResult.diagnostic` is available even when a failed create or open returned no connection. Retry retained publication cleanup with `retry_cleanup` before closing the retained owner.
+
+`integrity_check` supports QUICK and FULL on an open connection. `backup_begin` and `restore_begin` return a `BackupJob`; use `backup_progress`, bounded `backup_step`, and `backup_finish` to publish, or `backup_cancel` to dispose of an unfinished job. One-shot `backup`, `restore`, and `compact_to` use the same engine. The restore methods can take a typed manifest. Retain any job returned after an error and use `retry_job_cleanup` when cleanup is pending; do not restart publication blindly.
+
+`register_scalar` and `register_table_function` take a `NativeHostDefinition` from a C sidecar using `goossql_host.h`. The engine copies the definition metadata. Keep callback code and its context alive until `unregister` succeeds. Registration returns distinct scalar and provider tokens; an active cursor prevents unregistering its provider.
+
+`step_batch` writes an owned `ArrowBatch` in the Arrow C Data Interface layout. Use either row or batch iteration on a statement until reset. Release both Arrow records with `release_arrow` or their C callbacks, including after the originating statement or connection closes; do not copy a live owner. Foreign C releases do not enter Goose. Shutdown remains BUSY while a live Arrow node exists.
+
+Create a `CancelToken` on the owner thread, attach it to operation options with `use_cancel_token`, then request cancellation for its current generation. Reset returns a new generation; old requests cannot cancel it. Destroy the token after all referencing statements, connections and jobs are released. `memory_stats` reports engine-accounted usage, not process RSS. Use `set_temporary_directory` for an explicit host-authorized spill path; an empty path revokes it.

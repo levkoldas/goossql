@@ -106,6 +106,8 @@ fn memory() {
     assert(gs_pager::read(gs_engine_runtime::pager,gs_engine_runtime::broker,retired_db,2,page) == 0);
     assert(gs_pager::write(gs_engine_runtime::pager,gs_engine_runtime::broker,retired_db,2,page) == 0);
     gs_engine_runtime::pager.databases[retired_db].retired = true;
+    let state = gs_engine_connection::transaction_state(retired);
+    assert(state.status == 0 && state.state == gs_engine_connection::STATE_RETIRED);
     gs_engine_runtime::connections.contexts[retired_index].retiring = true;
     assert(gs_engine_connection::close(retired).status == 0 && retired.object_id == 0);
     assert(gs_engine_runtime::pager.databases[retired_db].closed && !gs_engine_runtime::pager.databases[retired_db].active);

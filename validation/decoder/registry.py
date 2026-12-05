@@ -98,6 +98,9 @@ def check_assignments(records: dict[str, str]) -> None:
         raise ValueError("catalog revision mismatch")
     if constants("page")["SYSTEM_OWNER"] != 1:
         raise ValueError("system owner must remain 1")
+    exhausted = re.search(r"(?:^|;)next-id=(\d+):exhausted-never-issued(?:;|$)", records["ids.object"])
+    if exhausted is None or constants("page")["OBJECT_ID_EXHAUSTED"] != int(exhausted[1]):
+        raise ValueError("exhausted ObjectId mismatch")
 
 
 def main() -> None:

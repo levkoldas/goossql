@@ -29,7 +29,8 @@ fn compile_cases(view: const gs_catalog::View&, broker: gs_memory::Broker&, owne
             var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
             let parsed = gs_parser::parse_metered(statements[test],ast,gs_parser::ParseLimits {},meter,pure,gs_work::uninterrupted); assert(parsed.status == 0);
             var prepared = gs_mutation_compile::collect_metered(statements[test],ast,parsed.statement,view,gs_relational::Span {},storage,plan,broker,lease,false,meter,pure,gs_work::uninterrupted);
-            if test >= 4 { assert(prepared.diagnostic.status == (if test == 4 { gs_binder::TYPE } else { gs_parser::UNSUPPORTED })); }
+            if test == 4 { assert(prepared.diagnostic.status == gs_catalog::CONSTRAINT && prepared.diagnostic.subcode == gs_error::GENERATED_COLUMN); }
+            else if test == 5 { assert(prepared.diagnostic.status == gs_parser::UNSUPPORTED); }
             else {
                 assert(prepared.diagnostic.status == 0 && prepared.table == 16);
                 let lowered = gs_mutation_compile::lower_metered(statements[test],view,hosts,inputs,assignments,requests,prepared,workspace,ast,scalar,plan,
@@ -55,7 +56,7 @@ fn compile_cases(view: const gs_catalog::View&, broker: gs_memory::Broker&, owne
 fn trigger_body(parent_new: const gs_value::Value[:], table: const gs_table_schema::Descriptor&, schema: const gs_mutation_schema::Prepared&,
     pager: gs_pager::Store&, broker: gs_memory::Broker&, owner: gs_memory::Handle, session: gs_catalog::Session&, cache: gs_catalog::Cache&,
     programs: gs_schema_program::Pool&, scratch: gs_mutation_apply::Scratch,
-    json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&,
+    json: gs_json::Budget?, clock: const gs_builtin::StatementClock&,
     versions: gs_mutation_apply::Versions&, journal: gs_mutation_constraints::Journal, meter: gs_work::Meter&, pure: gs_work::Pure&) -> gs_mutation_apply::Result {
     var lease = gs_host::Lease {}; assert(gs_host::admit(broker,owner,gs_memory::METADATA,8388608,lease).status == 0);
     var result = gs_mutation_apply::Result {};
@@ -127,12 +128,12 @@ fn physical(pager: gs_pager::Store&, broker: gs_memory::Broker&, owner: gs_memor
             indexes: indexes, constraints: constraints, triggers: triggers[..0] } };
         assert(gs_mutation_schema::prepare_metered(schema,descriptor,prepared,transition_bindings,programs,accounting,broker,lease,meter,pure,gs_work::uninterrupted).status == 0);
         var defined: bool[128] = [false;128]; var arena: u8[8192] = [0;8192]; var row_bytes: u8[8192] = [0;8192];
-        var cell: u8[2048] = [0;2048]; var index_cell: u8[2048] = [0;2048]; var catalog_scratch: u8[32768] = [0;32768];
-        let scratch = gs_mutation_apply::Scratch { defined: defined, arena: arena, row_bytes: row_bytes, cell: cell, index_cell: index_cell, catalog: catalog_scratch };
+        var cell: u8[2048] = [0;2048]; var index_cell: u8[2048] = [0;2048];
+        let scratch = gs_mutation_apply::Scratch { defined: defined, arena: arena, row_bytes: row_bytes, cell: cell, index_cell: index_cell };
         var registers: gs_value::Value[128] = [gs_value::Value {};128]; var stored: gs_value::Value[7] = [gs_value::Value {};7];
         var included: gs_value::Value[32] = [gs_value::Value {};32]; var terms: gs_key::Term[32] = [gs_key::Term { value: gs_value::Value {} };32];
         var row: gs_value::Value[7] = [gs_value::Value {};7]; var old: gs_value::Value[7] = [gs_value::Value {};7];
-        var new: gs_value::Value[7] = [gs_value::Value {};7]; var json = gs_json::JsonWorkspace {}; let clock = gs_builtin::StatementClock {};
+        var new: gs_value::Value[7] = [gs_value::Value {};7]; let json: gs_json::Budget? = null; let clock = gs_builtin::StatementClock {};
         var version_entries: gs_mutation_apply::Version[32] = [gs_mutation_apply::Version {};32]; var versions = gs_mutation_apply::Versions { entries: version_entries };
         var decoded: u8[32768] = [0;32768]; var io = gs_native::IOBudget {};
         let journal_opened = gs_query_rows::open(broker,rows,owner,4106,1,65536,8192); assert(journal_opened.status == 0);

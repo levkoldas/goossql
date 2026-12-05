@@ -3,6 +3,7 @@
 #include "host.h"
 #include "public_records.h"
 #include "goossql_generated.h"
+#include "goossql_sdk_version.h"
 
 #include <limits.h>
 #include <stddef.h>
@@ -132,10 +133,22 @@ static gs_c_api_OpenConfig_g8 configuration(const gs_open_options *p)
     configure_execution(&c, &p->execution);
     return c;
 }
-int32_t gs_version_info(uint32_t *abi, uint32_t *format)
+int32_t gs_version_info(uint32_t *abi, uint64_t details_bytes, gs_version_details *details)
 {
-    if (abi == NULL || format == NULL) return GS_MISUSE;
-    *abi = GS_ABI_REVISION; *format = 1; return GS_OK;
+    if (abi == NULL || (details_bytes != 0 && details_bytes != sizeof *details)) return GS_MISUSE;
+    if (details_bytes == 0) {
+        if (details != NULL) return GS_MISUSE;
+    } else {
+        if (!record(details, sizeof *details, 0)) return GS_MISUSE;
+        gs_native_capabilities native;
+        gs_native_build_capabilities(&native);
+        *details = gs_sdk_version;
+        details->platform = native.platform;
+        details->qualified_durable = native.qualified_durable;
+        details->qualified_primitives = native.qualified_primitives;
+    }
+    *abi = GS_ABI_REVISION;
+    return GS_OK;
 }
 int32_t gs_runtime_options_default(gs_runtime_options *out)
 {
@@ -153,7 +166,7 @@ int32_t gs_execution_options_default(gs_execution_options *out)
         .sql_bytes = 1048576, .identifier_bytes = 128, .parse_tokens = 262144, .parse_nodes = 262144,
         .parse_edges = 262144, .parse_nesting = 256, .compilation_work = 16777216,
         .bind_nodes = 262144, .bind_instructions = 1048576, .constant_bytes = 16777216, .bind_nesting = 256,
-        .row_bytes = 33554432, .expression_bytes = 65536, .execution_nesting = 64, .recursive_rows = 1000000,
+        .row_bytes = 33554432, .expression_bytes = 65536, .execution_nesting = 128, .recursive_rows = 1000000,
         .recursive_iterations = 1000, .merge_fan_in = 16, .provider_batch_rows = 1024,
         .provider_batch_bytes = 262144, .provider_error_bytes = 65536, .scalar_arguments = 1024,
         .max_result_bytes = 1048576, .max_error_bytes = 65536 };
@@ -656,14 +669,6 @@ int32_t gs_statement_counters(gs_statement statement, gs_statement_counters_info
         for (unsigned i = 0; i < 4; ++i) { out->timings_ns[i] = p.timings_ns_g.e[i]; out->active[i] = p.active_g.e[i]; }
     }
     return leave(status);
-}
-int32_t gs_build_info(gs_build_metadata *out)
-{
-    int32_t status = enter(); if (status != GS_OK) return status;
-    if (!record(out, sizeof *out, 0) || out->reserved32 != 0) return leave(fail(GS_SUBCODE_ABI_MISMATCH));
-    return leave(goose_sql_build_info(&out->format_revision, &out->sql_revision, &out->catalog_revision,
-        &out->key_revision, &out->checksum_revision, &out->schema_expression_revision, &out->statistics_revision,
-        &out->registry_bytes, slice(out->registry_sha256, sizeof out->registry_sha256)));
 }
 int32_t gs_set_temporary_directory(gs_connection connection, const uint8_t *path, uint64_t length)
 {

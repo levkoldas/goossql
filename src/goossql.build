@@ -4,6 +4,13 @@ c_sources = ["../platform/native.c", "../platform/ffi.c", "../platform/host.c", 
 c_sources_linux = ["../platform/linux/io.c"];
 c_sources_macos = ["../platform/macos/io.c"];
 c_sources_windows = ["../platform/windows/io.c"];
+c_dependencies = [
+    "../include/goossql.h", "../include/goossql_types.h", "../include/goossql_host.h",
+    "../include/goossql_arrow.h", "../platform/native.h", "../platform/internal.h",
+    "../platform/ffi.h", "../platform/host.h", "../platform/arrow.h", "../platform/public_records.h"
+];
+c_dependencies_linux = ["../platform/posix_io.h"];
+c_dependencies_macos = ["../platform/posix_io.h"];
 c_flags_cc = ["-std=c11", "-fno-fast-math", "-ffp-contract=off"];
 c_libs_linux = ["pthread"];
 c_libs_macos = ["pthread"];

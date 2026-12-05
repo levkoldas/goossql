@@ -246,7 +246,7 @@ fn regenerate_metered<C,Poll>(schema: const gs_catalog::View&, hosts: gs_query_c
     let available = if rebound.charged <= scratch_lease.capacity { scratch_lease.capacity - rebound.charged } else { 0 };
     if path_limits.metadata_bytes > available { path_limits.metadata_bytes = available; }
     let parsed = gs_parser::parse_metered(output.sql,paths_ast,path_limits,meter,context,Poll);
-    if parsed.status != 0 { clear(output); return gs_binder::Diagnostic { status: parsed.status, start: parsed.start, end: parsed.end }; }
+    if parsed.status != 0 { clear(output); return gs_binder::Diagnostic { status: parsed.status, start: parsed.start, end: parsed.end, subcode: parsed.subcode }; }
     number(writer,0,4,meter,context,Poll); var path: u32[256] = [0;256]; var count: i64 = 0;
     manifest(writer,paths_ast,rebound.references,scalar.bound,paths_ast.statement,path,0,count,meter,context,Poll);
     if writer.diagnostic.status != 0 { clear(output); return writer.diagnostic; }

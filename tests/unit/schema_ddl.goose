@@ -1,6 +1,7 @@
 import goossql from "../../src";
 import goossql.schema_ddl;
 import goossql.schema_migrate;
+import goossql.query_sort;
 
 var broker = gs_memory::Broker {};
 var accounting = gs_schema_program::Accounting {};
@@ -9,7 +10,7 @@ fn parse(sql: const u8[:], ast: gs_parser::Ast&, meter: gs_work::Meter&, context
     let parsed = gs_parser::parse_metered(sql,ast,gs_parser::ParseLimits {},meter,context,gs_work::uninterrupted); assert(parsed.status == 0);
 }
 fn compile(sql: const u8[:], schema: gs_catalog::View, next: u64, pager: gs_pager::Store&, broker: gs_memory::Broker&, db: i64,
-    scratch: gs_schema_ddl::Scratch, ast: gs_parser::Ast&, json: gs_json::JsonWorkspace&, lease: gs_host::Lease, meter: gs_work::Meter&, context: gs_work::Pure&) -> gs_schema_ddl::Result {
+    scratch: gs_schema_ddl::Scratch, ast: gs_parser::Ast&, json: gs_json::Budget?, lease: gs_host::Lease, meter: gs_work::Meter&, context: gs_work::Pure&) -> gs_schema_ddl::Result {
     let before = gs_pager::state(pager,broker,db); assert(before.status == 0 && before.state.next_object_id == next);
     let page_count = pager.databases[db].page_count; let free_pages = pager.databases[db].free_pages;
     let session = gs_catalog::Session { db: db, initialized: true, schema_epoch: 1,
@@ -48,7 +49,7 @@ fn interrupted(context: gs_work::Pure&) -> i32 { return gs_work::CANCELLED; }
 // return. The caller receives only the independently owned semantic blueprint.
 fn detached(sql: const u8[:], schema: gs_catalog::View, session: const gs_catalog::Session&, blueprint: gs_schema_ddl::Blueprint&,
     broker: gs_memory::Broker&, lease: gs_host::Lease, meter: gs_work::Meter&, context: gs_work::Pure&, cancel: bool = false) -> gs_schema_ddl::Result {
-    var ast = gs_parser::Ast {}; var json = gs_json::JsonWorkspace {}; parse(sql,ast,meter,context);
+    var ast = gs_parser::Ast {}; let json: gs_json::Budget? = null; parse(sql,ast,meter,context);
     var pool: u8[131072] = [0;131072]; var records: u8[131072] = [0;131072]; var offsets: i64[65] = [0;65];
     var columns: gs_schema_ddl::Column[16] = [gs_schema_ddl::Column {};16]; var constraints: gs_schema_ddl::Constraint[16] = [gs_schema_ddl::Constraint {};16];
     var indexes: gs_schema_ddl::Index[16] = [gs_schema_ddl::Index {};16]; var dependencies: gs_schema_ddl::Dependency[64] = [gs_schema_ddl::Dependency {};64];
@@ -71,7 +72,7 @@ fn integer(value: i64) -> gs_value::Value { return gs_value::Value { is_null: fa
 // Release retires VM handles; it does not erase references in caller arrays.
 fn backfill(schema: gs_catalog::View, tree: gs_btree::Tree, index_id: u64, rewrite: bool,
     records: u8[:], offsets: const i64[:], record_count: i64, expected_entries: i64,
-    pager: gs_pager::Store&, owner: gs_memory::Handle, migration: gs_schema_migrate::Scratch&, json: gs_json::JsonWorkspace&,
+    pager: gs_pager::Store&, owner: gs_memory::Handle, migration: gs_schema_migrate::Scratch&, json: gs_json::Budget?,
     descriptor_lease: gs_host::Lease, mutation_lease: gs_host::Lease, migrate_lease: gs_host::Lease,
     meter: gs_work::Meter&, context: gs_work::Pure&) -> gs_btree::Tree, gs_btree::Tree {
     var table_bindings: gs_schema_compile::Binding[5] = [gs_schema_compile::Binding {};5]; var defaults: gs_value::Value[5] = [gs_value::Value {};5];
@@ -103,17 +104,64 @@ fn backfill(schema: gs_catalog::View, tree: gs_btree::Tree, index_id: u64, rewri
     assert(position >= 0); let index = prepared.storage.indexes[position];
     let bytes = gs_catalog::lookup_id(schema,index_id); let record = gs_catalog::decode(bytes);
     let initial = gs_btree::Tree { db: tree.db, root: gs_page::read_u64(gs_catalog::data(bytes,record,111),0), owner: index_id, kind: gs_page::TREE_INDEX };
-    let built = gs_schema_migrate::index_metered(descriptor,prepared,index,initial,true,pager,broker,programs,migration,json,clock,migrate_lease,meter,context,gs_work::uninterrupted);
-    assert(built.status == 0 && built.rows == 4 && built.entries == expected_entries && built.root >= 3);
-    if built.replaced { assert(gs_schema_migrate::retire_metered(pager,broker,initial,migration.cell,meter,context,gs_work::uninterrupted) == 0); }
-    var published = initial; published.root = built.root;
-    assert(gs_schema_migrate::index_metered(descriptor,prepared,index,published,false,pager,broker,programs,migration,json,clock,migrate_lease,meter,context,gs_work::uninterrupted).status == 0);
+    var published = initial; var temporary_accounting = gs_temporary::RunAccounting {};
+    {
+        var slab = gs_slab::Pool {}; assert(gs_slab::init(slab,broker,9813) == 0);
+        var temporary_pool = gs_temporary::RunPool {}; assert(gs_temporary::init_pool(temporary_pool,temporary_accounting,broker,owner,9814) == 0);
+        let allocated = gs_temporary::allocate_run(temporary_pool,temporary_accounting,broker,owner); assert(allocated.status == 0);
+        var spill = gs_schema_migrate::IndexSpill { run: allocated.handle };
+        var tracker = gs_native_budget::Tracker {}; var quota = gs_temporary::Quota {}; assert(gs_temporary::init_quota(broker,owner,quota,9815,0) == 0);
+        var rows = gs_query_rows::Pool {}; var sorter = gs_query_sort::Cursor {}; var io = gs_native::IOBudget {};
+        let external = gs_query_sort::Workspace { slab: slab, tracker: tracker, run: temporary_pool.runs[spill.run.index],
+            quota: quota, rows: rows, sorter: sorter, io: io, owner: owner, runtime: 9816, invocation: 1 };
+        let built = gs_schema_migrate::index_metered(descriptor,prepared,index,initial,true,pager,broker,programs,migration,json,clock,migrate_lease,external,spill,meter,context,gs_work::uninterrupted);
+        assert(built.status == 0 && built.rows == 4 && built.entries == expected_entries && built.root >= 3);
+        assert(spill.input.runtime == 0 && spill.sorted.runtime == 0);
+        if built.replaced { assert(gs_schema_migrate::retire_metered(pager,broker,initial,migration.cell,meter,context,gs_work::uninterrupted) == 0); }
+        published.root = built.root;
+        fn verify() -> i32 {
+            let checked = gs_schema_migrate::index_metered(descriptor,prepared,index,published,false,pager,broker,programs,migration,json,clock,migrate_lease,external,spill,meter,context,gs_work::uninterrupted);
+            assert(spill.input.runtime == 0 && spill.sorted.runtime == 0);
+            return checked.status;
+        }
+        assert(verify() == 0);
+        if index.includes != 0 {
+            var saved: u8[2048] = [0;2048];
+            let tail = gs_btree::edge(pager,broker,published,true); assert(tail.status == 0);
+            let found = gs_btree::current(pager,broker,published,tail.cursor,saved); assert(found.status == 0);
+            let complete = saved[..found.length];
+            let row_id = gs_page::read_u64(complete,4);
+            assert(row_id == gs_catalog::MAX_ROW_ID - 1);
+            let removed, after_remove = gs_btree::erase(pager,broker,published,complete);
+            assert(removed == 0 && after_remove == published.root);
+            assert(verify() == gs_catalog::CORRUPT);
+            complete[complete.len - 1] ^= 1;
+            let changed, after_change = gs_btree::insert(pager,broker,published,complete);
+            assert(changed == 0 && after_change == published.root);
+            assert(verify() == gs_catalog::CORRUPT);
+            let removed_bad, after_bad = gs_btree::erase(pager,broker,published,complete);
+            assert(removed_bad == 0 && after_bad == published.root);
+            complete[complete.len - 1] ^= 1;
+            let restored, after_restore = gs_btree::insert(pager,broker,published,complete);
+            assert(restored == 0 && after_restore == published.root);
+            gs_page::write_u64(complete,4,row_id + 1);
+            let extra, after_extra = gs_btree::insert(pager,broker,published,complete);
+            assert(extra == 0 && after_extra == published.root);
+            assert(verify() == gs_catalog::CORRUPT);
+            let removed_extra, after_cleanup = gs_btree::erase(pager,broker,published,complete);
+            assert(removed_extra == 0 && after_cleanup == published.root);
+            assert(verify() == 0);
+        }
+        assert(gs_temporary::release_run(temporary_pool,broker,spill.run) == 0);
+        assert(gs_temporary::close_quota(broker,owner,quota) == 0 && gs_temporary::retire_pool(temporary_pool,temporary_accounting,broker) == 0);
+    }
     for i in record_count {
         let wire = records[offsets[i]..offsets[i + 1]];
-        if gs_page::read_u64(wire,8) == index.object { assert(gs_schema_ddl::set_root_metered(wire,built.root,meter,context,gs_work::uninterrupted) == 0); }
+        if gs_page::read_u64(wire,8) == index.object { assert(gs_schema_ddl::set_root_metered(wire,published.root,meter,context,gs_work::uninterrupted) == 0); }
     }
     let rebuilt_table = descriptor.tree;
     assert(gs_mutation_schema::release(prepared,programs,broker) == 0 && gs_table_schema::release(descriptor,programs,broker) == 0);
+    assert(gs_temporary::finish_pool_after_scope(temporary_accounting,broker) == 0);
     return rebuilt_table,published;
 }
 fn main() {
@@ -145,7 +193,7 @@ fn main() {
         var entries_a: gs_catalog::Entry[64] = [gs_catalog::Entry {};64]; var bytes_a: u8[131072] = [0;131072];
         var entries_b: gs_catalog::Entry[64] = [gs_catalog::Entry {};64]; var bytes_b: u8[131072] = [0;131072];
         var cache_a = gs_catalog::Cache { entries: entries_a, bytes: bytes_a }; var cache_b = gs_catalog::Cache { entries: entries_b, bytes: bytes_b };
-        var json_for_blueprint = gs_json::JsonWorkspace {};
+        let json_for_blueprint: gs_json::Budget? = null;
         let empty = gs_catalog::View { entries: entries_a[..0], bytes: bytes_a[..0] };
         {
             let initial = gs_pager::state(pager,broker,db); assert(initial.status == 0 && !pager.databases[db].statement);
@@ -205,7 +253,7 @@ fn main() {
         }
         assert(gs_pager::begin(pager,broker,db) == 0 && gs_pager::begin_statement(pager,broker,db) == 0);
         let table_sql = "CREATE TABLE t(a BIGINT DEFAULT 2, b BIGINT GENERATED ALWAYS AS(a+1) STORED, c BIGINT GENERATED ALWAYS AS(b*2) VIRTUAL, payload TEXT DEFAULT 'x', spare BIGINT, CONSTRAINT ck CHECK(c>0), CONSTRAINT uq UNIQUE(a))";
-        var ast = gs_parser::Ast {}; var json = gs_json::JsonWorkspace {};
+        var ast = gs_parser::Ast {}; let json: gs_json::Budget? = null;
         parse(table_sql,ast,meter,context);
         let created = compile(table_sql,empty,16,pager,broker,db,scratch,ast,json,compile_lease,meter,context); stage(empty,created,scratch,cache_b,meter,context);
         assert(created.object == 16 && created.records == 4);
@@ -219,18 +267,18 @@ fn main() {
         var canonical_ast = gs_parser::Ast {}; assert(gs_parser::parse(gs_catalog::data(table_bytes,table_record,4),canonical_ast).status == 0);
         var table = gs_btree::Tree { db: db, root: gs_page::read_u64(gs_catalog::data(table_bytes,table_record,100),0), owner: 16 };
         var migration = gs_schema_migrate::Scratch {
-            cell: [0;2048], row_bytes: [0;8192], encoded: [0;8192], entry: [0;2048], arena: [0;32768], defined: [false;2048],
-            cells: [0;32768], offsets: [0;65], order: [0;64], nonnull: [false;64], sorted: [0;32768], sorted_offsets: [0;65] };
+            cell: [0;2048], row_bytes: [0;8192], encoded: [0;8192], entry: [0;2048], arena: [0;32768], defined: [false;2048] };
         let row_bytes = migration.row_bytes[..]; let cell = migration.cell[..]; let entry = migration.entry[..];
         for i in 4 {
             let values = [integer(i + 1),integer(i + 2),gs_value::Value { descriptor: gs_value::Type { tag: gs_value::TEXT, collation: 1 }, is_null: false, bytes: "payload" },gs_value::Value {}];
             let size = gs_value::row_size(values); assert(size.status == 0 && gs_value::encode_row(values,row_bytes[..size.bytes]) == 0);
-            let length, built = gs_btree::row_cell(pager,broker,table,(i + 1) as u64,1,row_bytes[..size.bytes],cell); assert(built == 0);
+            let row_id = if i == 3 { gs_catalog::MAX_ROW_ID - 1 } else { (i + 1) as u64 };
+            let length, built = gs_btree::row_cell(pager,broker,table,row_id,1,row_bytes[..size.bytes],cell); assert(built == 0);
             let status, root = gs_btree::insert(pager,broker,table,cell[..length]); assert(status == 0); table.root = root;
         }
         assert(table.root == gs_page::read_u64(gs_catalog::data(table_bytes,table_record,100),0));
         let candidate_table = records[..offsets[1]]; let candidate_record = gs_catalog::decode(candidate_table);
-        gs_page::write_u64(candidate_table,gs_catalog::field(candidate_record,101).offset,5);
+        gs_page::write_u64(candidate_table,gs_catalog::field(candidate_record,101).offset,gs_catalog::MAX_ROW_ID);
         let initial_schema = gs_catalog::view(cache_b);
         var unique_index: u64 = 0;
         for candidate in initial_schema.entries { if candidate.kind == gs_catalog::INDEX { unique_index = candidate.id; } }

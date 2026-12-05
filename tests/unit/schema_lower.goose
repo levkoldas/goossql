@@ -18,7 +18,7 @@ fn execute(plan: gs_binder::Plan&, inputs: const gs_value::Value[:], constants: 
         registers: gs_value::Value[:], defined: bool[:], arena: u8[:]) -> gs_expression::Result {
     let program, status = gs_binder::materialize(plan,0,constants[..plan.constants.len]); assert(status == 0);
     var execution = gs_expression::Execution { remaining: 10000000 }; let cancellation = gs_expression::Cancellation {};
-    var json = gs_json::JsonWorkspace {}; let clock = gs_builtin::StatementClock { initialized: true };
+    let json: gs_json::Budget? = null; let clock = gs_builtin::StatementClock { initialized: true };
     return gs_expression::execute(program,inputs,constants[..0],registers[..program.register_types.len],defined[..program.register_types.len],arena,execution,cancellation,json,clock);
 }
 fn equal(a: gs_expression::Result, b: gs_expression::Result) {

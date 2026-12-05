@@ -10,7 +10,7 @@ namespace gs_bindings;
 const SLOT_CHARGE: u64 = 1024;
 const MAX_PARAMETERS: i64 = 4096;
 struct Handle { pool: u64 = 0, index: i64 = -1, generation: u64 = 0, owner: gs_memory::Handle = gs_memory::Handle {} }
-struct Result { status: i32 = 0, cleanup_status: i32 = 0, handle: Handle = Handle {} }
+struct Result { status: i32 = 0, cleanup_status: i32 = 0, handle: Handle = Handle {}, subcode: u32 = 0 }
 struct Parameter {
     descriptor: gs_value::Type = gs_value::Type {}, bound: bool = false, is_null: bool = true,
     integer: i64 = 0, real: f64 = 0.0, bytes: gs_vector_pool::Region = gs_vector_pool::Region {}
@@ -134,7 +134,7 @@ fn bind_metered<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, h: Hand
     let parameters = gs_vector_pool::items(p.contexts[i].parameters);
     if parameter < 1 || parameter > parameters.len { return Result { status: gs_memory::MISUSE }; }
     let position = parameter - 1; let assigned = gs_cast::assign_metered(value,parameters[position].descriptor,meter,context,Poll);
-    if assigned.status != 0 { return Result { status: assigned.status }; }
+    if assigned.status != 0 { return Result { status: assigned.status, subcode: assigned.subcode }; }
     let bytes = gs_vector_pool::vector(gs_vector_pool::lane(p.byte_storage,p.byte_index,p.byte_registry),h.owner,p.slots[i].staged);
     var status = gs_vector_pool::release(bytes,b); if status != 0 { return Result { status: status }; }
     if !assigned.value.is_null && (assigned.value.descriptor.tag == gs_value::TEXT || assigned.value.descriptor.tag == gs_value::BLOB) {

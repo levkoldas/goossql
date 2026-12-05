@@ -21,6 +21,7 @@ const DEFAULT_BUFFER: i64 = 65536;
 const MIN_BUFFER: i64 = 4096;
 const SOFT_ROWS: u64 = 1024;
 const METADATA_CHARGE: u64 = 1024;
+const UNLOADED: u64 = 18446744073709551615;
 struct Cursor {
     next_offset: u64 = 0, next_ordinal: u64 = 0, row_offset: i64 = 0,
     remaining: u64 = 0, returned: u64 = 0, ended: bool = false
@@ -36,7 +37,8 @@ struct Spool {
     hard_buffer: i64 = DEFAULT_BUFFER, soft_buffer: i64 = DEFAULT_BUFFER,
     data_used: i64 = 0, data_rows: u64 = 0, index_rows: u64 = 0,
     data_offset: u64 = 0, blocks: u64 = 0, index_blocks: u64 = 0, rows: u64 = 0,
-    loaded_payload: i64 = 0, cursor: Cursor = Cursor {}
+    loaded_offset: u64 = UNLOADED, loaded_ordinal: u64 = 0, loaded_rows: u64 = 0,
+    loaded_payload: i64 = 0, loaded_index: u64 = UNLOADED, cursor: Cursor = Cursor {}
 }
 struct Row {
     status: i32 = 0, native_status: i32 = 0, error: gs_native::Error = gs_native::Error {},
@@ -55,7 +57,9 @@ fn native_loaded(status: i32, error: gs_native::Error) -> Loaded {
     let result = gs_temporary::native(status,error);
     return Loaded { status: result.status, native_status: status, error: error };
 }
-fn fail(s: Spool&, status: i32) -> gs_temporary::Result { s.failed = true; return gs_temporary::Result { status: status }; }
+fn fail(s: Spool&, status: i32, subcode: u32 = 0) -> gs_temporary::Result {
+    s.failed = true; return gs_temporary::Result { status: status, subcode: subcode };
+}
 fn allocate(p: gs_slab::Pool&, b: gs_memory::Broker&, owner: gs_memory::Handle, grant: gs_memory::Handle, bytes: i64) -> gs_slab::Result {
     return if grant.broker == 0 { gs_slab::allocate(p,b,owner,gs_memory::QUERY,gs_slab::BYTES,bytes) }
         else { gs_slab::allocate_operator(p,b,grant,gs_slab::BYTES,bytes) };
@@ -109,11 +113,11 @@ fn create<C,Poll>(b: gs_memory::Broker&, t: gs_native_budget::Tracker&, p: gs_sl
         identity: gs_spill_format::Identity { nonce: r.nonce, operator_id: operator_id, schema: schema },
         hard_buffer: hard_buffer_bytes, soft_buffer: buffer_bytes };
     let data = allocate(p,b,r.owner,grant,buffer_bytes);
-    if data.status != 0 { return fail(s,data.status); }
+    if data.status != 0 { return fail(s,data.status,data.subcode); }
     s.data_buffer = data.handle;
     if seekable {
         let index = allocate(p,b,r.owner,grant,gs_spill_format::INDEX_BYTES);
-        if index.status != 0 { return fail(s,index.status); }
+        if index.status != 0 { return fail(s,index.status,index.subcode); }
         s.index_buffer = index.handle;
     }
     let data_file = gs_temporary::create_file(b,t,r,q,meter,context,io,Poll);
@@ -131,7 +135,7 @@ fn write_block(r: gs_temporary::Run&, q: gs_temporary::Quota&, s: Spool&, file: 
     let i = gs_temporary::lookup(r,file);
     if i < 0 || offset != r.files[i].bytes { return fail(s,gs_temporary::MISUSE); }
     let admitted = gs_temporary::charge_file(r,q,file,bytes.len as u64);
-    if admitted != 0 { return fail(s,admitted); }
+    if admitted.status != 0 { return fail(s,admitted.status,admitted.subcode); }
     let written = gs_native::write_all(r.files[i].handle,bytes,offset,io);
     gs_work::count(meter.physical.spill_bytes_written,written.bytes);
     if written.status != 0 {
@@ -178,12 +182,12 @@ fn flush_index<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary
     s.index_blocks += 1; s.index_rows = 0;
     return gs_temporary::Result {};
 }
-fn append<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&, q: gs_temporary::Quota&, s: Spool&,
-                  values: const gs_value::Value[:], meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
-    if !s.active || s.failed || s.sealed || s.rows == 9223372036854775807 || r.nonce != s.identity.nonce { return gs_temporary::Result { status: gs_temporary::MISUSE }; }
-    let size = gs_value::row_size_metered(values,meter,context,Poll);
-    if size.status != 0 { return fail(s,size.status); }
-    let framed = size.bytes + 4;
+fn append_ready(r: const gs_temporary::Run&, s: const Spool&) -> bool {
+    return s.active && !s.failed && !s.sealed && s.rows < 9223372036854775807 && r.nonce == s.identity.nonce;
+}
+fn append_row<C,Poll,Encode>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&, q: gs_temporary::Quota&, s: Spool&,
+                  bytes: i64, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+    let framed = bytes + 4;
     if framed > s.hard_buffer - 96 { return fail(s,gs_temporary::LIMIT); }
     if s.data_rows != 0 && (s.data_rows == SOFT_ROWS || framed > s.soft_buffer - 96 - s.data_used) {
         let flushed = flush_data(b,p,r,q,s,meter,context,io,Poll);
@@ -199,15 +203,15 @@ fn append<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run
     if view.status != 0 { return fail(s,view.status); }
     let buffer = view.bytes;
     let start = 96 + s.data_used;
-    gs_page::write_u32(buffer,start,size.bytes as u32);
-    let encoded = gs_value::encode_validated_row_metered(values,buffer[start + 4..start + framed],meter,context,Poll);
+    gs_page::write_u32(buffer,start,bytes as u32);
+    let encoded = Encode(buffer[start + 4..start + framed],meter,context);
     if encoded != 0 { return fail(s,encoded); }
     if s.seekable {
         let index = gs_slab::view(p,b,s.index_buffer);
         if index.status != 0 { return fail(s,index.status); }
         let entry = 96 + (s.index_rows * 24) as i64;
         gs_page::write_u64(index.bytes,entry,s.data_offset); gs_page::write_u64(index.bytes,entry + 8,s.blocks);
-        gs_page::write_u32(index.bytes,entry + 16,s.data_used as u32); gs_page::write_u32(index.bytes,entry + 20,size.bytes as u32);
+        gs_page::write_u32(index.bytes,entry + 16,s.data_used as u32); gs_page::write_u32(index.bytes,entry + 20,bytes as u32);
         s.index_rows += 1;
         if s.index_rows == gs_spill_format::INDEX_ROWS {
             let flushed = flush_index(b,p,r,q,s,meter,context,io,Poll);
@@ -216,6 +220,34 @@ fn append<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run
     }
     s.data_used += framed; s.data_rows += 1; s.rows += 1;
     return gs_temporary::Result {};
+}
+fn append<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&, q: gs_temporary::Quota&, s: Spool&,
+                  values: const gs_value::Value[:], meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+    if !append_ready(r,s) { return gs_temporary::Result { status: gs_temporary::MISUSE }; }
+    let size = gs_value::row_size_metered(values,meter,context,Poll);
+    if size.status != 0 { return fail(s,size.status); }
+    fn encode(output: u8[:], work: gs_work::Meter&, ctx: C&) -> i32 {
+        return gs_value::encode_validated_row_metered(values,output,work,ctx,Poll);
+    }
+    return append_row(b,p,r,q,s,size.bytes,meter,context,io,Poll,encode);
+}
+// Only for bytes produced by the canonical encoder in a live engine-owned
+// slab. Bytes read from temporary files still take the typed checking path.
+fn append_owned_row<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&, q: gs_temporary::Quota&, s: Spool&,
+                  row: const u8[:], meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
+    if !append_ready(r,s) { return gs_temporary::Result { status: gs_temporary::MISUSE }; }
+    if row.len < 12 || row.len > gs_value::MAX_ROW_BYTES { return fail(s,gs_temporary::MISUSE); }
+    fn copy(output: u8[:], work: gs_work::Meter&, ctx: C&) -> i32 {
+        var at: i64 = 0;
+        while at < row.len {
+            let count = min(work.interval,(row.len - at) as u64);
+            if !gs_work::spend(work,ctx,count,Poll) { return work.status; }
+            let end = at + count as i64;
+            output[at..end].move_from(row[at..end]); at = end;
+        }
+        return 0;
+    }
+    return append_row(b,p,r,q,s,row.len,meter,context,io,Poll,copy);
 }
 fn seal<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&, q: gs_temporary::Quota&,
                 s: Spool&, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
@@ -239,14 +271,25 @@ fn seal<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&,
     s.sealed = true; s.cursor = Cursor {};
     return gs_temporary::Result {};
 }
+// Only checked bytes resident in these slabs may be reused. The row store
+// drops the reader state whenever it detaches or releases either slab.
+fn discard_read(s: Spool&) {
+    s.loaded_offset = UNLOADED; s.loaded_index = UNLOADED; s.cursor = Cursor {};
+}
 fn rewind(s: Spool&) -> i32 {
     if !s.active || !s.sealed || s.failed { return gs_temporary::MISUSE; }
-    s.cursor = Cursor {}; return 0;
+    discard_read(s); return 0;
 }
 fn load<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&, s: Spool&,
                 offset: u64, ordinal: u64, meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> Loaded {
     let i = gs_temporary::lookup(r,s.data_file);
     if i < 0 || offset > r.files[i].bytes || r.files[i].bytes - offset < 96 { return Loaded { status: gs_temporary::CORRUPT }; }
+    if s.loaded_offset == offset && s.loaded_ordinal == ordinal {
+        return Loaded { header: gs_spill_format::Header { identity: s.identity, ordinal: ordinal,
+            rows: s.loaded_rows, payload: s.loaded_payload as u64 } };
+    }
+    // A failed read may have overwritten bytes from the previous block.
+    s.loaded_offset = UNLOADED;
     var info = gs_native::FileInfo {}; var error = gs_native::Error {};
     let identified = gs_native::file_identity(r.files[i].handle,info,error);
     if identified != 0 { return native_loaded(identified,error); }
@@ -275,7 +318,10 @@ fn load<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&,
     if body.status != 0 { return native_loaded(body.status,body.error); }
     if body.bytes != decoded.header.payload { return Loaded { status: gs_temporary::CORRUPT }; }
     let validated = gs_spill_format::validate_metered(view.bytes[..96],view.bytes[96..needed],s.identity,ordinal,meter,context,Poll);
-    if validated.status == 0 { s.loaded_payload = decoded.header.payload as i64; }
+    if validated.status == 0 && validated.header.kind == gs_spill_format::DATA {
+        s.loaded_offset = offset; s.loaded_ordinal = ordinal;
+        s.loaded_rows = validated.header.rows; s.loaded_payload = validated.header.payload as i64;
+    }
     return loaded(validated);
 }
 // Returned bytes borrow the slab until the next append/read/seek/close on this
@@ -311,22 +357,29 @@ fn seek<C,Poll>(b: gs_memory::Broker&, p: gs_slab::Pool&, r: gs_temporary::Run&,
     if !s.active || !s.sealed || s.failed || !s.seekable || row_number >= s.rows || r.nonce != s.identity.nonce { return Row { status: gs_temporary::MISUSE }; }
     let i = gs_temporary::lookup(r,s.index_file);
     if i < 0 { return Row { status: gs_temporary::MISUSE }; }
-    var info = gs_native::FileInfo {}; var error = gs_native::Error {};
-    let identified = gs_native::file_identity(r.files[i].handle,info,error);
-    if identified != 0 { return native_row(identified,error); }
-    if info.size != r.files[i].bytes || info.size != s.index_blocks * gs_spill_format::INDEX_BYTES as u64 { return Row { status: gs_temporary::CORRUPT }; }
+    if !gs_work::spend(meter,context,1,Poll) { return Row { status: meter.status }; }
+    s.cursor = Cursor {};
     let index = gs_slab::view(p,b,s.index_buffer);
     if index.status != 0 { return Row { status: index.status }; }
     let ordinal = row_number / gs_spill_format::INDEX_ROWS;
-    let read = gs_native::read_all(r.files[i].handle,index.bytes,ordinal * gs_spill_format::INDEX_BYTES as u64,io);
-    gs_work::count(meter.physical.spill_bytes_read,read.bytes);
-    if read.status != 0 { return native_row(read.status,read.error); }
-    if read.bytes != gs_spill_format::INDEX_BYTES as u64 { return Row { status: gs_temporary::CORRUPT }; }
-    let checked = gs_spill_format::validate_metered(index.bytes[..96],index.bytes[96..],s.identity,ordinal,meter,context,Poll);
-    if checked.status != 0 { return Row { status: checked.status }; }
-    let expected_rows = if s.rows - ordinal * 256 > 256 { 256 } else { s.rows - ordinal * 256 };
-    if checked.header.kind != gs_spill_format::INDEX || checked.header.rows != expected_rows { return Row { status: gs_temporary::CORRUPT }; }
-    let entry = 96 + ((row_number % 256) * 24) as i64;
+    if s.loaded_index != ordinal {
+        s.loaded_index = UNLOADED;
+        var info = gs_native::FileInfo {}; var error = gs_native::Error {};
+        let identified = gs_native::file_identity(r.files[i].handle,info,error);
+        if identified != 0 { return native_row(identified,error); }
+        let expected_size = s.index_blocks * gs_spill_format::INDEX_BYTES as u64;
+        if info.size != r.files[i].bytes || info.size != expected_size { return Row { status: gs_temporary::CORRUPT }; }
+        let read = gs_native::read_all(r.files[i].handle,index.bytes,ordinal * gs_spill_format::INDEX_BYTES as u64,io);
+        gs_work::count(meter.physical.spill_bytes_read,read.bytes);
+        if read.status != 0 { return native_row(read.status,read.error); }
+        if read.bytes != gs_spill_format::INDEX_BYTES as u64 { return Row { status: gs_temporary::CORRUPT }; }
+        let checked = gs_spill_format::validate_metered(index.bytes[..96],index.bytes[96..],s.identity,ordinal,meter,context,Poll);
+        if checked.status != 0 { return Row { status: checked.status }; }
+        let expected_rows = min(gs_spill_format::INDEX_ROWS,s.rows - ordinal * gs_spill_format::INDEX_ROWS);
+        if checked.header.kind != gs_spill_format::INDEX || checked.header.rows != expected_rows { return Row { status: gs_temporary::CORRUPT }; }
+        s.loaded_index = ordinal;
+    }
+    let entry = gs_spill_format::HEADER + (row_number % gs_spill_format::INDEX_ROWS) as i64 * gs_spill_format::INDEX_ENTRY;
     let offset = gs_page::read_u64(index.bytes,entry);
     let block_ordinal = gs_page::read_u64(index.bytes,entry + 8);
     let row_offset: i64 = gs_page::read_u32(index.bytes,entry + 16);

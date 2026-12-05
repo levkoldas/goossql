@@ -166,6 +166,24 @@ fn page_kind_checks() {
     replace_u16(page, 44, 4032);
     replace_u64(page, 48, 4);
     expect_page(page, 4, 0, gs_page::CORRUPT);
+    h = gs_page::Header { type_id: gs_page::OVERFLOW, page_id: 4, item_count: 1, auxiliary_one: gs_page::OBJECT_ID_EXHAUSTED - 1 };
+    assert(gs_page::encode_common_header(page, h) == 0);
+    expect_page(page, 4, 0, 0);
+    page[64] = 0xff;
+    assert(gs_page::seal_page(page) == 0);
+    expect_page(page, 4, 0, 0); // The last used byte is unrestricted.
+    page[65] = 0xff;
+    assert(gs_page::seal_page(page) == 0);
+    expect_page(page, 4, 0, gs_page::CORRUPT);
+    page[65] = 0;
+    assert(gs_page::seal_page(page) == 0);
+    h.auxiliary_one = gs_page::OBJECT_ID_EXHAUSTED;
+    assert(gs_page::encode_common_header(page, h) == gs_page::CORRUPT);
+    expect_page(page, 4, 0, 0);
+    replace_u64(page, 56, h.auxiliary_one);
+    expect_page(page, 4, 0, gs_page::CORRUPT);
+    replace_u64(page, 56, 15);
+    expect_page(page, 4, 0, gs_page::CORRUPT);
     h = gs_page::Header { type_id: gs_page::LEAF, page_id: 5, flags: gs_page::TREE_CATALOG, lower: 64, upper: 4096 };
     assert(gs_page::encode_common_header(page, h) == 0);
     expect_page(page, 5, 0, 0);

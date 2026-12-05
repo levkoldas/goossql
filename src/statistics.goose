@@ -17,8 +17,9 @@ const SAMPLING_VERSION: u32 = 1;
 const COLUMN_CHARGE: u64 = 128;
 const SAMPLE_CHARGE: u64 = 256;
 const PREFIX_BYTES: i64 = 72;
+const DEFAULT_MCV_ENTRIES: i64 = 32;
 struct Config {
-    sample_rows: i64 = 4096, mcv_entries: i64 = 32, histogram_entries: i64 = 64,
+    sample_rows: i64 = 4096, mcv_entries: i64 = DEFAULT_MCV_ENTRIES, histogram_entries: i64 = 64,
     analysis_bytes: u64 = 33554432, seed: u64 = 0, collection_sequence: u64 = 0,
     prefix_capacity: i64 = 1024
 }
@@ -428,7 +429,7 @@ fn prefixes<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, c: Collector&, 
 fn collect_index<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, c: Collector&, index: u64, keys: const i64[:],
     meter: gs_work::Meter&, context: C&) -> i32 {
     let checked = check(b,c); if checked != 0 { return checked; }
-    if !gs_catalog::object_id(index) || keys.len < 1 || keys.len > 32 { return gs_catalog::MISUSE; }
+    if !gs_page::valid_object_id(index) || keys.len < 1 || keys.len > 32 { return gs_memory::MISUSE; }
     if keys.len > c.config.prefix_capacity - c.prefix_count { return gs_catalog::LIMIT; }
     var position = c.prefix_count;
     for i in c.prefix_count {
@@ -460,7 +461,7 @@ fn import_index<C,Poll>(b: const gs_memory::Broker&, c: Collector&, records: con
     if records.len < 1 || records.len > 32 { return gs_catalog::MISUSE; }
     if records.len > c.config.prefix_capacity - c.prefix_count { return gs_catalog::LIMIT; }
     let first = records[0];
-    if !gs_catalog::object_id(first.index) || first.population > MAX_ROWS || first.leaf_pages == 0 ||
+    if !gs_page::valid_object_id(first.index) || first.population > MAX_ROWS || first.leaf_pages == 0 ||
        first.sampled != first.population { return gs_catalog::MISUSE; }
     for i in records.len {
         if !gs_work::spend(meter,context,1,Poll) { return failed(c,meter.status); }
@@ -613,11 +614,16 @@ fn close(b: gs_memory::Broker&, slab: gs_slab::Pool&, c: Collector&) -> i32 {
 struct Stored {
     status: i32 = 0, summary: Summary = Summary {}, columns: const u8[:] = "", metadata: const u8[:] = ""
 }
-// Reopen immutable bytes from catalog tag153. Keep the catalog backing alive
-// while this view, its column results, or MCV/histogram scalars are borrowed.
+// Standalone decoder for a raw tag153 payload. Catalog loading validates
+// the same record before exposing a View to the compiler or inspection.
 fn decode<C,Poll>(bytes: const u8[:], collection_sequence: u64, meter: gs_work::Meter&, context: C&) -> Stored {
     let checked = gs_catalog::statistics_payload_metered(bytes,meter,context,Poll);
     if checked != 0 { return Stored { status: checked }; }
+    return decode_view(bytes,collection_sequence,meter,context,Poll);
+}
+// The input must be the direct slice of an already validated catalog record.
+// Borrow the distribution lists; do not verify every sampled key again.
+fn decode_view<C,Poll>(bytes: const u8[:], collection_sequence: u64, meter: gs_work::Meter&, context: C&) -> Stored {
     let directory = gs_value::validate_directory_metered(bytes,meter,context,Poll);
     if directory.status != 0 { return Stored { status: directory.status }; }
     let total = gs_value::decode_field_metered(bytes,directory,0,gs_value::Type {},meter,context,Poll);
@@ -710,13 +716,88 @@ fn stored_column<C,Poll>(stored: Stored, id: u64, meter: gs_work::Meter&, contex
     }
     return StoredColumn { status: gs_catalog::NOT_FOUND };
 }
-// Apply only to a caller-owned copied payload, then replace its catalog object
-// inside the mutation's statement/transaction. Never mutate a borrowed cache.
-fn account_payload_changes<C,Poll>(bytes: u8[:], changes: u64, meter: gs_work::Meter&, context: C&) -> i32 {
-    let status = gs_catalog::statistics_payload_metered(bytes,meter,context,Poll); if status != 0 { return status; }
-    let directory = gs_value::validate_directory_metered(bytes,meter,context,Poll); if directory.status != 0 { return directory.status; }
+
+struct McvList { status: i32 = 0, ready: bool = false, occurrences: u64 = 0 }
+fn estimate_mcv<C,Poll>(column: StoredColumn, values: Frequency[:], floor: u64,
+    meter: gs_work::Meter&, context: C&) -> McvList {
+    var list = gs_catalog::list(column.mcv,256);
+    if list.status != 0 || list.count < values.len { return McvList { status: gs_catalog::CORRUPT }; }
+    var total: u64 = 0;
+    for i in values.len {
+        if meter.remaining == floor { return McvList {}; }
+        if !gs_work::spend(meter,context,1,Poll) { return McvList { status: meter.status }; }
+        let span = gs_catalog::next(column.mcv,list);
+        if list.status != 0 || span.length < 32 { return McvList { status: gs_catalog::CORRUPT }; }
+        let end = span.offset + span.length - 8;
+        // Scalar decoding spends three fixed units and at most one per
+        // payload byte, including strict UTF-8. Admit the entire comparison
+        // step against the soft estimate allowance, not the mandatory meter.
+        if span.length as u64 > meter.remaining - floor { return McvList {}; }
+        let decoded = gs_schema_expression::decode_default_metered(column.mcv[span.offset..end],meter,context,Poll);
+        if decoded.status != 0 { return McvList { status: decoded.status }; }
+        let count = gs_page::read_u64(column.mcv,end);
+        values[i] = Frequency { value: decoded.value, sample_occurrences: count }; total += count;
+    }
+    return McvList { ready: true, occurrences: total };
+}
+
+struct JoinEstimate { status: i32 = 0, ready: bool = false, selectivity: f64 = 0.0 }
+// §21: frequency products for typed overlap, then uniform estimates only
+// for the residual mass. PostgreSQL's eqjoinsel_inner takes the smaller
+// estimate in both directions because uncovered key sets may differ:
+// https://doxygen.postgresql.org/selfuncs_8c_source.html
+// Work is O(M*N) typed comparisons, each metered including variable payload
+// bytes. Space is O(M+N) borrowed values, capped at the default list size
+// per side. An incomplete estimate is never used or reported as exact.
+fn join_overlap<C,Poll>(a: StoredColumn, b: StoredColumn, samples_a: u64, samples_b: u64,
+    distinct_a: f64, distinct_b: f64, allowance: u64&, meter: gs_work::Meter&, context: C&) -> JoinEstimate {
+    let ac = min(a.column.mcv_count,DEFAULT_MCV_ENTRIES); let bc = min(b.column.mcv_count,DEFAULT_MCV_ENTRIES);
+    if ac == 0 || bc == 0 || allowance == 0 { return JoinEstimate {}; }
+    let budget: u64 = allowance;
+    let start = meter.remaining; let floor = start - min(budget,start / 8);
+    if start == floor { return JoinEstimate {}; }
+    defer allowance -= start - meter.remaining;
+    var left: Frequency[DEFAULT_MCV_ENTRIES] = [Frequency {};DEFAULT_MCV_ENTRIES];
+    var right: Frequency[DEFAULT_MCV_ENTRIES] = [Frequency {};DEFAULT_MCV_ENTRIES];
+    let al = estimate_mcv(a,left[..ac],floor,meter,context,Poll);
+    if al.status != 0 || !al.ready { return JoinEstimate { status: al.status }; }
+    let bl = estimate_mcv(b,right[..bc],floor,meter,context,Poll);
+    if bl.status != 0 || !bl.ready { return JoinEstimate { status: bl.status }; }
+    var matched_a: u64 = 0; var matched_b: u64 = 0; var matches: i64 = 0; var pairs: f64 = 0.0;
+    for l in left[..ac] {
+        for r in right[..bc] {
+            // compare_metered charges 64 base units, two validations
+            // and at most the payload sum for TEXT validation plus
+            // the common prefix for TEXT/BLOB ordering.
+            let ap = l.value.bytes.len as u64; let bp = r.value.bytes.len as u64;
+            if 66 + ap + bp + min(ap,bp) > meter.remaining - floor { return JoinEstimate {}; }
+            let compared = gs_equivalence::compare_metered(l.value,r.value,meter,context,Poll);
+            if compared.status != 0 { return JoinEstimate { status: compared.status }; }
+            if compared.order != 0 { continue; }
+            pairs += (l.sample_occurrences as f64) * r.sample_occurrences;
+            matched_a += l.sample_occurrences; matched_b += r.sample_occurrences; matches += 1;
+            break;
+        }
+    }
+    let ua: f64 = al.occurrences - matched_a; let ub: f64 = bl.occurrences - matched_b;
+    let ra: f64 = samples_a - a.column.sample_nulls - al.occurrences;
+    let rb: f64 = samples_b - b.column.sample_nulls - bl.occurrences;
+    let left_pairs = ua * rb / max(1.0,distinct_b - bc) + ra * (ub + rb) / max(1.0,distinct_b - matches);
+    let right_pairs = ub * ra / max(1.0,distinct_a - ac) + rb * (ua + ra) / max(1.0,distinct_a - matches);
+    return JoinEstimate { ready: true, selectivity: (pairs + min(left_pairs,right_pairs)) / ((samples_a as f64) * samples_b) };
+}
+
+// The counter's position within an already validated catalog payload.
+fn change_counter_offset<C,Poll>(bytes: const u8[:], meter: gs_work::Meter&, context: C&) -> i64, i32 {
+    let directory = gs_value::validate_directory_metered(bytes,meter,context,Poll);
+    if directory.status != 0 { return -1,directory.status; }
+    if directory.fields != 4 { return -1,gs_catalog::CORRUPT; }
     let metadata = directory.values + gs_page::read_u32(bytes,20) as i64;
-    let previous = gs_page::read_u64(bytes,metadata + 48);
+    if !gs_page::contains(bytes,metadata,64) { return -1,gs_catalog::CORRUPT; }
+    return metadata + 48,0;
+}
+fn account_payload_changes<C,Poll>(bytes: u8[:], changes: u64, meter: gs_work::Meter&, context: C&) -> i32 {
+    let at,status = change_counter_offset(bytes,meter,context,Poll); if status != 0 { return status; }
     if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-    gs_page::write_u64(bytes,metadata + 48,saturating_changes(previous,changes)); return 0;
+    gs_page::write_u64(bytes,at,saturating_changes(gs_page::read_u64(bytes,at),changes)); return 0;
 }

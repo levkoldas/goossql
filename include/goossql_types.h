@@ -13,7 +13,7 @@
 #define GS_API
 #endif
 
-#define GS_ABI_REVISION UINT32_C(1)
+#define GS_ABI_REVISION UINT32_C(2)
 #define GS_OK INT32_C(0)
 #define GS_ROW INT32_C(1)
 #define GS_DONE INT32_C(2)
@@ -36,7 +36,9 @@
 #define GS_COMMIT_UNKNOWN INT32_C(1017)
 
 /* Subcodes qualify their status category; zero means no finer classification. */
+#define GS_SUBCODE_DECIMAL_DIVISION UINT32_C(1) /* GS_UNSUPPORTED, PDF section 10 */
 #define GS_SUBCODE_SCALAR_CARDINALITY UINT32_C(1) /* GS_RANGE, PDF section 11 */
+#define GS_SUBCODE_DIVIDE_BY_ZERO UINT32_C(2) /* GS_RANGE, PDF section 10 */
 
 #define GS_TYPE_BOOLEAN UINT16_C(1)
 #define GS_TYPE_BIGINT UINT16_C(2)

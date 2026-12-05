@@ -1,7 +1,6 @@
 import .administrative_output;
 import .query_catalog;
 import .query_execute;
-import .statistics;
 import .parser;
 namespace gs_explain;
 
@@ -30,23 +29,6 @@ struct ExplainMetadata {
     columns: i64 = 0, constraints: i64 = 0, indexes: i64 = 0, allocations: i64 = 0,
     rewrite: bool = false, drop_object: u64 = 0
 }
-fn statistics<C,Poll>(schema: const gs_catalog::View&, object: u64,
-    meter: gs_work::Meter&, context: C&) -> gs_statistics::Stored {
-    for entry in schema.entries {
-        if !gs_work::spend(meter,context,1,Poll) { return gs_statistics::Stored { status: meter.status }; }
-        if entry.kind != gs_catalog::STATISTICS { continue; }
-        if !gs_page::contains(schema.bytes,entry.offset,entry.length) { return gs_statistics::Stored { status: gs_catalog::CORRUPT }; }
-        let bytes = schema.bytes[entry.offset..entry.offset + entry.length];
-        let record = gs_query_catalog::record_view(bytes,meter,context,Poll);
-        if record.status != 0 { return gs_statistics::Stored { status: record.status }; }
-        let table = gs_catalog::data(bytes,record,150); let sequence = gs_catalog::data(bytes,record,152);
-        if table.len != 8 || sequence.len != 8 { return gs_statistics::Stored { status: gs_catalog::CORRUPT }; }
-        if gs_page::read_u64(table,0) == object {
-            return gs_statistics::decode(gs_catalog::data(bytes,record,153),gs_page::read_u64(sequence,0),meter,context,Poll);
-        }
-    }
-    return gs_statistics::Stored { summary: gs_statistics::Summary { absent: true, stale: true } };
-}
 fn capture<C,Poll>(plan: const gs_relational::View&, schema: const gs_catalog::View&,
     statistics_generation: u64, options: gs_query_execute::Options, temporary_bytes_limit: u64,
     meter: gs_work::Meter&, context: C&) -> ExplainMetadata {
@@ -56,7 +38,7 @@ fn capture<C,Poll>(plan: const gs_relational::View&, schema: const gs_catalog::V
         if !gs_work::spend(meter,context,1,Poll) { metadata.status = meter.status; return metadata; }
         if node.kind != gs_relational::SCAN { continue; }
         if node.spec < 0 || node.spec >= plan.sources.len { metadata.status = gs_catalog::MISUSE; return metadata; }
-        let stored = statistics(schema,plan.sources[node.spec].object_id,meter,context,Poll);
+        let stored = gs_query_catalog::table_statistics(schema,plan.sources[node.spec].object_id,meter,context,Poll);
         if stored.status != 0 { metadata.status = stored.status; return metadata; }
         metadata.statistics_absent = metadata.statistics_absent || stored.summary.absent;
         metadata.statistics_stale = metadata.statistics_stale || (!stored.summary.absent && stored.summary.stale);
@@ -79,14 +61,17 @@ fn kind(value: u8) -> const u8[:] {
     if value == gs_relational::WINDOW { return "WINDOW"; }
     if value == gs_relational::CTE_READ { return "CTE_READ"; }
     if value == gs_relational::RECURSIVE_READ { return "RECURSIVE_READ"; }
+    if value == gs_relational::INDEX_UNION { return "INDEX_UNION"; }
+    if value == gs_relational::JOIN_CHOICE { return "JOIN_CHOICE"; }
     return "INVALID";
 }
 fn add(a: u64, b: u64) -> u64 { return if a > MAX_U64 - b { MAX_U64 } else { a + b }; }
 fn multiply(a: u64, b: u64) -> u64 { return if b != 0 && a > MAX_U64 / b { MAX_U64 } else { a * b }; }
 fn minimum(a: u64, b: u64) -> u64 { return if a < b { a } else { b }; }
-fn spill_capable(node: gs_relational::Node) -> bool {
+fn spill_capable(plan: const gs_relational::View&, node: gs_relational::Node) -> bool {
     return node.kind == gs_relational::JOIN || node.kind == gs_relational::GROUP || node.kind == gs_relational::DISTINCT ||
-        node.kind == gs_relational::SORT || node.kind == gs_relational::SET || node.kind == gs_relational::WINDOW ||
+        (node.kind == gs_relational::SORT && !gs_query_execute::ordered_input(plan,node,false)) ||
+        node.kind == gs_relational::SET || node.kind == gs_relational::WINDOW ||
         node.kind == gs_relational::CTE_READ || node.kind == gs_relational::RECURSIVE_READ || node.kind == gs_relational::PROVIDER;
 }
 struct Memory { bytes: u64 = 0, materialization: u64 = 0, spill: u64 = 0 }
@@ -96,7 +81,7 @@ fn memory<C,Poll>(plan: const gs_relational::View&, node: gs_relational::Node, m
     let fields = node.required.count as u64;
     // Executor node cells, scratch and output are separate from operator run caps.
     var result = Memory { bytes: add(multiply(hard,2),add(options.expression_bytes as u64,multiply(fields,128))) };
-    if !spill_capable(node) { return result; }
+    if !spill_capable(plan,node) { return result; }
     var data = node.estimated_bytes; var rows = node.estimated_rows;
     if node.left >= 0 {
         data = plan.nodes[node.left].estimated_bytes; rows = plan.nodes[node.left].estimated_rows;
@@ -121,7 +106,7 @@ fn memory<C,Poll>(plan: const gs_relational::View&, node: gs_relational::Node, m
         node.kind == gs_relational::SET || node.kind == gs_relational::WINDOW || node.kind == gs_relational::JOIN {
         let directory = multiply(minimum(rows,grant / gs_query_sort::ROW_CHARGE),gs_query_sort::ROW_CHARGE);
         result.bytes = add(result.bytes,add(gs_query_sort::ENTRY_CHARGE,add(grant,add(directory,
-            add(multiply(cells,gs_query_sort::TYPE_CHARGE + gs_query_sort::VALUE_CHARGE + gs_query_sort::KEY_CHARGE),
+            add(multiply(cells,gs_query_sort::TYPE_CHARGE + gs_query_sort::KEY_CHARGE),
                 multiply(options.merge_fan_in as u64,hard))))));
     }
     result.spill = if result.materialization > grant { result.materialization - grant } else { 0 };
@@ -165,10 +150,20 @@ fn ordering<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_re
     }
     gs_administrative_output::raw(writer,"]",meter,context,Poll);
 }
+fn source_path(kind_id: u8, source: const gs_relational::Source&) -> const u8[:] {
+    return if kind_id == gs_relational::PROVIDER { "provider" }
+        else if kind_id == gs_relational::INDEX_UNION { "row_id_union" }
+        else if source.row_identity >= 0 { if source.index_id == 0 { "row_id_lookup" } else { "index_row_ids" } }
+        else if source.index_id == 0 { "table_scan" }
+        else if !source.covering { "index_interval" }
+        else if source.bound_count == 0 { "covering_index_scan" } else { "covering_index_interval" };
+}
+
 fn node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_relational::View&, schema: const gs_catalog::View&,
     id: i64, metadata: const ExplainMetadata&, meter: gs_work::Meter&, context: C&) {
     let item = plan.nodes[id];
     if item.left < -1 || item.left >= plan.nodes.len || item.right < -1 || item.right >= plan.nodes.len || item.required.count < 0 { writer.status = gs_catalog::MISUSE; return; }
+    if item.kind == gs_relational::SORT && (item.spec < 0 || item.spec >= plan.sorts.len) { writer.status = gs_catalog::MISUSE; return; }
     gs_administrative_output::raw(writer,"{\"id\":",meter,context,Poll); gs_administrative_output::signed(writer,id,meter,context,Poll);
     gs_administrative_output::raw(writer,",\"operator\":",meter,context,Poll); gs_administrative_output::string(writer,kind(item.kind),meter,context,Poll);
     gs_administrative_output::raw(writer,",\"left\":",meter,context,Poll); gs_administrative_output::signed(writer,item.left,meter,context,Poll);
@@ -179,13 +174,13 @@ fn node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_relati
     gs_administrative_output::raw(writer,",\"required_fields\":",meter,context,Poll); ids(writer,plan,item.required,meter,context,Poll);
     var order = gs_relational::Span {}; var predicate: i64 = -1;
     gs_administrative_output::raw(writer,",\"access_path\":",meter,context,Poll);
-    if item.kind == gs_relational::SCAN || item.kind == gs_relational::PROVIDER {
+    if item.kind == gs_relational::SCAN || item.kind == gs_relational::PROVIDER || item.kind == gs_relational::INDEX_UNION {
         if item.spec < 0 || item.spec >= plan.sources.len { writer.status = gs_catalog::MISUSE; return; }
         let source = plan.sources[item.spec];
-        gs_administrative_output::string(writer,if item.kind == gs_relational::PROVIDER { "provider" } else if source.index_id == 0 { "table_scan" } else { "index_interval" },meter,context,Poll);
+        gs_administrative_output::string(writer,source_path(item.kind,source),meter,context,Poll);
         gs_administrative_output::raw(writer,",\"object_id\":",meter,context,Poll); gs_administrative_output::unsigned(writer,source.object_id,meter,context,Poll);
         gs_administrative_output::raw(writer,",\"object_name\":",meter,context,Poll);
-        if item.kind == gs_relational::SCAN { name(writer,schema,source.object_id,meter,context,Poll); }
+        if item.kind != gs_relational::PROVIDER { name(writer,schema,source.object_id,meter,context,Poll); }
         else {
             if !gs_relational::contains(source.name,plan.bytes.len) { writer.status = gs_catalog::MISUSE; return; }
             gs_administrative_output::string(writer,plan.bytes[source.name.start..source.name.start + source.name.count],meter,context,Poll);
@@ -193,7 +188,15 @@ fn node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_relati
         gs_administrative_output::raw(writer,",\"index_id\":",meter,context,Poll); gs_administrative_output::unsigned(writer,source.index_id,meter,context,Poll);
         gs_administrative_output::raw(writer,",\"index_name\":",meter,context,Poll);
         if source.index_id == 0 { gs_administrative_output::raw(writer,"null",meter,context,Poll); } else { name(writer,schema,source.index_id,meter,context,Poll); }
+        if source.index_id != 0 {
+            gs_administrative_output::raw(writer,",\"index_reverse\":",meter,context,Poll);
+            gs_administrative_output::boolean(writer,source.index_reverse,meter,context,Poll);
+        }
         gs_administrative_output::raw(writer,",\"argument_expression_ids\":",meter,context,Poll); ids(writer,plan,source.arguments,meter,context,Poll);
+        if source.row_identity >= 0 {
+            gs_administrative_output::raw(writer,",\"row_identity_field_id\":",meter,context,Poll);
+            gs_administrative_output::signed(writer,source.row_identity,meter,context,Poll);
+        }
         gs_administrative_output::raw(writer,",\"index_bounds\":[",meter,context,Poll);
         if source.bound_count < 0 || source.bound_count > source.bounds.len { writer.status = gs_catalog::MISUSE; return; }
         for b in source.bound_count {
@@ -212,10 +215,14 @@ fn node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_relati
         gs_administrative_output::raw(writer,",\"join_kind\":",meter,context,Poll); gs_administrative_output::unsigned(writer,join.kind as u64,meter,context,Poll);
         gs_administrative_output::raw(writer,",\"left_key_expression_ids\":",meter,context,Poll); ids(writer,plan,join.left_keys,meter,context,Poll);
         gs_administrative_output::raw(writer,",\"right_key_expression_ids\":",meter,context,Poll); ids(writer,plan,join.right_keys,meter,context,Poll);
-    } else { gs_administrative_output::string(writer,"operator",meter,context,Poll); }
+    } else if item.kind == gs_relational::JOIN_CHOICE {
+        gs_administrative_output::string(writer,if item.spec == gs_relational::SUBSET_DP { "connected_subset_dp" } else { "join_beam" },meter,context,Poll);
+    } else {
+        gs_administrative_output::string(writer,if gs_query_execute::ordered_input(plan,item,false) { "index_order" } else { "operator" },meter,context,Poll);
+    }
     if item.kind == gs_relational::FILTER { predicate = item.spec; }
     if item.kind == gs_relational::SORT {
-        if item.spec < 0 || item.spec >= plan.sorts.len { writer.status = gs_catalog::MISUSE; return; } order = plan.sorts[item.spec].terms;
+        order = plan.sorts[item.spec].terms;
     }
     if item.kind == gs_relational::WINDOW {
         if item.spec < 0 || item.spec >= plan.windows.len { writer.status = gs_catalog::MISUSE; return; } order = plan.windows[item.spec].order;
@@ -225,6 +232,11 @@ fn node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_relati
     if item.kind == gs_relational::PROJECT {
         if item.spec < 0 || item.spec >= plan.projections.len { writer.status = gs_catalog::MISUSE; return; }
         gs_administrative_output::raw(writer,",\"projection_expression_ids\":",meter,context,Poll); ids(writer,plan,plan.projections[item.spec].expressions,meter,context,Poll);
+        let stored = plan.projections[item.spec].index_fields;
+        if stored.count != 0 {
+            gs_administrative_output::raw(writer,",\"index_projection_field_ids\":",meter,context,Poll);
+            ids(writer,plan,stored,meter,context,Poll);
+        }
     }
     if item.kind == gs_relational::GROUP {
         if item.spec < 0 || item.spec >= plan.groups.len { writer.status = gs_catalog::MISUSE; return; }
@@ -257,7 +269,7 @@ fn node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_relati
     gs_administrative_output::raw(writer,",\"estimated_materialization_data_bytes\":",meter,context,Poll); gs_administrative_output::unsigned(writer,estimated.materialization,meter,context,Poll);
     gs_administrative_output::raw(writer,",\"configured_run_memory_bytes\":",meter,context,Poll); gs_administrative_output::unsigned(writer,metadata.options.memory_bytes as u64,meter,context,Poll);
     gs_administrative_output::raw(writer,",\"estimated_spill_data_bytes\":",meter,context,Poll); gs_administrative_output::unsigned(writer,estimated.spill,meter,context,Poll);
-    gs_administrative_output::raw(writer,",\"spill_capable\":",meter,context,Poll); gs_administrative_output::boolean(writer,spill_capable(item),meter,context,Poll);
+    gs_administrative_output::raw(writer,",\"spill_capable\":",meter,context,Poll); gs_administrative_output::boolean(writer,spill_capable(plan,item),meter,context,Poll);
     gs_administrative_output::raw(writer,",\"spill_authorized\":",meter,context,Poll);
     gs_administrative_output::boolean(writer,metadata.options.temp_parent != 0 && metadata.temporary_bytes_limit != 0,meter,context,Poll);
     gs_administrative_output::raw(writer,"}}",meter,context,Poll);
@@ -315,6 +327,7 @@ fn text_node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_r
     id: i64, metadata: const ExplainMetadata&, meter: gs_work::Meter&, context: C&) {
     let item = plan.nodes[id];
     if item.left < -1 || item.left >= plan.nodes.len || item.right < -1 || item.right >= plan.nodes.len || item.required.count < 0 { writer.status = gs_catalog::MISUSE; return; }
+    if item.kind == gs_relational::SORT && (item.spec < 0 || item.spec >= plan.sorts.len) { writer.status = gs_catalog::MISUSE; return; }
     gs_administrative_output::raw(writer,"Operator #",meter,context,Poll); gs_administrative_output::signed(writer,id,meter,context,Poll);
     gs_administrative_output::raw(writer," ",meter,context,Poll); gs_administrative_output::raw(writer,kind(item.kind),meter,context,Poll);
     gs_administrative_output::raw(writer," left=#",meter,context,Poll); gs_administrative_output::signed(writer,item.left,meter,context,Poll);
@@ -325,13 +338,13 @@ fn text_node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_r
     gs_administrative_output::raw(writer,"\n  projected fields=",meter,context,Poll); ids(writer,plan,item.fields,meter,context,Poll);
     gs_administrative_output::raw(writer," required fields=",meter,context,Poll); ids(writer,plan,item.required,meter,context,Poll);
     var predicate: i64 = -1; var terms = gs_relational::Span {};
-    if item.kind == gs_relational::SCAN || item.kind == gs_relational::PROVIDER {
+    if item.kind == gs_relational::SCAN || item.kind == gs_relational::PROVIDER || item.kind == gs_relational::INDEX_UNION {
         if item.spec < 0 || item.spec >= plan.sources.len { writer.status = gs_catalog::MISUSE; return; }
         let source = plan.sources[item.spec];
         gs_administrative_output::raw(writer,"\n  access path=",meter,context,Poll);
-        gs_administrative_output::raw(writer,if item.kind == gs_relational::PROVIDER { "provider" } else if source.index_id == 0 { "table_scan" } else { "index_interval" },meter,context,Poll);
+        gs_administrative_output::raw(writer,source_path(item.kind,source),meter,context,Poll);
         gs_administrative_output::raw(writer," object=",meter,context,Poll);
-        if item.kind == gs_relational::SCAN { name(writer,schema,source.object_id,meter,context,Poll); }
+        if item.kind != gs_relational::PROVIDER { name(writer,schema,source.object_id,meter,context,Poll); }
         else {
             if !gs_relational::contains(source.name,plan.bytes.len) { writer.status = gs_catalog::MISUSE; return; }
             gs_administrative_output::string(writer,plan.bytes[source.name.start..source.name.start + source.name.count],meter,context,Poll);
@@ -340,6 +353,7 @@ fn text_node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_r
         gs_administrative_output::raw(writer," index=",meter,context,Poll);
         if source.index_id == 0 { gs_administrative_output::raw(writer,"none",meter,context,Poll); } else { name(writer,schema,source.index_id,meter,context,Poll); }
         gs_administrative_output::raw(writer," index ID=",meter,context,Poll); gs_administrative_output::unsigned(writer,source.index_id,meter,context,Poll);
+        if source.index_id != 0 { gs_administrative_output::raw(writer,if source.index_reverse { " traversal=backward" } else { " traversal=forward" },meter,context,Poll); }
         gs_administrative_output::raw(writer," argument expressions=",meter,context,Poll); ids(writer,plan,source.arguments,meter,context,Poll);
     }
     if item.kind == gs_relational::JOIN {
@@ -351,9 +365,13 @@ fn text_node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_r
         gs_administrative_output::raw(writer," left key expressions=",meter,context,Poll); ids(writer,plan,join.left_keys,meter,context,Poll);
         gs_administrative_output::raw(writer," right key expressions=",meter,context,Poll); ids(writer,plan,join.right_keys,meter,context,Poll);
     }
+    if item.kind == gs_relational::JOIN_CHOICE {
+        gs_administrative_output::raw(writer,if item.spec == gs_relational::SUBSET_DP { "\n  access path=connected_subset_dp" } else { "\n  access path=join_beam" },meter,context,Poll);
+    }
     if item.kind == gs_relational::FILTER { predicate = item.spec; }
     if item.kind == gs_relational::SORT {
-        if item.spec < 0 || item.spec >= plan.sorts.len { writer.status = gs_catalog::MISUSE; return; } terms = plan.sorts[item.spec].terms;
+        terms = plan.sorts[item.spec].terms;
+        if gs_query_execute::ordered_input(plan,item,false) { gs_administrative_output::raw(writer,"\n  access path=index_order",meter,context,Poll); }
     }
     if item.kind == gs_relational::WINDOW {
         if item.spec < 0 || item.spec >= plan.windows.len { writer.status = gs_catalog::MISUSE; return; } terms = plan.windows[item.spec].order;
@@ -366,7 +384,7 @@ fn text_node<C,Poll>(writer: gs_administrative_output::Writer&, plan: const gs_r
     gs_administrative_output::raw(writer," materialization data bytes=",meter,context,Poll); gs_administrative_output::unsigned(writer,estimate.materialization,meter,context,Poll);
     gs_administrative_output::raw(writer," configured run cap=",meter,context,Poll); gs_administrative_output::signed(writer,metadata.options.memory_bytes,meter,context,Poll);
     gs_administrative_output::raw(writer," estimated spill data bytes=",meter,context,Poll); gs_administrative_output::unsigned(writer,estimate.spill,meter,context,Poll);
-    gs_administrative_output::raw(writer," spill capable=",meter,context,Poll); gs_administrative_output::boolean(writer,spill_capable(item),meter,context,Poll);
+    gs_administrative_output::raw(writer," spill capable=",meter,context,Poll); gs_administrative_output::boolean(writer,spill_capable(plan,item),meter,context,Poll);
     gs_administrative_output::raw(writer," authorized=",meter,context,Poll); gs_administrative_output::boolean(writer,metadata.options.temp_parent != 0 && metadata.temporary_bytes_limit != 0,meter,context,Poll);
     gs_administrative_output::raw(writer,"\n",meter,context,Poll);
 }

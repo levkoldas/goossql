@@ -1,6 +1,7 @@
 import .catalog;
 import .host;
 import .relational;
+import .statistics;
 namespace gs_query_catalog;
 
 // Catalog access is metadata-only. No provider begin or scalar dispatch occurs.
@@ -22,6 +23,24 @@ fn record_view<C,Poll>(bytes: const u8[:], meter: gs_work::Meter&, context: C&) 
     }
     return record;
 }
+fn table_statistics<C,Poll>(schema: const gs_catalog::View&, object: u64,
+    meter: gs_work::Meter&, context: C&) -> gs_statistics::Stored {
+    for entry in schema.entries {
+        if !gs_work::spend(meter,context,1,Poll) { return gs_statistics::Stored { status: meter.status }; }
+        if entry.kind != gs_catalog::STATISTICS { continue; }
+        if !gs_page::contains(schema.bytes,entry.offset,entry.length) { return gs_statistics::Stored { status: gs_catalog::CORRUPT }; }
+        let bytes = schema.bytes[entry.offset..entry.offset + entry.length];
+        let record = record_view(bytes,meter,context,Poll);
+        if record.status != 0 { return gs_statistics::Stored { status: record.status }; }
+        let table = gs_catalog::data(bytes,record,150); let sequence = gs_catalog::data(bytes,record,152);
+        if table.len != 8 || sequence.len != 8 { return gs_statistics::Stored { status: gs_catalog::CORRUPT }; }
+        if gs_page::read_u64(table,0) == object {
+            return gs_statistics::decode_view(gs_catalog::data(bytes,record,153),gs_page::read_u64(sequence,0),meter,context,Poll);
+        }
+    }
+    return gs_statistics::Stored { summary: gs_statistics::Summary { absent: true, stale: true } };
+}
+
 fn column_view<C,Poll>(bytes: const u8[:], meter: gs_work::Meter&, context: C&) -> gs_catalog::Column {
     if !gs_work::spend(meter,context,1,Poll) { return gs_catalog::Column { status: meter.status }; }
     if bytes.len < 36 { return gs_catalog::Column { status: gs_catalog::CORRUPT }; }
@@ -103,7 +122,7 @@ fn manifest<C,Poll>(bytes: const u8[:], ast: gs_parser::Ast&, root: i64, node_ba
         }
         let base = 4 + depth * 4; let descriptor, status = gs_value::decode_type(item[base + 16..]);
         if status != 0 { return status; }
-        if !gs_catalog::object_id(gs_page::read_u64(item,base)) ||
+        if !gs_page::valid_object_id(gs_page::read_u64(item,base)) ||
            (gs_page::read_u64(item,base + 8) != gs_catalog::MAX_ID && !gs_catalog::column_id(gs_page::read_u64(item,base + 8))) { return gs_catalog::CORRUPT; }
         for previous in output {
             if !gs_work::spend(meter,context,1,Poll) { return meter.status; }

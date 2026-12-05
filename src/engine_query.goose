@@ -137,7 +137,7 @@ fn open(h: gs_statement_pool::Handle, options: gs_query_execute::Options = gs_qu
 // Source budgets and spill budgets are serialized through the SAME statement.
 // Source enter/leave transfers work; these explicit handoffs transfer native IO.
 fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_query_source::Options {},
-    policy: gs_host_native::Policy = gs_host_native::Policy {}) -> Result {
+    policy: gs_host_native::Policy = gs_host_native::Policy {}, batch_rows: u64 = 0) -> Result {
     let i = statement_index(h); if i < 0 { return Result { diagnostic: gs_query_execute::Diagnostic { status: gs_memory::MISUSE } }; }
     let s .= gs_engine_runtime::statements.contexts[i];
     if (s.state != gs_statement_pool::READY && s.state != gs_statement_pool::ROW) || !s.read_counted || s.cursor.pool == 0 || s.spill.pool == 0 {
@@ -156,7 +156,7 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
     let bi = gs_bindings::index(gs_engine_runtime::bindings,gs_engine_runtime::broker,s.bindings);
     if status == 0 && (hi < 0 || xi < 0 || ri < 0 || bi < 0) { status = gs_memory::MISUSE; }
     if status != 0 { s.diagnostic.query.status = status; s.state = gs_statement_pool::ERROR; return close(h); }
-    let operation = backend(h,plan,tables.descriptors,gs_query_execute::OperationRequest { kind: gs_query_execute::OP_ROW },
+    let operation = backend(h,plan,tables.descriptors,gs_query_execute::OperationRequest { kind: gs_query_execute::OP_ROW, batch_rows: batch_rows },
         plan.ids[..0],gs_vector_pool::items(gs_engine_runtime::bindings.contexts[bi].values)[..0],
         gs_vector_pool::items(s.bytes)[..0],options,policy);
     let row = operation.row;
@@ -164,23 +164,35 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
         s.state = if s.diagnostic.query.status != 0 { gs_statement_pool::ERROR } else { gs_statement_pool::DONE };
         return close(h);
     }
+    if row.batch.rows != 0 {
+        s.source_batch = row.batch; s.state = gs_statement_pool::ROW; return Result {};
+    }
     let fields = plan.nodes[plan.root].fields;
-    status = gs_statement_pool::admit_output_metered(gs_engine_runtime::statements,gs_engine_runtime::statement_accounting,
-        gs_engine_runtime::broker,h,fields.count,row.bytes.len,s.work,s.polling,gs_polling::poll);
+    // The executor's root owns these bytes until this statement advances or
+    // closes. Slab growth by another statement does not move an active block.
+    // Retain only the decoded value directory; Arrow still owns exported data.
+    if !gs_work::poll(s.work,s.polling,gs_polling::poll) { status = s.work.status; }
     if status == 0 {
-        let output = gs_vector_pool::items(s.bytes);
-        for j in row.bytes.len {
-            if !gs_work::spend(s.work,s.polling,1,gs_polling::poll) { status = s.work.status; break; } output[j] = row.bytes[j];
-        }
-        if status == 0 {
-            let directory = gs_value::validate_directory_metered(output,s.work,s.polling,gs_polling::poll); status = directory.status;
-            if status == 0 && directory.fields != fields.count { status = gs_value::TYPE; }
-            for j in fields.count {
-                if status != 0 { break; }
-                let descriptor = plan.fields[plan.ids[fields.start + j]].descriptor;
-                let decoded = gs_value::decode_field_metered(output,directory,j,descriptor,s.work,s.polling,gs_polling::poll);
-                status = decoded.status; if status == 0 { gs_vector_pool::push_reserved(s.values,decoded.value); }
-            }
+        let admitted = gs_vector_pool::reserve_checked_metered(s.values,gs_engine_runtime::statement_accounting.values,
+            gs_engine_runtime::broker,fields.count,s.work,s.polling,gs_polling::poll);
+        status = admitted.status;
+        if status != 0 { s.diagnostic.query = gs_query_execute::memory_error(admitted); }
+    }
+    // Reborrow by handle so Goose can prove the data originates in the
+    // runtime slab, not in one of backend's invocation-local input slices.
+    let root = gs_engine_runtime::executions.contexts[xi].states[plan.root].output;
+    let borrowed = gs_slab::view(gs_engine_runtime::slab,gs_engine_runtime::broker,root);
+    if status == 0 { status = borrowed.status; }
+    if status == 0 {
+        let bytes = borrowed.bytes[..row.bytes.len];
+        let directory = gs_value::validate_directory_metered(bytes,s.work,s.polling,gs_polling::poll);
+        status = directory.status;
+        if status == 0 && directory.fields != fields.count { status = gs_value::TYPE; }
+        for j in fields.count {
+            if status != 0 { break; }
+            let descriptor = plan.fields[plan.ids[fields.start + j]].descriptor;
+            let decoded = gs_value::decode_field_metered(bytes,directory,j,descriptor,s.work,s.polling,gs_polling::poll);
+            status = decoded.status; if status == 0 { gs_vector_pool::push_reserved(s.values,decoded.value); }
         }
     }
     if status != 0 {
@@ -188,7 +200,20 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
         return close(h);
     }
     gs_statement_metrics::drain_work(s.metrics,s.work);
-    s.output_admitted = false; s.state = gs_statement_pool::ROW; return Result {};
+    s.state = gs_statement_pool::ROW; return Result {};
+}
+// Resolve a retained projection against this statement's pinned plan; another
+// statement may have replaced the shared plan view between Arrow calls.
+fn visit_projection<Take>(h: gs_statement_pool::Handle) -> i32 {
+    let i = statement_index(h); if i < 0 { return gs_memory::MISUSE; }
+    let s .= gs_engine_runtime::statements.contexts[i];
+    let xi = gs_query_execute::runtime_index(gs_engine_runtime::executions,gs_engine_runtime::broker,s.cursor);
+    if xi < 0 || s.state != gs_statement_pool::ROW { return gs_memory::MISUSE; }
+    var plan = gs_plan_store::empty(gs_engine_runtime::plans);
+    let status = gs_plan_store::view(gs_engine_runtime::plans,gs_engine_runtime::broker,s.plan,plan);
+    if status != 0 { return status; }
+    return gs_query_source::visit_projection(gs_engine_runtime::sources,gs_engine_runtime::broker,plan,
+        gs_engine_runtime::executions.contexts[xi].identity,s.source_batch,Take);
 }
 fn close_resources(h: gs_statement_pool::Handle, keep_spill: bool) -> Result {
     let i = statement_index(h,true); if i < 0 { return Result { diagnostic: gs_query_execute::Diagnostic { status: gs_memory::MISUSE } }; }
@@ -199,6 +224,12 @@ fn close_resources(h: gs_statement_pool::Handle, keep_spill: bool) -> Result {
         let xi = gs_query_execute::runtime_index(gs_engine_runtime::executions,gs_engine_runtime::broker,s.cursor);
         let ri = gs_temporary::run_index(gs_engine_runtime::runs,gs_engine_runtime::broker,s.spill);
         if xi < 0 || ri < 0 || hi < 0 { return Result { diagnostic: gs_query_execute::retain(result,gs_query_execute::Diagnostic { status: gs_memory::MISUSE }) }; }
+        // Invalidate statement views before releasing the root slab, including
+        // when reset/finalize interrupts a row or a retained source wave.
+        if s.values.len != 0 || s.source_batch.rows != 0 {
+            let cleared = gs_statement_pool::clear_output(gs_engine_runtime::statements,gs_engine_runtime::broker,h);
+            result = gs_query_execute::retain(result,gs_query_execute::Diagnostic { status: cleared });
+        }
         let x .= gs_engine_runtime::executions.contexts[xi];
         fn source_close(polling: gs_polling::Native&, identity: gs_query_execute::Identity, cursor: u64,
             primary: gs_query_execute::Diagnostic) -> gs_query_execute::Diagnostic {
@@ -288,6 +319,7 @@ fn backend(h: gs_statement_pool::Handle, plan: const gs_relational::View&, table
     let bound = gs_vector_pool::items(gs_engine_runtime::bindings.contexts[bi].values);
     if plan.parameters.len > bound.len { return backend_error(gs_memory::MISUSE); }
     let parameters = bound[..plan.parameters.len];
+    var json = gs_json::Budget { gs_engine_runtime::broker,h.owner };
     fn source_open<F>(polling: gs_polling::Native&, identity: gs_query_execute::Identity, node_id: i64, node: gs_relational::Node,
         source: gs_relational::Source, args: const gs_value::Value[:], meter: gs_work::Meter&) -> gs_query_execute::Opened {
         let entered = gs_pager::set_operation(gs_engine_runtime::pager,c.database,meter,polling,s.io);
@@ -302,12 +334,13 @@ fn backend(h: gs_statement_pool::Handle, plan: const gs_relational::View&, table
         }
         return result;
     }
-    fn source_next<F>(polling: gs_polling::Native&, identity: gs_query_execute::Identity, cursor: u64, output: u8[:], meter: gs_work::Meter&) -> gs_query_execute::Pulled {
+    fn source_next<F>(polling: gs_polling::Native&, identity: gs_query_execute::Identity, cursor: u64,
+        output: u8[:], meter: gs_work::Meter&, demand: gs_query_execute::Demand) -> gs_query_execute::Pulled {
         let entered = gs_pager::set_operation(gs_engine_runtime::pager,c.database,meter,polling,s.io);
         if entered != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::Diagnostic { status: entered } }; }
         var result = gs_query_source::next(gs_engine_runtime::sources,gs_engine_runtime::source_accounting,gs_engine_runtime::broker,
             gs_engine_runtime::pager,gs_engine_runtime::hosts.contexts[hi],gs_engine_runtime::tracker,gs_engine_runtime::programs,
-            tables,s.schema_epoch,identity,cursor,output,gs_engine_runtime::json,s.clock,meter,polling,F);
+            tables,s.schema_epoch,plan,identity,cursor,output,json,s.clock,meter,polling,demand,F);
         s.io = gs_pager::operation(gs_engine_runtime::pager,c.database).io;
         if result.diagnostic.status != 0 { result.diagnostic = gs_query_execute::retain(result.diagnostic,capture_report(h,identity,cursor,meter,polling)); }
         return result;
@@ -335,17 +368,17 @@ fn backend(h: gs_statement_pool::Handle, plan: const gs_relational::View&, table
         evaluated = gs_query_execute::expression(gs_engine_runtime::broker,gs_engine_runtime::execution_accounting,gs_engine_runtime::slab,
             gs_engine_runtime::tracker,gs_engine_runtime::runs.runs[ri],c.quota,gs_engine_runtime::rows,gs_engine_runtime::hashes,
             gs_engine_runtime::sorts,gs_engine_runtime::executions.contexts[xi],plan,request.expression,fields,values,parameters,output,
-            gs_engine_runtime::json,s.clock,s.work,s.polling,s.io,source_open,source_next,source_close,source_call,gs_polling::poll);
+            json,s.clock,s.work,s.polling,s.io,source_open,source_next,source_close,source_call,gs_polling::poll);
         row.diagnostic = evaluated.diagnostic;
     } else if request.kind == gs_query_execute::OP_SOURCE {
         row = gs_query_execute::step_source_bound(gs_engine_runtime::broker,gs_engine_runtime::execution_accounting,gs_engine_runtime::slab,
             gs_engine_runtime::tracker,gs_engine_runtime::runs.runs[ri],c.quota,gs_engine_runtime::rows,gs_engine_runtime::hashes,
-            gs_engine_runtime::sorts,gs_engine_runtime::executions.contexts[xi],plan,fields,values,parameters,gs_engine_runtime::json,s.clock,s.work,s.polling,s.io,
+            gs_engine_runtime::sorts,gs_engine_runtime::executions.contexts[xi],plan,fields,values,parameters,json,s.clock,s.work,s.polling,s.io,
             source_open,source_next,source_close,source_call,gs_polling::poll);
     } else {
         row = gs_query_execute::step(gs_engine_runtime::broker,gs_engine_runtime::execution_accounting,gs_engine_runtime::slab,
             gs_engine_runtime::tracker,gs_engine_runtime::runs.runs[ri],c.quota,gs_engine_runtime::rows,gs_engine_runtime::hashes,
-            gs_engine_runtime::sorts,gs_engine_runtime::executions.contexts[xi],plan,parameters,gs_engine_runtime::json,s.clock,s.work,s.polling,s.io,
+            gs_engine_runtime::sorts,gs_engine_runtime::executions.contexts[xi],plan,parameters,json,s.clock,s.work,s.polling,s.io,request.batch_rows,
             source_open,source_next,source_close,source_call,gs_polling::poll);
     }
     let captured = s.diagnostic.query; s.diagnostic.query = row.diagnostic;

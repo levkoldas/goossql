@@ -6,6 +6,7 @@ URLs and SHA256 pins are checked before extraction; no pip/global installs.
 """
 import argparse
 from contextlib import closing
+from importlib.machinery import PathFinder
 import json
 from pathlib import Path
 import platform
@@ -58,7 +59,10 @@ def install(tools):
 
 
 def check_tools(tools, backend):
-    pin = pins()[backend]
+    return _checked_artifact(tools, backend, pins()[backend])
+
+
+def _checked_artifact(tools, backend, pin):
     artifact = tools / Path(pin["url"]).name
     if not artifact.is_file() or dataset.file_digest(artifact) != pin["sha256"]:
         raise ValueError(f"missing/content-mismatched pinned {backend} artifact: {artifact}")
@@ -97,18 +101,51 @@ def write_h2_input(directory, manifest, destination):
                             stream.write(encoded)
 
 
-def duckdb_run(args):
-    artifact = check_tools(args.tools, "duckdb")
-    location = args.tools / "duckdb"
-    # Verify every extracted module against the pinned wheel, not just its version.
+def load_duckdb(tools):
+    """Load the repository-pinned wheel and return its verified provenance."""
+    pin = pins()["duckdb"]
+    artifact = _checked_artifact(tools, "duckdb", pin)
+    location = (tools / "duckdb").resolve()
+    # Verify the complete extraction, including the native extension.
     with zipfile.ZipFile(artifact) as archive:
         for item in archive.infolist():
-            if not item.is_dir() and (location / item.filename).read_bytes() != archive.read(item):
-                raise ValueError(f"DuckDB extracted content mismatch: {item.filename}")
+            if item.is_dir():
+                continue
+            with (location / item.filename).open("rb") as extracted, archive.open(item) as bundled:
+                while block := bundled.read(1048576):
+                    if extracted.read(len(block)) != block:
+                        raise ValueError(f"DuckDB extracted content mismatch: {item.filename}")
+                if extracted.read(1):
+                    raise ValueError(f"DuckDB extracted content mismatch: {item.filename}")
+        # An import must resolve to wheel content, not a global install or
+        # a shadow module in the extraction directory.
+        for name in ("duckdb", "_duckdb"):
+            spec = PathFinder.find_spec(name, [str(location)])
+            if spec is None or spec.origin is None or Path(spec.origin).relative_to(location).as_posix() not in archive.namelist():
+                raise ValueError(f"{name} import does not resolve to the pinned DuckDB extraction")
+            if name in sys.modules and getattr(sys.modules[name], "__file__", None) != spec.origin:
+                raise ValueError(f"{name} already loaded from outside the pinned DuckDB extraction")
+
     sys.path.insert(0, str(location))
-    import duckdb
-    if duckdb.__version__ != pins()["duckdb"]["version"]:
+    try:
+        import duckdb
+    finally:
+        sys.path.pop(0)
+    if duckdb.__version__ != pin["version"]:
         raise ValueError("DuckDB version mismatch")
+    return duckdb, {
+        "backend": "duckdb",
+        "version": duckdb.__version__,
+        "engine_version": duckdb.__duckdb_version__,
+        "artifact": str(artifact.resolve()),
+        "sha256": pin["sha256"],
+        "source": pin["url"],
+        "python": sys.version,
+    }
+
+
+def duckdb_run(args):
+    duckdb, _ = load_duckdb(args.tools)
     manifest = json.loads((args.dataset / "manifest.json").read_text())
     fields = args.workload.read_text(encoding="utf-8").rstrip("\n").split("\t")
     name, setup, measured, teardown = fields
@@ -138,22 +175,24 @@ def duckdb_run(args):
             calibrations.append(time.perf_counter_ns() - start)
         def execute_fixture():
             result_digest(connection, setup, hash_results=False, duckdb=True)
-            try:
-                return result_digest(connection, measured, duckdb=True)
-            finally:
-                result_digest(connection, teardown, hash_results=False, duckdb=True)
+            result = result_digest(connection, measured, duckdb=True)
+            result_digest(connection, teardown, hash_results=False, duckdb=True)
+            return result
         expected = execute_fixture()
-        samples = []
+        samples, verifications = [], []
         for _ in range(args.repetitions):
             result_digest(connection, setup, hash_results=False, duckdb=True)
             start = time.perf_counter_ns()
-            result_digest(connection, measured, hash_results=False, duckdb=True)
+            timed = result_digest(connection, measured, hash_results=False, duckdb=True)
             samples.append(time.perf_counter_ns() - start)
             result_digest(connection, teardown, hash_results=False, duckdb=True)
-            if execute_fixture() != expected:
-                raise ValueError("DuckDB result changed across repetitions")
+            verified = execute_fixture()
+            if verified != expected or timed["rows"] != verified["rows"]:
+                raise ValueError("DuckDB timed drain or independently replayed result changed across repetitions")
+            verifications.append({**verified, "timed_rows": timed["rows"]})
         record = {"name": name, "backend": "duckdb", "mode": args.mode, "status": "ok", "rawsamples_ns": samples, **expected,
-                  "runtime_options": options, "frontend": "Python DB-API execute+bounded row drain, wrapper-inclusive; not native C performance",
+                  "repetitions_requested": args.repetitions, "verification_samples": verifications,
+                  "runtime_options": options, "frontend": "Python relational SQL+bounded row drain, wrapper-inclusive; not native C performance",
                   "wrapper_calibration": {"case": "1000 execute/fetch SELECT 1 calls; includes engine work; no subtraction", "rawsamples_ns": calibrations},
                   "cache_state": {"engine": "warm after untimed validation", "os": "uncontrolled; preload warms OS; not cold"},
                   "durability": "non-durable memory" if args.mode == "memory" else "DuckDB default WAL synchronized transaction mode; different contract, not qualified hardware",

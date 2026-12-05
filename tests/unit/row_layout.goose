@@ -20,7 +20,7 @@ fn main() {
     let values = [integer(99),integer(22)]; var bytes: u8[256] = [0;256];
     let size = gs_value::row_size(values); assert(size.status == 0 && gs_value::encode_row(values,bytes[..size.bytes]) == 0);
     var output: gs_value::Value[3] = [gs_value::Value {};3];
-    assert(gs_row_layout::decode_metered(old,bytes[..size.bytes],output,meter,context,gs_work::uninterrupted) == 0);
+    assert(gs_row_layout::decode_metered(old,bytes[..size.bytes],output,meter,context,gs_work::uninterrupted).status == 0);
     assert(output[0].integer == 22 && output[1].bytes == "added default" && output[2].integer == 99);
     // A later layout explicitly stores NULL for the added column: absence and
     // stored NULL are different, and stale output values cannot leak forward.
@@ -32,7 +32,7 @@ fn main() {
         bindings: bindings, defaults: defaults, ordinals: ordinals };
     let second = [integer(23),gs_value::Value { descriptor: text },integer(100)]; let second_size = gs_value::row_size(second);
     assert(second_size.status == 0 && gs_value::encode_row(second,bytes[..second_size.bytes]) == 0);
-    assert(gs_row_layout::decode_metered(next,bytes[..second_size.bytes],output,meter,context,gs_work::uninterrupted) == 0);
+    assert(gs_row_layout::decode_metered(next,bytes[..second_size.bytes],output,meter,context,gs_work::uninterrupted).status == 0);
     assert(output[0].integer == 23 && output[1].is_null && output[1].descriptor.tag == gs_value::TEXT && output[2].integer == 100);
     var scratch_ordinals: i64[3] = [0;3];
     gs_page::write_u64(header,24,5);
@@ -46,6 +46,15 @@ fn main() {
     // Row directories alone do not license a different durable layout.
     let narrow = [integer(1)]; let narrow_size = gs_value::row_size(narrow);
     assert(narrow_size.status == 0 && gs_value::encode_row(narrow,bytes[..narrow_size.bytes]) == 0);
-    assert(gs_row_layout::decode_metered(next,bytes[..narrow_size.bytes],output,meter,context,gs_work::uninterrupted) == gs_schema_expression::CORRUPT);
+    assert(gs_row_layout::decode_metered(next,bytes[..narrow_size.bytes],output,meter,context,gs_work::uninterrupted).status == gs_schema_expression::CORRUPT);
+    let needed = [true,false,false];
+    assert(gs_value::encode_row(second,bytes[..second_size.bytes]) == 0);
+    assert(gs_row_layout::decode_metered(next,bytes[..second_size.bytes],output,meter,context,needed,gs_work::uninterrupted).status == 0);
+    assert(output[0].integer == 23 && !output[0].is_null);
+    // The selected BIGINT span still lies within the row. The later,
+    // unselected offset must nevertheless be checked.
+    assert(gs_page::write_u32(bytes,20,0xffffffff) == 0);
+    assert(gs_row_layout::decode_metered(next,bytes[..second_size.bytes],output,meter,context,needed,gs_work::uninterrupted).status ==
+        gs_schema_expression::CORRUPT);
     print("durable row layout: stable-ID permutation, absent defaults, stored NULL, corrupt layouts and metered preparation passed");
 }

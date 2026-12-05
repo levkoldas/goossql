@@ -20,12 +20,13 @@ const SPLIT: u8 = 1;
 const SORT: u8 = 2;
 const MAX_DEPTH: i64 = 4;
 struct Handle { runtime: u64 = 0, invocation: u64 = 0, index: i64 = -1, generation: u64 = 0 }
-struct Result { status: i32 = 0, handle: Handle = Handle {} }
+struct Result { status: i32 = 0, handle: Handle = Handle {}, subcode: u32 = 0, cleanup_status: i32 = 0 }
 struct Entry { hash: u64 = 0, ordinal: u64 = 0, next: i64 = -1 }
 struct Index {
-    active: bool = false, generation: u64 = 1, invocation: u64 = 0,
+    active: bool = false, generation: u64 = 0, invocation: u64 = 0,
     owner: gs_memory::Handle = gs_memory::Handle {}, retained: gs_memory::RetainedOwner = gs_memory::RetainedOwner {},
     heads: i64 = 0, entries: i64 = 0, buckets: i64 = 0, capacity: i64 = 0,
+    head_cells: i64 = 0, entry_cells: i64 = 0,
     used: i64 = 0, charge: u64 = 0, key0: u64 = 0, key1: u64 = 0, mode: i32 = 0
 }
 root struct HashIndex {
@@ -42,47 +43,104 @@ fn index(p: const HashIndex&, h: Handle) -> i64 {
     let s = p.indexes[h.index];
     return if s.active && s.generation == h.generation && s.invocation == h.invocation { h.index } else { -1 };
 }
-// capacity bounds ALL retained duplicates, not distinct keys. buckets is any
-// positive power of two; one bucket is legal and useful for collision testing.
-// Reopening reuses an inactive equally-shaped slot, including its retained lease.
-// The entire directory workspace, including its descriptor, is charged QUERY.
-// The caller chooses capacity/buckets within its Options.memory_bytes grant.
-fn open(b: gs_memory::Broker&, p: HashIndex&, owner: gs_memory::Handle, runtime: u64, invocation: u64,
-        capacity: i64, buckets: i64, key0: u64, key1: u64, mode: i32) -> Result {
+const DIRECTORY_CHARGE: u64 = 256;
+const HEAD_CHARGE: u64 = 8;
+const JOIN_ENTRY_CHARGE: u64 = 24;
+
+fn admit(b: gs_memory::Broker&, owner: gs_memory::Handle, bytes: u64) -> gs_error::Code {
+    let reservation = gs_memory::reserve(b,owner,gs_memory::QUERY,bytes,bytes);
+    if reservation.status != 0 { return gs_error::Code { status: reservation.status, subcode: reservation.subcode }; }
+    var token = reservation.handle;
+    return gs_error::Code { status: gs_memory::commit(b,token) };
+}
+fn grow<T,C,Poll>(b: gs_memory::Broker&, owner: gs_memory::Handle, cells: T[>..]&, allocated: i64&, charge: u64&,
+    wanted: i64, width: u64, initial: T, meter: gs_work::Meter&, context: C&) -> gs_error::Code {
+    while allocated < wanted {
+        let count = min(1024,wanted - allocated);
+        if !gs_work::spend(meter,context,count as u64,Poll) { return gs_error::Code { status: meter.status }; }
+        let admitted = admit(b,owner,count as u64 * width); if admitted.status != 0 { return admitted; }
+        for i in count { cells.push(initial); }
+        allocated += count; charge += count as u64 * width;
+    }
+    return gs_error::Code {};
+}
+// A cancelled construction never publishes a handle. Each initialized extent
+// is still charged, reusable immediately if large enough, and can grow on a
+// later invocation only while both of its backing arrays end at the tail.
+// Metadata and directory cells are bounded by QUERY; the free scan, growth and
+// clearing of active buckets all consume the authoritative work meter.
+fn open<C,Poll>(b: gs_memory::Broker&, p: HashIndex&, owner: gs_memory::Handle, runtime: u64, invocation: u64,
+        capacity: i64, buckets: i64, key0: u64, key1: u64, mode: i32, meter: gs_work::Meter&, context: C&) -> Result {
     if runtime == 0 || invocation == 0 || gs_memory::connection_index(b,owner) < 0 ||
        (p.runtime != 0 && (p.runtime != runtime || p.broker != b.identity)) || capacity < 0 ||
-       buckets < 1 || (buckets & (buckets - 1)) != 0 || mode < gs_equivalence::PREDICATE || mode > gs_equivalence::UNIQUE { return Result { status: MISUSE }; }
-    if capacity as u64 > (gs_memory::MAX_LIMIT - 256) / 24 || buckets as u64 > (gs_memory::MAX_LIMIT - 256 - capacity as u64 * 24) / 8 { return Result { status: LIMIT }; }
-    let charge = 256 + capacity as u64 * 24 + buckets as u64 * 8;
-    var slot: i64 = -1;
+       buckets < 1 || (buckets & (buckets - 1)) != 0 || mode < gs_equivalence::PREDICATE || mode > gs_equivalence::UNIQUE {
+        return Result { status: MISUSE };
+    }
+    if capacity as u64 > (gs_memory::MAX_LIMIT - DIRECTORY_CHARGE) / JOIN_ENTRY_CHARGE ||
+       buckets as u64 > (gs_memory::MAX_LIMIT - DIRECTORY_CHARGE - capacity as u64 * JOIN_ENTRY_CHARGE) / HEAD_CHARGE {
+        return Result { status: LIMIT };
+    }
+    var slot: i64 = -1; var tail: i64 = -1;
+    let retained = gs_memory::retained_owner(b,owner);
     for i in p.indexes.len {
-        if !p.indexes[i].active && p.indexes[i].generation < gs_memory::MAX_GENERATION &&
-           p.indexes[i].capacity == capacity && p.indexes[i].buckets == buckets { slot = i; break; }
+        if !gs_work::spend(meter,context,1,Poll) { return Result { status: meter.status }; }
+        let old = p.indexes[i];
+        if old.active || old.generation == gs_memory::MAX_GENERATION { continue; }
+        let owned = gs_memory::same_retained(old.retained,retained);
+        let exact = old.head_cells == buckets && old.entry_cells == capacity;
+        if old.head_cells >= buckets && old.entry_cells >= capacity && (owned || exact) {
+            if slot < 0 || old.charge < p.indexes[slot].charge { slot = i; }
+            if exact { break; }
+        } else if (owned || (old.head_cells <= buckets && old.entry_cells <= capacity)) &&
+            old.heads + old.head_cells == p.heads.len && old.entries + old.entry_cells == p.entries.len {
+            tail = i;
+        }
     }
-    var first_head = p.heads.len; var first_entry = p.entries.len; var generation: u64 = 1;
-    if slot >= 0 {
-        let old = p.indexes[slot];
-        let status = if gs_memory::same_retained(old.retained,gs_memory::retained_owner(b,owner)) {
-            gs_memory::reuse_live(b,owner,gs_memory::QUERY,charge)
-        } else { gs_memory::transfer_retained(b,old.retained,gs_memory::QUERY,owner,gs_memory::QUERY,charge,charge) };
-        if status != 0 { return Result { status: status }; }
-        first_head = old.heads; first_entry = old.entries; generation = old.generation + 1;
+    if slot < 0 { slot = tail; }
+    let old = if slot >= 0 { p.indexes[slot] } else { Index {} };
+    let heads = max(0,buckets - old.head_cells) as u64;
+    let entries = max(0,capacity - old.entry_cells) as u64;
+    if heads > gs_memory::MAX_LIMIT / HEAD_CHARGE - p.heads.len as u64 ||
+       entries > gs_memory::MAX_LIMIT / JOIN_ENTRY_CHARGE - p.entries.len as u64 ||
+       (slot < 0 && p.indexes.len as u64 >= gs_memory::MAX_LIMIT / DIRECTORY_CHARGE) { return Result { status: LIMIT }; }
+    let needed = heads * HEAD_CHARGE + entries * JOIN_ENTRY_CHARGE + (if slot < 0 { DIRECTORY_CHARGE } else { 0 });
+    if needed > gs_memory::available(b,owner,gs_memory::QUERY) {
+        return Result { status: LIMIT, subcode: gs_error::QUERY_MEMORY };
+    }
+    if slot < 0 {
+        if !gs_work::spend(meter,context,1,Poll) { return Result { status: meter.status }; }
+        let admitted = admit(b,owner,DIRECTORY_CHARGE);
+        if admitted.status != 0 { return Result { status: admitted.status, subcode: admitted.subcode }; }
+        slot = p.indexes.len;
+        p.indexes.push(Index { heads: p.heads.len, entries: p.entries.len, charge: DIRECTORY_CHARGE });
     } else {
-        let admission = gs_memory::reserve(b,owner,gs_memory::QUERY,charge,charge);
-        if admission.status != 0 { return Result { status: admission.status }; }
-        var reservation = admission.handle;
-        let status = gs_memory::commit(b,reservation);
-        if status != 0 { return Result { status: status }; }
-        slot = p.indexes.len; p.indexes.push(Index {});
-        for i in buckets { p.heads.push(-1); }
-        for i in capacity { p.entries.push(Entry {}); }
+        let status = if gs_memory::same_retained(old.retained,retained) {
+            gs_memory::reuse_live(b,owner,gs_memory::QUERY,old.charge)
+        } else { gs_memory::transfer_retained(b,old.retained,gs_memory::QUERY,owner,gs_memory::QUERY,old.charge,old.charge) };
+        if status != 0 { return Result { status: status, subcode: if status == LIMIT { gs_error::QUERY_MEMORY } else { 0 } }; }
     }
-    for i in buckets { p.heads[first_head + i] = -1; }
     p.runtime = runtime; p.broker = b.identity;
-    p.indexes[slot] = Index { active: true, generation: generation, invocation: invocation,
-        owner: owner, retained: gs_memory::retained_owner(b,owner), heads: first_head, entries: first_entry,
-        buckets: buckets, capacity: capacity, charge: charge, key0: key0, key1: key1, mode: mode };
-    return Result { handle: Handle { runtime,invocation,slot,generation } };
+    let item .= p.indexes[slot];
+    item.owner = owner; item.retained = retained;
+    var status = grow(b,owner,p.heads,item.head_cells,item.charge,buckets,HEAD_CHARGE,-1 as i64,meter,context,Poll);
+    if status.status == 0 {
+        status = grow(b,owner,p.entries,item.entry_cells,item.charge,capacity,JOIN_ENTRY_CHARGE,Entry {},meter,context,Poll);
+    }
+    let stale_heads = min(old.head_cells,buckets); var reset: i64 = 0;
+    while status.status == 0 && reset < stale_heads {
+        let count = min(1024,stale_heads - reset);
+        if !gs_work::spend(meter,context,count as u64,Poll) { status.status = meter.status; break; }
+        for i in count { p.heads[item.heads + reset + i] = -1; }
+        reset += count;
+    }
+    if status.status != 0 {
+        let cleanup = gs_memory::release_live(b,owner,gs_memory::QUERY,item.charge);
+        return Result { status: status.status, subcode: status.subcode, cleanup_status: cleanup };
+    }
+    item.active = true; item.generation += 1; item.invocation = invocation;
+    item.buckets = buckets; item.capacity = capacity; item.used = 0;
+    item.key0 = key0; item.key1 = key1; item.mode = mode;
+    return Result { handle: Handle { runtime,invocation,slot,item.generation } };
 }
 fn close(b: gs_memory::Broker&, p: HashIndex&, h: Handle&) -> i32 {
     let i = index(p,h);
@@ -91,6 +149,31 @@ fn close(b: gs_memory::Broker&, p: HashIndex&, h: Handle&) -> i32 {
     if status != 0 { return status; }
     p.indexes[i].active = false; h = Handle {}; return 0;
 }
+fn link(p: HashIndex&, i: i64, hash: u64, ordinal: u64) {
+    let s = p.indexes[i];
+    let bucket = s.heads + (hash & (s.buckets - 1) as u64) as i64;
+    p.entries[s.entries + s.used] = Entry { hash: hash, ordinal: ordinal, next: p.heads[bucket] };
+    p.heads[bucket] = s.used; p.indexes[i].used += 1;
+}
+
+// Resize only the directory. Row values stay in the owning spool and we
+// reuse the cached hashes, as in DuckDB's two-part hash table:
+// https://duckdb.org/2022/03/07/aggregate-hashtable
+// The caller owns both generations until copying and old-index close succeed.
+fn rehash<C,Poll>(p: HashIndex&, previous: Handle, replacement: Handle, meter: gs_work::Meter&, context: C&) -> i32 {
+    let source = index(p,previous); let destination = index(p,replacement);
+    if source < 0 || destination < 0 || source == destination || previous.invocation != replacement.invocation { return MISUSE; }
+    let old = p.indexes[source]; let fresh = p.indexes[destination];
+    if !gs_memory::same(old.owner,fresh.owner) || old.key0 != fresh.key0 || old.key1 != fresh.key1 ||
+       old.mode != fresh.mode || fresh.used != 0 || fresh.capacity < old.used { return MISUSE; }
+    for i in old.used {
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+        let entry = p.entries[old.entries + i];
+        link(p,destination,entry.hash,entry.ordinal);
+    }
+    return 0;
+}
+
 fn insert<C,Poll>(p: HashIndex&, h: Handle, row: const u8[:], ordinal: u64,
                   types: const gs_value::Type[:], columns: const i64[:], scratch: gs_value::Value[:],
                   meter: gs_work::Meter&, context: C&) -> i32 {
@@ -101,9 +184,7 @@ fn insert<C,Poll>(p: HashIndex&, h: Handle, row: const u8[:], ordinal: u64,
     if hash.has_null && s.mode != gs_equivalence::GROUPING { return 0; }
     if s.used == s.capacity { return LIMIT; }
     if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-    let bucket = s.heads + (hash.value & (s.buckets - 1) as u64) as i64;
-    p.entries[s.entries + s.used] = Entry { hash: hash.value, ordinal: ordinal, next: p.heads[bucket] };
-    p.heads[bucket] = s.used; p.indexes[i].used += 1; return 0;
+    link(p,i,hash.value,ordinal); return 0;
 }
 fn begin<C,Poll>(p: const HashIndex&, h: Handle, row: const u8[:], types: const gs_value::Type[:],
                  columns: const i64[:], scratch: gs_value::Value[:], meter: gs_work::Meter&, context: C&) -> Cursor {

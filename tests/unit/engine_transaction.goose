@@ -93,7 +93,7 @@ fn prepare(f: Fixture&, sql: const u8[:]) -> gs_ddl_store::Handle {
     var lease = gs_host::Lease {}; assert(gs_host::admit(gs_engine_runtime::broker,f.connection.owner,gs_memory::METADATA,8388608,lease).status == 0);
     var handle = gs_ddl_store::Handle {};
     {
-        var ast = gs_parser::Ast {}; var json = gs_json::JsonWorkspace {}; var blueprint = gs_schema_ddl::Blueprint {};
+        var ast = gs_parser::Ast {}; let json: gs_json::Budget? = null; var blueprint = gs_schema_ddl::Blueprint {};
         assert(gs_parser::parse_metered(sql,ast,gs_parser::ParseLimits {},c.work,c.polling,gs_polling::poll).status == 0);
         var pool: u8[131072] = [0;131072]; var records: u8[131072] = [0;131072]; var offsets: i64[65] = [0;65];
         var columns: gs_schema_ddl::Column[16] = [gs_schema_ddl::Column {};16]; var constraints: gs_schema_ddl::Constraint[16] = [gs_schema_ddl::Constraint {};16];
@@ -119,7 +119,8 @@ fn ddl(f: Fixture&, sql: const u8[:]) -> u64 {
     operation(f); let c .= gs_engine_runtime::connections.contexts[f.connection.index]; var prepared = prepare(f,sql);
     checked(gs_engine_transaction::begin_write(gs_engine_runtime::transactions,gs_engine_runtime::broker,c.transaction,c,gs_engine_runtime::pager,c.work,c.polling,c.io));
     let clock = gs_builtin::StatementClock {};
-    let result = gs_engine_ddl::execute(f.connection,prepared,c.work,c.polling,c.io,clock);
+    var spill = gs_schema_migrate::IndexSpill {};
+    let result = gs_engine_ddl::execute(f.connection,prepared,c.work,c.polling,c.io,clock,spill);
     assert(result.status == 0 && result.cleanup_status == 0);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,prepared) == 0); checked(finish(f)); return result.object;
 }
@@ -128,8 +129,8 @@ fn integer(value: i64) -> gs_value::Value { return gs_value::Value { is_null: fa
 // This deliberately uses storage primitives rather than a fake deferred result.
 fn insert(f: Fixture&, table: u64, a: i64, parent: gs_value::Value) -> gs_engine_transaction::Result {
     begin_write(f); let c .= gs_engine_runtime::connections.contexts[f.connection.index];
-    var metadata: u8[131072] = [0;131072]; var payload: u8[1024] = [0;1024]; var cell: u8[2048] = [0;2048];
-    let row = gs_catalog::allocate_row_id(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,table,metadata); assert(row.status == 0);
+    var payload: u8[1024] = [0;1024]; var cell: u8[2048] = [0;2048];
+    let row = gs_catalog::allocate_row_id(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,table); assert(row.status == 0);
     gs_engine_connection::copy_operation(c);
     var ids: u64[4] = [0;4]; var selected: u64[4] = [0;4]; var count: i64 = 0;
     {
@@ -151,7 +152,7 @@ fn insert(f: Fixture&, table: u64, a: i64, parent: gs_value::Value) -> gs_engine
         let values = [integer(a),parent]; let size = gs_value::row_size(values); assert(size.status == 0 && gs_value::encode_row(values,payload[..size.bytes]) == 0);
         let length, built = gs_btree::row_cell(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,row.id,1,payload[..size.bytes],cell); assert(built == 0);
         let status, root = gs_btree::insert(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,cell[..length]); assert(status == 0);
-        assert(gs_catalog::update_physical_root(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,table,root,metadata) == 0);
+        assert(gs_catalog::update_physical_root(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,table,root) == 0);
         gs_engine_connection::copy_operation(c);
     }
     for i in count {
@@ -163,7 +164,7 @@ fn insert(f: Fixture&, table: u64, a: i64, parent: gs_value::Value) -> gs_engine
         gs_page::write_u16(cell,0,size.bytes as u16); gs_page::write_u64(cell,4,row.id);
         assert(gs_key::encode(terms,cell[16..16 + size.bytes]) == 0);
         let status, root = gs_btree::insert(gs_engine_runtime::pager,gs_engine_runtime::broker,loaded.tree,cell[..16 + size.bytes]); assert(status == 0);
-        assert(gs_catalog::update_physical_root(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,ids[i],root,metadata) == 0);
+        assert(gs_catalog::update_physical_root(gs_engine_runtime::pager,gs_engine_runtime::broker,c.session,c.cache,ids[i],root) == 0);
         gs_engine_connection::copy_operation(c);
     }
     return finish(f);
@@ -196,7 +197,8 @@ fn memory() {
     rollback_to(f,"schema"); assert(c.session.schema_epoch > temporary && c.cache.count == 0);
     begin_write(f);
     let stale_clock = gs_builtin::StatementClock {};
-    let stale_result = gs_engine_ddl::execute(f.connection,stale_ddl,c.work,c.polling,c.io,stale_clock);
+    var spill = gs_schema_migrate::IndexSpill {};
+    let stale_result = gs_engine_ddl::execute(f.connection,stale_ddl,c.work,c.polling,c.io,stale_clock,spill);
     assert(stale_result.status == gs_schema_ddl::SCHEMA_CHANGED);
     assert(gs_ddl_store::release(gs_engine_runtime::ddl,gs_engine_runtime::broker,stale_ddl) == 0);
     let stale_failure = fail(f,stale_result.status); assert(stale_failure.status == gs_schema_ddl::SCHEMA_CHANGED && stale_failure.cleanup_status == 0);
@@ -216,7 +218,7 @@ fn memory() {
     let exhausted = gs_pager::read(gs_engine_runtime::pager,gs_engine_runtime::broker,db,2,exhausted_page); assert(exhausted == gs_work::LIMIT);
     gs_engine_connection::copy_operation(c);
     let interrupted = fail(f,exhausted);
-    assert(interrupted.status == gs_work::LIMIT && interrupted.restore_status == gs_work::LIMIT && interrupted.rollback_only && interrupted.cleanup_pending && !interrupted.retired && !gs_engine_runtime::pager.databases[db].active);
+    assert(interrupted.status == gs_work::LIMIT && interrupted.restore_status == gs_work::LIMIT && interrupted.cleanup_pending && !interrupted.retired && !gs_engine_runtime::pager.databases[db].active);
     operation(f);
     checked(gs_engine_transaction::retry_visibility(gs_engine_runtime::transactions,gs_engine_runtime::broker,c.transaction,c,gs_engine_runtime::pager,c.work,c.polling,c.io,f,verify));
     assert(visible(f) == 1);

@@ -1,3 +1,4 @@
+import .error;
 import .query_compile;
 namespace gs_mutation_compile;
 
@@ -85,13 +86,12 @@ fn collect_metered<C,Poll>(source: const u8[:], ast: gs_parser::Ast&, statement:
         storage.references[result.references] = gs_query_catalog::Binding { node: node, object_id: result.table, column_id: column, descriptor: descriptor, used: true };
         result.references += 1;
     }
-    fn ordinal(node: i64, writable: bool) -> i64 {
+    fn ordinal(node: i64) -> i64 {
         let spelling = name(node); if result.diagnostic.status != 0 { return -1; }
         for i in result.columns {
             if !spend() { return -1; }
             let column = storage.columns[i];
             if !column.dropped && gs_catalog::equal(text(column.name),text(spelling)) {
-                if writable && column.generated != 0 { fail(gs_binder::TYPE,node); return -1; }
                 reference(node,column.id,column.descriptor); return i;
             }
         }
@@ -101,15 +101,25 @@ fn collect_metered<C,Poll>(source: const u8[:], ast: gs_parser::Ast&, statement:
         if result.requests >= storage.requests.len { fail(gs_catalog::LIMIT,node); return -1; }
         let at = result.requests; result.requests += 1; storage.requests[at] = gs_binder::Request { node: node, context: descriptor, assignment: assignment }; return at;
     }
+    fn generated_write(node: i64) {
+        fail(gs_catalog::CONSTRAINT,node);
+        result.diagnostic.subcode = gs_error::GENERATED_COLUMN;
+        result.diagnostic.object = result.table;
+    }
+    fn assigned(node: i64, column: i64) -> i64 {
+        if ast.nodes[node].kind == gs_parser::DEFAULT_VALUE { return -1; }
+        if storage.columns[column].generated != 0 { generated_write(node); return -1; }
+        return request(node,storage.columns[column].descriptor,true);
+    }
     fn assignment(node: i64, upsert: bool) {
-        let target = ordinal(child(ast,node,0),true); if target < 0 { return; }
+        let target = ordinal(child(ast,node,0)); if target < 0 { return; }
         for i in result.assignments {
             if !spend() { return; }
             if storage.assignments[i].upsert == upsert && storage.assignments[i].column == target { fail(gs_catalog::NAME,node); return; }
         }
         if result.assignments >= storage.assignments.len { fail(gs_catalog::LIMIT,node); return; }
-        let expression = child(ast,node,1); var expression_id: i64 = -1;
-        if ast.nodes[expression].kind != gs_parser::DEFAULT_VALUE { expression_id = request(expression,storage.columns[target].descriptor,true); }
+        let expression_id = assigned(child(ast,node,1),target);
+        if result.diagnostic.status != 0 { return; }
         storage.assignments[result.assignments] = Assignment { column: target, request: expression_id, node: node, upsert: upsert }; result.assignments += 1;
     }
     fn input_field(column: i64, qualifier: gs_relational::Span, visible: bool) -> i64 {
@@ -206,8 +216,11 @@ fn collect_metered<C,Poll>(source: const u8[:], ast: gs_parser::Ast&, statement:
         if insert_names >= 0 {
             var name_edge = ast.nodes[insert_names].first;
             while name_edge >= 0 {
-                if !spend() { return result; } let node = ast.edges[name_edge].child; let target = ordinal(node,true);
+                if !spend() { return result; } let node = ast.edges[name_edge].child; let target = ordinal(node);
                 if target < 0 { return result; }
+                if storage.columns[target].generated != 0 && source_node >= 0 && ast.nodes[source_node].kind == gs_parser::QUERY {
+                    generated_write(node); return result;
+                }
                 for i in result.insert_columns { if storage.insert_columns[i] == target { fail(gs_catalog::NAME,node); return result; } }
                 if result.insert_columns >= storage.insert_columns.len { fail(gs_catalog::LIMIT,node); return result; }
                 storage.insert_columns[result.insert_columns] = target; result.insert_columns += 1; name_edge = ast.edges[name_edge].next;
@@ -234,8 +247,8 @@ fn collect_metered<C,Poll>(source: const u8[:], ast: gs_parser::Ast&, statement:
                 while value_edge >= 0 {
                     if !spend() { return result; } let node = ast.edges[value_edge].child;
                     if at >= result.insert_columns { fail(gs_binder::TYPE,node); return result; }
-                    let target = storage.insert_columns[at]; var expression: i64 = -1;
-                    if ast.nodes[node].kind != gs_parser::DEFAULT_VALUE { expression = request(node,storage.columns[target].descriptor,true); }
+                    let target = storage.insert_columns[at]; let expression = assigned(node,target);
+                    if result.diagnostic.status != 0 { return result; }
                     if result.values >= storage.values.len { fail(gs_catalog::LIMIT,node); return result; }
                     storage.values[result.values] = Input { row: result.rows, column: target, request: expression, node: node }; result.values += 1;
                     at += 1; value_edge = ast.edges[value_edge].next;
@@ -248,7 +261,7 @@ fn collect_metered<C,Poll>(source: const u8[:], ast: gs_parser::Ast&, statement:
     if upsert >= 0 {
         result.do_nothing = ast.nodes[upsert].flags & 1 != 0; let names = child(ast,upsert,0); var name_edge = ast.nodes[names].first;
         while name_edge >= 0 {
-            if !spend() { return result; } let node = ast.edges[name_edge].child; let target = ordinal(node,false); if target < 0 { return result; }
+            if !spend() { return result; } let node = ast.edges[name_edge].child; let target = ordinal(node); if target < 0 { return result; }
             if result.conflict_columns >= storage.conflict_columns.len { fail(gs_catalog::LIMIT,node); return result; }
             for i in result.conflict_columns { if storage.conflict_columns[i] == target { fail(gs_catalog::NAME,node); return result; } }
             storage.conflict_columns[result.conflict_columns] = target; result.conflict_columns += 1; name_edge = ast.edges[name_edge].next;
@@ -382,7 +395,7 @@ fn prepare_metered<C,Poll>(sql: const u8[:], schema: const gs_catalog::View&, ho
     }
     var limits = options.parse; if limits.metadata_bytes > lease.capacity { limits.metadata_bytes = lease.capacity; }
     let parsed = gs_parser::parse_metered(sql,syntax,limits,meter,context,Poll);
-    if parsed.status != 0 { return gs_binder::Diagnostic { status: parsed.status, start: parsed.start, end: parsed.end }; }
+    if parsed.status != 0 { return gs_binder::Diagnostic { status: parsed.status, start: parsed.start, end: parsed.end, subcode: parsed.subcode }; }
     prepared = collect_metered(sql,syntax,parsed.statement,schema,outer_fields,view(storage),plan,broker,lease,false,meter,context,Poll);
     if prepared.diagnostic.status != 0 { return prepared.diagnostic; }
     return lower_metered(sql,schema,hosts,storage.values,storage.assignments,storage.requests,prepared,workspace,syntax,scalar,plan,options,broker,lease,meter,context,Poll);

@@ -25,7 +25,7 @@ var sorts = gs_query_sort::Cursor {};
 var stored_plans = gs_plan_store::Store {};
 var plan_receipts = gs_plan_store::Receipts {};
 var current = gs_plan_store::empty(stored_plans);
-var json = gs_json::JsonWorkspace {};
+var json: gs_json::Budget? = null;
 var source_pool = gs_query_source::Pool {};
 var source_accounting = gs_query_source::Accounting {};
 var programs = gs_schema_program::Pool {};
@@ -59,14 +59,15 @@ struct Ports {
 fn poll(c: Ports&) -> i32 { return if c.cancelled { gs_work::CANCELLED } else { 0 }; }
 fn open<F>(c: Ports&, identity: gs_query_execute::Identity, node_id: i64, node: gs_relational::Node,
     source: gs_relational::Source, args: const gs_value::Value[:], meter: gs_work::Meter&) -> gs_query_execute::Opened {
-    var selected = source; if c.force_scan { selected.index_id = 0; }
+    var selected = source; if c.force_scan { selected.index_id = 0; selected.covering = false; selected.index_reverse = false; }
     return gs_query_source::open(source_pool,source_accounting,broker,c.pager,active_host(),c.tracker,programs,c.schemas,
         c.epoch,current,c.owner,identity,node_id,node,selected,if c.force_scan { c.no_values } else { args },
         OPTIONS,gs_host_native::Policy {},meter,c,F);
 }
-fn next<F>(c: Ports&, identity: gs_query_execute::Identity, cursor: u64, output: u8[:], meter: gs_work::Meter&) -> gs_query_execute::Pulled {
+fn next<F>(c: Ports&, identity: gs_query_execute::Identity, cursor: u64, output: u8[:], meter: gs_work::Meter&,
+    demand: gs_query_execute::Demand = gs_query_execute::Demand { rows: gs_query_rows::MAX_ROWS }) -> gs_query_execute::Pulled {
     return gs_query_source::next(source_pool,source_accounting,broker,c.pager,active_host(),c.tracker,programs,c.schemas,
-        c.epoch,identity,cursor,output,json,c.clock,meter,c,F);
+        c.epoch,current,identity,cursor,output,json,c.clock,meter,c,demand,F);
 }
 fn close(c: Ports&, identity: gs_query_execute::Identity, cursor: u64, primary: gs_query_execute::Diagnostic) -> gs_query_execute::Diagnostic {
     return gs_query_source::close(source_pool,broker,active_host(),c.tracker,identity,cursor,primary);
@@ -270,7 +271,8 @@ fn table_row(c: Ports&, node: gs_relational::Node, row: const u8[:], second: boo
 }
 fn direct(c: Ports&, table: bool) {
     var node_id: i64 = -1; for i in c.plan.nodes.len { if c.plan.nodes[i].kind == (if table { gs_relational::SCAN } else { gs_relational::PROVIDER }) { node_id = i; break; } }
-    assert(node_id >= 0); let node = c.plan.nodes[node_id]; let source = c.plan.sources[node.spec];
+    assert(node_id >= 0); let node = c.plan.nodes[node_id]; var source = c.plan.sources[node.spec];
+    source.reuse_leaf = table;
     let identity = gs_query_execute::Identity { 9801,1 }; var meter = gs_work::unlimited(); var bytes: u8[4096] = [0;4096];
     let opened = open(c,identity,node_id,node,source,c.no_values,meter,poll); assert(opened.diagnostic.status == 0 && opened.cursor != 0);
     let concurrent = open(c,identity,node_id,node,source,c.no_values,meter,poll); assert(concurrent.diagnostic.status == 0 && concurrent.cursor != opened.cursor);
@@ -289,11 +291,31 @@ fn direct(c: Ports&, table: bool) {
     assert(next(c,identity,opened.cursor,bytes,meter,poll).done); assert(close(c,identity,opened.cursor,gs_query_execute::Diagnostic {}).status == 0);
     assert(next(c,identity,opened.cursor,bytes,meter,poll).diagnostic.status == gs_query_source::MISUSE);
     produced = next(c,identity,concurrent.cursor,bytes,meter,poll); assert(produced.diagnostic.status == 0 && produced.bytes > 0);
-    if table { table_row(c,node,bytes[..produced.bytes],false); }
+    if table {
+        table_row(c,node,bytes[..produced.bytes],false);
+        let row_count = meter.physical.rows_scanned;
+        let short = next(c,identity,concurrent.cursor,bytes[..0],meter,poll);
+        assert(short.diagnostic.status == 0 && short.required > 0 && short.bytes == 0);
+        let retry = next(c,identity,concurrent.cursor,bytes[..0],meter,poll);
+        assert(retry.required == short.required && retry.bytes == 0 && meter.physical.rows_scanned == row_count + 1);
+        produced = next(c,identity,concurrent.cursor,bytes,meter,poll);
+        assert(produced.diagnostic.status == 0 && produced.bytes > 0);
+        table_row(c,node,bytes[..produced.bytes],true);
+    }
     c.cancelled = true; var cancelled_meter = gs_work::unlimited(); let cancelled = next(c,identity,concurrent.cursor,bytes,cancelled_meter,poll);
     assert(cancelled.diagnostic.status == gs_work::CANCELLED); assert(close(c,identity,concurrent.cursor,cancelled.diagnostic).status == gs_work::CANCELLED); c.cancelled = false;
     if !table { assert(count(0) == 2 && count(2) == 2 && count(3) == gs_host_native::END_CANCEL as u64); }
     let reopened = open(c,identity,node_id,node,source,c.no_values,meter,poll); assert(reopened.diagnostic.status == 0 && reopened.cursor != opened.cursor && reopened.cursor != concurrent.cursor);
+    if table {
+        assert(next(c,identity,reopened.cursor,bytes,meter,poll).bytes > 0);
+        assert(next(c,identity,reopened.cursor,bytes,meter,poll).bytes > 0);
+        let db = c.schemas[0].db;
+        let generation = c.pager.databases[db].view_generation;
+        gs_pager::invalidate_view(c.pager,db);
+        assert(next(c,identity,reopened.cursor,bytes,meter,poll).diagnostic.status == gs_query_source::MISUSE);
+        // This test also runs independent indexed cursors on the same fixture.
+        c.pager.databases[db].view_generation = generation;
+    }
     c.epoch += 1; assert(next(c,identity,reopened.cursor,bytes,meter,poll).diagnostic.status == gs_query_source::MISUSE); c.epoch -= 1;
     assert(close(c,identity,reopened.cursor,gs_query_execute::Diagnostic {}).status == 0);
     if !table {
@@ -332,7 +354,11 @@ fn indexed_direct(c: Ports&) {
     assert(short.diagnostic.status == 0 && short.required > 0 && short.bytes == 0 && meter.remaining < before);
     assert(meter.physical.index_probes == 1 && meter.physical.rows_scanned == 1);
     let decoded = meter.physical.decoded_bytes; let comparisons = meter.physical.key_comparisons;
-    let retry = next(c,identity,opened.cursor,bytes[..0],meter,poll); assert(retry.required == short.required && retry.bytes == 0);
+    let retry_before = meter.remaining;
+    bytes[0] = 0xab;
+    let retry = next(c,identity,opened.cursor,bytes[..1],meter,poll);
+    assert(retry.diagnostic.status == 0 && retry.required == short.required && retry.bytes == 0);
+    assert(bytes[0] == 0xab && meter.remaining == retry_before);
     let first = next(c,identity,opened.cursor,bytes,meter,poll); assert(first.diagnostic.status == 0 && first.bytes == short.required);
     assert(meter.physical.rows_scanned == 1 && meter.physical.decoded_bytes == decoded && meter.physical.key_comparisons == comparisons);
     let five = [integer(5)]; compare(bytes[..first.bytes],five);
@@ -394,7 +420,7 @@ fn execute(broker: gs_memory::Broker&, c: Ports, plan_view: const gs_relational:
 }
 fn query(broker: gs_memory::Broker&, c: Ports&, plan_view: gs_relational::View&, schema: const gs_catalog::View&, hosts: gs_query_catalog::Hosts&, sql: const u8[:],
     expected: const gs_value::Value[:], columns: i64, direct_source: i32 = 0, expected_error: i32 = 0, cancel: bool = false,
-    expected_index: u64 = 0, indexed_join: bool = false, rebind_null: bool = false) {
+    expected_index: u64 = 0, rebind_null: bool = false) {
     var lease = gs_host::Lease {}; assert(gs_host::admit(broker,c.owner,gs_memory::METADATA,16777216,lease).status == 0);
     {
         var workspace = gs_query_compile::Workspace {}; var syntax = gs_parser::Ast {}; var scalar = gs_binder::Plan {}; var compiled = gs_relational::Plan {};
@@ -402,9 +428,14 @@ fn query(broker: gs_memory::Broker&, c: Ports&, plan_view: gs_relational::View&,
             gs_query_compile::Options { schema_epoch: c.epoch, function_epoch: active_host().epoch });
         if prepared.status != 0 { print(sql," compile=",prepared.status); } assert(prepared.status == 0);
         if expected_index != 0 {
-            var found = false; for source in compiled.sources { if source.index_id == expected_index { found = true; } } assert(found);
+            var found = false;
+            for source in compiled.sources { if source.index_id == expected_index { found = true; } }
+            if !found {
+                print("expected index ",expected_index," for ",sql);
+                for source in compiled.sources { print("chosen index=",source.index_id," object=",source.object_id); }
+            }
+            assert(found);
         }
-        if indexed_join { var found = false; for join in compiled.joins { if join.access_path == gs_relational::INDEXED { found = true; } } assert(found); }
         let candidate = gs_relational::view(compiled); let installed = gs_plan_store::install(stored_plans,broker,c.owner,candidate);
         assert(installed.status == 0); var handle = installed.handle;
         assert(gs_plan_store::view(stored_plans,broker,handle,plan_view) == 0);
@@ -479,22 +510,28 @@ fn run(broker: gs_memory::Broker&, owner: gs_memory::Handle, tracker: gs_native_
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE a>=4 AND added=7",five,1,0,0,false,21);
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE added=7",five,1,0,0,false,21);
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE added IS NULL",six,1,0,0,false,21);
-        query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE a=6 AND added IS NULL",six,1,0,0,false,22);
+        // IS NULL cannot make a UNIQUE prefix single-row. Compare results
+        // across normal and scan-shaped SQL; the non-NULL equality above
+        // independently requires the stronger partial index.
+        query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE a=6 AND added IS NULL",six,1);
+        query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE CASE WHEN a=6 AND added IS NULL THEN TRUE ELSE FALSE END",six,1);
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE label='new' AND a>=6 AND a<7",six,1,0,0,false,20);
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE label>='fallback' AND label<'new'",five,1,0,0,false,20);
         let descending = [integer(6),integer(5)];
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE a-a=0 AND a>=5 AND a<=6 ORDER BY a DESC",descending,1,0,0,false,24);
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE a-a=0 AND a>5 ORDER BY a DESC",six,1,0,0,false,24);
         var parameter = make_binding(owner,gs_value::Type {},integer(6)); c.binding = parameter;
-        query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE a=:bound",six,1,0,0,false,17,false,true);
+        query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE a=:bound",six,1,0,0,false,17,true);
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE (a>=:bound) AND added=7",no_values,1,0,0,false,21);
         assert(gs_bindings::release(parameter_pool,broker,parameter) == 0);
         parameter = make_binding(owner,gs_value::Type {},gs_value::Value {}); c.binding = parameter;
         query(broker,c,current,schema,hosts,"SELECT a FROM t WHERE a=:bound",no_values,1,0,0,false,17);
         assert(gs_bindings::release(parameter_pool,broker,parameter) == 0); c.binding = gs_bindings::Handle {};
-        query(broker,c,current,schema,hosts,"SELECT r.a FROM t AS l JOIN t AS r ON r.a=l.a ORDER BY r.a",both,1,0,0,false,17,true);
+        // At two rows a nested scan is cheaper; exercise the indexed join
+        // with a selective unique key on a larger table in engine_query.
+        query(broker,c,current,schema,hosts,"SELECT r.a FROM t AS l JOIN t AS r ON r.a=l.a ORDER BY r.a",both,1);
         let left_joined = [integer(5),gs_value::Value {}];
-        query(broker,c,current,schema,hosts,"SELECT r.a FROM t AS l LEFT JOIN t AS r ON r.a=l.a AND r.a<6 ORDER BY l.a",left_joined,1,0,0,false,17,true);
+        query(broker,c,current,schema,hosts,"SELECT r.a FROM t AS l LEFT JOIN t AS r ON r.a=l.a AND r.a<6 ORDER BY l.a",left_joined,1);
         mode(0); query(broker,c,current,schema,hosts,"SELECT bad FROM t",no_values,1,0,1005);
         let joined = [integer(5),text("abc"),integer(5),gs_value::Value { descriptor: TEXT },integer(5),text("xyz"),
             integer(6),text("abc"),integer(6),gs_value::Value { descriptor: TEXT },integer(6),text("xyz")];

@@ -25,6 +25,13 @@ fn main() {
     let golden: u8[7] = [1,97,0,255,98,0,0];
     assert(asc == golden);
     for i in 7 { assert(desc[i] == ~asc[i]); }
+    for length in 8 {
+        var prefix: u8[7] = [1;7];
+        let copied, complete = gs_key::encode_term_prefix(ascending[0],prefix[..length]);
+        assert(copied == length && complete == (length == 7) && prefix[..copied] == golden[..copied]);
+        let reverse, finished = gs_key::encode_term_prefix(descending[0],prefix[..length]);
+        assert(reverse == length && finished == complete && prefix[..reverse] == desc[..reverse]);
+    }
     var scratch: u8[1024] = [0;1024];
     let decoded = gs_key::decode_term(desc,0,text_type,true,scratch);
     assert(decoded.status == 0 && decoded.value.bytes.len == 3 && decoded.value.bytes[1] == 0);

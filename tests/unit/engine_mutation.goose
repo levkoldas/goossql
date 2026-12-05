@@ -16,7 +16,7 @@ fn drain(h: gs_statement_pool::Handle, first: i64, second: i64 = -1, third: i64 
 recursive fn nested_workspace(workspace: gs_mutation_workspace::Workspace&, accounting: gs_mutation_workspace::Accounting&,
     parent_span: gs_relational::Span, count: i64, depth: i64, meter: gs_work::Meter&, polling: gs_polling::Native&) {
     if depth == 0 { return; }
-    let byte_counts: i64[11] = [count,0,0,0,0,0,0,0,0,0,0];
+    let byte_counts: i64[10] = [count,0,0,0,0,0,0,0,0,0];
     let value_counts: i64[10] = [count,0,0,0,0,0,0,0,0,0];
     let expected = workspace.depth;
     let frame,status = gs_mutation_workspace::enter(workspace,accounting,gs_engine_runtime::broker,byte_counts,value_counts,count,meter,polling);
@@ -36,7 +36,7 @@ fn workspace_regions(connection: gs_runtime::Handle) {
     {
         var workspace = gs_mutation_workspace::Workspace {};
         assert(gs_mutation_workspace::init(workspace,accounting,gs_engine_runtime::broker,owner) == 0);
-        var byte_counts: i64[11] = [3,0,0,0,0,0,0,0,0,0,0];
+        var byte_counts: i64[10] = [3,0,0,0,0,0,0,0,0,0];
         var value_counts: i64[10] = [2,0,0,0,0,0,0,0,0,0];
         let frame,status = gs_mutation_workspace::enter(workspace,accounting,gs_engine_runtime::broker,byte_counts,value_counts,2,meter,polling);
         assert(status == 0 && frame == 0);
@@ -179,6 +179,34 @@ fn wide_rows(connection: gs_runtime::Handle) {
         assert(gs_engine_mutation::pull(h).done); gs_engine_mutation_fixture::destroy(h);
     }
     assert(gs_engine_mutation_fixture::scalar(connection,"SELECT COUNT(*) FROM wide_rows") == 0);
+}
+fn upsert_scratch(connection: gs_runtime::Handle) {
+    let pooled = gs_engine_mutation_fixture::pooled(connection);
+    gs_engine_mutation_fixture::ddl(pooled,"CREATE TABLE upsert_scratch(k BIGINT PRIMARY KEY,b TEXT)");
+    var payload: u8[150000] = ['x';150000];
+    var h = gs_engine_mutation_fixture::allocate(connection,"INSERT INTO upsert_scratch VALUES(1,:wide),(2,'small')");
+    gs_engine_mutation_fixture::bind(h,1,gs_value::Value {
+        descriptor: gs_value::Type { tag: gs_value::TEXT, collation: 1 }, is_null: false, bytes: payload });
+    let setup .= gs_engine_runtime::statements.contexts[h.index];
+    setup.execution_options.expression_bytes = 262144;
+    gs_engine_mutation_fixture::begin(pooled); checked(gs_engine_mutation::execute(h));
+    gs_engine_mutation_fixture::complete(h); gs_engine_mutation_fixture::destroy(h);
+
+    // A 150000-byte unrelated row must not size the workspace for key 2.
+    h = gs_engine_mutation_fixture::allocate(connection,
+        "INSERT INTO upsert_scratch VALUES(2,'next') ON CONFLICT(k) DO UPDATE SET b=excluded.b RETURNING OCTET_LENGTH(b)");
+    let limited .= gs_engine_runtime::statements.contexts[h.index];
+    limited.work.remaining = 750000;
+    gs_engine_mutation_fixture::begin(pooled); checked(gs_engine_mutation::execute(h));
+    gs_engine_mutation_fixture::complete(h); drain(h,4); gs_engine_mutation_fixture::destroy(h);
+    assert(gs_engine_mutation_fixture::scalar(connection,"SELECT OCTET_LENGTH(b) FROM upsert_scratch WHERE k=1") == 150000);
+
+    h = gs_engine_mutation_fixture::execute(connection,
+        "INSERT INTO upsert_scratch VALUES(1,'y') ON CONFLICT(k) DO UPDATE SET b=excluded.b WHERE OCTET_LENGTH(upsert_scratch.b)=150000 RETURNING OCTET_LENGTH(b)");
+    drain(h,1); gs_engine_mutation_fixture::destroy(h);
+    h = gs_engine_mutation_fixture::execute(connection,"INSERT INTO upsert_scratch VALUES(2,'ignored') ON CONFLICT(k) DO NOTHING");
+    gs_engine_mutation_fixture::destroy(h);
+    assert(gs_engine_mutation_fixture::scalar(connection,"SELECT OCTET_LENGTH(b) FROM upsert_scratch WHERE k=2") == 4);
 }
 fn foreign_keys(connection: gs_runtime::Handle) {
     let pooled = gs_engine_mutation_fixture::pooled(connection); let c .= gs_engine_runtime::connections.contexts[pooled.index];
@@ -399,7 +427,7 @@ fn spilling(connection: gs_runtime::Handle, path: const u8[:]) {
 }
 fn main() {
     assert(gs_engine_runtime::initialize().status == 0); var connection = gs_engine_connection::open_memory().handle; assert(connection.object_id != 0);
-    workspace_regions(connection); ordinary(connection); wide_rows(connection); foreign_keys(connection); incremental_constraints(connection);
+    workspace_regions(connection); ordinary(connection); wide_rows(connection); upsert_scratch(connection); foreign_keys(connection); incremental_constraints(connection);
     triggers(connection); recursive_text(connection); limits(connection); retired_cleanup(connection);
     let arguments = args(); if arguments.len == 2 { spilling(connection,arguments[1]); } else { assert(arguments.len == 1); }
     assert(gs_engine_connection::close(connection).status == 0 && gs_engine_runtime::runtime.count == 0);

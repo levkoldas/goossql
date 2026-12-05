@@ -40,7 +40,7 @@ fn run(tree: gs_schema_expression::Tree, bindings: const gs_schema_compile::Bind
             let program, materialized = gs_binder::materialize(plan,0,constants[..plan.constants.len]); assert(materialized == 0);
             var registers: gs_value::Value[128] = [gs_value::Value {};128]; var defined: bool[128] = [false;128];
             var arena: u8[8192] = [0;8192]; var execution = gs_expression::Execution { remaining: 1000000, generation: 1 };
-            let cancellation = gs_expression::Cancellation { generation: 1 }; var json = gs_json::JsonWorkspace {};
+            let cancellation = gs_expression::Cancellation { generation: 1 }; let json: gs_json::Budget? = null;
             let clock = gs_builtin::StatementClock { initialized: true };
             assert(program.register_types.len <= registers.len);
             let result = gs_expression::execute(program,inputs,NO_VALUES,registers[..program.register_types.len],defined[..program.register_types.len],arena,execution,cancellation,json,clock);

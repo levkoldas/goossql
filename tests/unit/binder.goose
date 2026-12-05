@@ -52,7 +52,7 @@ fn check(sql: const u8[:], expected: gs_value::Value, status: i32 = 0,
     let program, materialized = gs_binder::materialize(plan,0,constants);
     assert(materialized == 0);
     var arena: u8[1024] = [0;1024];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     var execution = gs_expression::Execution { remaining: 100000000 };
     let cancellation = gs_expression::Cancellation {};
     let clock = gs_builtin::StatementClock { initialized: true, utc_micros: 1234567 };
@@ -253,7 +253,7 @@ fn shared_preparation_and_mappings() {
     var defined: bool[>..] = [];
     for descriptor in plan.register_types { registers.push(gs_value::Value {}); defined.push(false); }
     var arena: u8[16] = [0;16];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     let cancellation = gs_expression::Cancellation {};
     let clock = gs_builtin::StatementClock {};
     let parameters = [integer(9),text("ok")];
@@ -283,7 +283,7 @@ fn precomputed_mappings() {
     var registers: gs_value::Value[3] = [gs_value::Value {};3];
     var defined: bool[3] = [false;3];
     var arena: u8[0] = [];
-    var workspace = gs_json::JsonWorkspace {};
+    let workspace: gs_json::Budget? = null;
     var execution = gs_expression::Execution { remaining: 100000 };
     let cancellation = gs_expression::Cancellation {};
     let clock = gs_builtin::StatementClock {};
@@ -500,7 +500,7 @@ fn cast_fallback_inference() {
         for item in plan.constants { constants.push(gs_value::Value {}); }
         var registers: gs_value::Value[>..] = []; var defined: bool[>..] = [];
         for descriptor in plan.register_types { registers.push(gs_value::Value {}); defined.push(false); }
-        var arena: u8[128] = [0;128]; var json = gs_json::JsonWorkspace {};
+        var arena: u8[128] = [0;128]; let json: gs_json::Budget? = null;
         let cancellation = gs_expression::Cancellation {}; let clock = gs_builtin::StatementClock {};
         for column in 2 {
             let program, materialized = gs_binder::materialize(plan,column,constants); assert(materialized == 0);
@@ -533,7 +533,7 @@ fn cast_fallback_late_context() {
     for item in plan.constants { constants.push(gs_value::Value {}); }
     var registers: gs_value::Value[>..] = []; var defined: bool[>..] = [];
     for descriptor in plan.register_types { registers.push(gs_value::Value {}); defined.push(false); }
-    var arena: u8[128] = [0;128]; var json = gs_json::JsonWorkspace {};
+    var arena: u8[128] = [0;128]; let json: gs_json::Budget? = null;
     let values = [text("7")]; let cancellation = gs_expression::Cancellation {}; let clock = gs_builtin::StatementClock {};
     for column in 3 {
         let program, materialized = gs_binder::materialize(plan,column,constants); assert(materialized == 0);

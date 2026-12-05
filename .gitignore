@@ -10,8 +10,6 @@
 /examples/inventory/inventory
 /examples/inventory/inventory-report
 /examples/inventory/inventory-goose-report
-/examples/inventory/inventory_report_bridge.o
-/examples/inventory/inventory_report_generated.c
 
 # Python bytecode
 __pycache__/

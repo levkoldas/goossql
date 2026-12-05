@@ -20,6 +20,13 @@ const TYPE: i32 = 1004;
 const MAX_ROWS: i64 = 2147483647;
 const COLUMN_BYTES: u64 = 72;
 struct Field { descriptor: gs_value::Type, name: const u8[:], nullable: bool = true }
+// Offsets survive growth of the owning byte slab. Borrow both slices only
+// after collection, and hold them immutable between measure and pack.
+struct Cell {
+    descriptor: gs_value::Type = gs_value::Type {}, is_null: bool = true,
+    integer: i64 = 0, real: f64 = 0.0, start: i64 = 0, count: i64 = 0
+}
+struct Input { cells: const Cell[:], data: const u8[:] }
 struct Span { offset: i64 = 0, length: i64 = 0 }
 struct Column {
     descriptor: gs_value::Type = gs_value::Type {},
@@ -34,9 +41,9 @@ fn dimensions(fields: i64, rows: i64, cells: i64) -> i32 {
     if rows < 1 || cells != fields * rows { return MISUSE; }
     return 0;
 }
-fn measure<C,F>(fields: const Field[:], values: const gs_value::Value[:], rows: i64,
+fn measure<C,F>(fields: const Field[:], input: Input, rows: i64,
     columns: Column[:], capacity: i64, meter: gs_work::Meter&, context: C&) -> Layout {
-    let shape = dimensions(fields.len,rows,values.len);
+    let shape = dimensions(fields.len,rows,input.cells.len);
     if shape != 0 { return Layout { status: shape }; }
     if columns.len != fields.len || capacity < 0 || capacity as u64 > gs_memory::MAX_LIMIT { return Layout { status: MISUSE }; }
     let bitmap = (rows + 7) / 8;
@@ -63,7 +70,9 @@ fn measure<C,F>(fields: const Field[:], values: const gs_value::Value[:], rows: 
     for row in rows {
         var row_bytes = gs_value::row_prefix_size(fields.len);
         for c in fields.len {
-            let value = values[row * fields.len + c];
+            let cell = input.cells[row * fields.len + c];
+            let value = gs_value::Value { descriptor: cell.descriptor, is_null: cell.is_null,
+                integer: cell.integer, real: cell.real, bytes: input.data[cell.start..cell.start + cell.count] };
             let valid = gs_value::validate_metered(value,meter,context,F);
             if valid != 0 { return Layout { status: valid }; }
             if !gs_cast::identical(value.descriptor,fields[c].descriptor) { return Layout { status: TYPE }; }
@@ -100,7 +109,7 @@ fn word<C,F>(output: u8[:], offset: i64, size: i64, raw: u64, negative: bool,
     }
     return true;
 }
-fn bitmap<C,F>(values: const gs_value::Value[:], rows: i64, count: i64, column: i64,
+fn bitmap<C,F>(cells: const Cell[:], rows: i64, count: i64, column: i64,
     output: u8[:], offset: i64, validity: bool, meter: gs_work::Meter&, context: C&) -> bool {
     for at in (rows + 7) / 8 {
         let first = at * 8;
@@ -108,17 +117,17 @@ fn bitmap<C,F>(values: const gs_value::Value[:], rows: i64, count: i64, column: 
         if !gs_work::spend(meter,context,(bits + 1) as u64,F) { return false; }
         var byte: u8 = 0;
         for bit in bits {
-            let value = values[(first + bit) * count + column];
-            if !value.is_null && (validity || value.integer != 0) { byte |= 1 as u8 << bit; }
+            let cell = cells[(first + bit) * count + column];
+            if !cell.is_null && (validity || cell.integer != 0) { byte |= 1 as u8 << bit; }
         }
         output[offset + at] = byte;
     }
     return true;
 }
-fn pack<C,F>(layout: const Layout&, columns: const Column[:], values: const gs_value::Value[:],
+fn pack<C,F>(layout: const Layout&, columns: const Column[:], input: Input,
     output: u8[:], little: bool, meter: gs_work::Meter&, context: C&) -> i32 {
     if layout.status != 0 { return layout.status; }
-    let shape = dimensions(columns.len,layout.rows,values.len);
+    let shape = dimensions(columns.len,layout.rows,input.cells.len);
     if shape != 0 { return shape; }
     if layout.fields != columns.len || layout.bytes != output.len { return MISUSE; }
     var end: i64 = 0;
@@ -137,21 +146,21 @@ fn pack<C,F>(layout: const Layout&, columns: const Column[:], values: const gs_v
     if end != output.len { return MISUSE; }
     for c in columns.len {
         let column = columns[c]; let tag = column.descriptor.tag;
-        if column.validity.length != 0 && !bitmap(values,layout.rows,columns.len,c,output,column.validity.offset,true,meter,context,F) { return meter.status; }
+        if column.validity.length != 0 && !bitmap(input.cells,layout.rows,columns.len,c,output,column.validity.offset,true,meter,context,F) { return meter.status; }
         if tag == gs_value::BOOLEAN {
-            if !bitmap(values,layout.rows,columns.len,c,output,column.data.offset,false,meter,context,F) { return meter.status; }
+            if !bitmap(input.cells,layout.rows,columns.len,c,output,column.data.offset,false,meter,context,F) { return meter.status; }
         } else if variable(tag) {
             var position = column.data.offset;
             if !word(output,column.offsets.offset,4,0,false,little,meter,context,F) { return meter.status; }
             for row in layout.rows {
                 if !gs_work::spend(meter,context,1,F) { return meter.status; }
-                let value = values[row * columns.len + c];
-                if !value.is_null {
-                    var at: i64 = 0;
-                    while at < value.bytes.len {
-                        let count = if value.bytes.len - at < 1024 { value.bytes.len - at } else { 1024 };
+                let cell = input.cells[row * columns.len + c];
+                if !cell.is_null {
+                    var at = cell.start; let end = at + cell.count;
+                    while at < end {
+                        let count = if end - at < 1024 { end - at } else { 1024 };
                         if !gs_work::spend(meter,context,count as u64,F) { return meter.status; }
-                        output[position..position + count].move_from(value.bytes[at..at + count]);
+                        output[position..position + count].move_from(input.data[at..at + count]);
                         position += count; at += count;
                     }
                 }
@@ -161,9 +170,9 @@ fn pack<C,F>(layout: const Layout&, columns: const Column[:], values: const gs_v
             let size = width(tag);
             for row in layout.rows {
                 if !gs_work::spend(meter,context,1,F) { return meter.status; }
-                let value = values[row * columns.len + c];
-                let integer = if value.is_null { 0 } else if tag == gs_value::DATE { value.integer - gs_calendar::UNIX_DAY } else { value.integer };
-                let raw = if !value.is_null && tag == gs_value::DOUBLE { binary::bits_of_f64(value.real) } else { integer as! u64 };
+                let cell = input.cells[row * columns.len + c];
+                let integer = if cell.is_null { 0 } else if tag == gs_value::DATE { cell.integer - gs_calendar::UNIX_DAY } else { cell.integer };
+                let raw = if !cell.is_null && tag == gs_value::DOUBLE { binary::bits_of_f64(cell.real) } else { integer as! u64 };
                 if !word(output,column.data.offset + row * size,size,raw,integer < 0,little,meter,context,F) { return meter.status; }
             }
         }

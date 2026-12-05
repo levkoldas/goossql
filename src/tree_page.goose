@@ -60,7 +60,7 @@ struct SplitResult {
 
 fn valid_row_id(id: u64) -> bool { return id >= 1 && id <= 9223372036854775807; }
 fn valid_numeric_key(kind: u32, id: u64) -> bool {
-    if kind == gs_page::TREE_CATALOG { return id >= 16 && id != gs_page::NULL_PAGE; }
+    if kind == gs_page::TREE_CATALOG { return gs_page::valid_object_id(id); }
     return valid_row_id(id);
 }
 fn read_be_u64(bytes: const u8[:], offset: i64) -> u64 {

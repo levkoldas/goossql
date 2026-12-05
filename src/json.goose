@@ -1,7 +1,9 @@
 import .unicode;
 import .integer;
 import .work;
+import .memory;
 import .prefix;
+import .error;
 
 namespace gs_json;
 
@@ -25,9 +27,9 @@ const TYPE: i32 = 1004;
 const RANGE: i32 = 1005;
 const LIMIT: i32 = 1011;
 const MISUSE: i32 = 1016;
-const INVALID_JSON: i32 = 1;
-const INVALID_POINTER: i32 = 2;
-const JSON_KIND: i32 = 3;
+const INVALID_JSON: i32 = gs_error::TYPE_INVALID_JSON as i32;
+const INVALID_POINTER: i32 = gs_error::TYPE_INVALID_JSON_POINTER as i32;
+const JSON_KIND: i32 = gs_error::TYPE_JSON_KIND as i32;
 
 struct JsonLimits {
     document_bytes: i64 = 16777216,
@@ -84,17 +86,58 @@ struct JsonResult {
 }
 // Workspace belongs to one operation; its offset tree is meaningful only for
 // the exact immutable external source passed to parse. Results expire on reuse.
-// Backing lengths are retained capacity; *_count delimit current live prefixes.
-// Logical reset avoids shrinking arrays behind opaque VM Value views and reuses
-// the same slots after high water. The query broker charges retained capacity.
-// storage_left separately bounds this invocation's decoded nodes/text/token.
+// Backing lengths are the high-water marks within one evaluation. SQL borrows
+// the current connection's broker, then drops scratch before handing any
+// result to the next opcode. Only the standalone codec retains its buffers.
+const STACK_CHARGE: i64 = 8192;
+const NODE_CHARGE: i64 = 80;
+struct Budget {
+    broker: gs_memory::Broker&, owner: gs_memory::Handle,
+    allocated: u64 = 0, charged: u64 = 0
+}
 root struct JsonWorkspace {
     nodes: JsonNode[>..] = [],
     text: u8[>..] = [],
     token: u8[>..] = [],
+    budget: Budget? = null,
     work_left: i64 = 0,
     node_count: i64 = 0, text_count: i64 = 0, token_count: i64 = 0,
-    storage_left: i64 = 0
+    storage_left: i64 = 0,
+    storage_subcode: u32 = 0
+}
+
+// Flat elements grow in place on Goose's data stacks. Admit before every new
+// span, reusing a small reservation credit to avoid a broker call per byte.
+fn charge(w: JsonWorkspace&, bytes: i64) -> bool {
+    let budget = w.budget;
+    if budget == null { return true; }
+    let wanted = budget.allocated + bytes as u64;
+    if wanted > budget.charged {
+        let missing = wanted - budget.charged;
+        let available = gs_memory::available(budget.broker,budget.owner,gs_memory::QUERY);
+        if missing > available { w.storage_subcode = gs_error::QUERY_MEMORY; return false; }
+        let extra = min(available,max(missing,4096));
+        var reservation = gs_memory::reserve(budget.broker,budget.owner,gs_memory::QUERY,extra,extra);
+        if reservation.status != 0 {
+            assert(reservation.status == gs_memory::LIMIT);
+            w.storage_subcode = reservation.subcode;
+            return false;
+        }
+        let committed = gs_memory::commit(budget.broker,reservation.handle);
+        assert(committed == 0);
+        budget.charged += extra;
+    }
+    budget.allocated = wanted;
+    return true;
+}
+// The opcode's owning frame must have ended before returning capacity.
+fn release(budget: Budget?) {
+    if budget == null || budget.charged == 0 { return; }
+    let released = gs_memory::release_live(budget.broker,budget.owner,gs_memory::QUERY,budget.charged);
+    assert(released == 0);
+    let discarded = gs_memory::discard_retained(budget.broker,budget.owner,gs_memory::QUERY,budget.charged);
+    assert(discarded == 0);
+    budget.charged = 0; budget.allocated = 0;
 }
 
 fn error(status: i32, subcode: i32, offset: i64) -> JsonResult {
@@ -109,6 +152,10 @@ fn spend_metered<Ctx,Poll>(w: JsonWorkspace&, amount: i64, meter: gs_work::Meter
 }
 fn work_status(meter: gs_work::Meter&) -> i32 {
     return if meter.status != 0 { meter.status } else { LIMIT };
+}
+fn storage_error(w: const JsonWorkspace&, meter: gs_work::Meter&, offset: i64) -> JsonResult {
+    if meter.status != 0 { return error(meter.status, 0, offset); }
+    return error(LIMIT, w.storage_subcode as i32, offset);
 }
 fn digit(c: u8) -> bool { return c >= '0' && c <= '9'; }
 fn whitespace(c: u8) -> bool { return c == ' ' || c == 9 || c == 10 || c == 13; }
@@ -127,6 +174,7 @@ fn skip_space_metered<Ctx,Poll>(source: const u8[:], position: i64&, w: JsonWork
 }
 fn put_text(w: JsonWorkspace&, c: u8, limits: JsonLimits) -> bool {
     if w.text_count >= limits.decoded_bytes || w.storage_left < 1 { return false; }
+    if w.text_count == w.text.len && !charge(w,1) { return false; }
     gs_prefix::append(w.text,w.text_count,c);
     w.storage_left -= 1;
     return true;
@@ -204,13 +252,13 @@ fn string_token_metered<Ctx,Poll>(source: const u8[:], position: i64&, w: JsonWo
                     return error(TYPE, INVALID_JSON, position);
                 }
             } else { return error(TYPE, INVALID_JSON, position - 1); }
-            if !put_scalar(w, scalar, limits) { return error(work_status(meter), 0, position); }
+            if !put_scalar(w, scalar, limits) { return storage_error(w,meter,position); }
         } else {
             let decoded = goossql::utf8_decode(source, position);
             if decoded.status != 0 { return error(TYPE, INVALID_JSON, position); }
             if !spend_metered(w, decoded.offset - position - 1, meter, context, Poll) { return error(work_status(meter), 0, position); }
             while position < decoded.offset {
-                if !put_text(w, source[position], limits) { return error(work_status(meter), 0, position); }
+                if !put_text(w, source[position], limits) { return storage_error(w,meter,position); }
                 position += 1;
             }
         }
@@ -279,14 +327,17 @@ fn duplicate_metered<Ctx,Poll>(w: JsonWorkspace&, parent: i64, start: i64, end: 
 
 fn parse_metered<Ctx,Poll>(source: const u8[:], w: JsonWorkspace&, limits: JsonLimits, meter: gs_work::Meter&, context: Ctx&) -> JsonResult {
     w.node_count = 0; w.text_count = 0; w.token_count = 0;
+    w.storage_subcode = 0;
     if limits.document_bytes < 0 || limits.document_bytes > 16777216 ||
        limits.nodes < 1 || limits.nodes > 262144 || limits.decoded_bytes < 0 ||
        limits.decoded_bytes > 16777216 || limits.work < 0 || limits.storage_bytes < 0 ||
        limits.nesting < 0 || limits.nesting > 256 { return error(MISUSE, 0, 0); }
     w.work_left = limits.work;
     w.storage_left = limits.storage_bytes;
-    if source.len > limits.document_bytes || w.storage_left < 8192 { return error(work_status(meter), 0, 0); }
-    w.storage_left -= 8192;
+    if source.len > limits.document_bytes || w.storage_left < STACK_CHARGE || !charge(w,STACK_CHARGE) {
+        return storage_error(w,meter,0);
+    }
+    w.storage_left -= STACK_CHARGE;
     var stack: Frame[256] = [Frame {}; 256];
     var depth: i64 = 0;
     var position: i64 = 0;
@@ -338,7 +389,7 @@ fn parse_metered<Ctx,Poll>(source: const u8[:], w: JsonWorkspace&, limits: JsonL
             name_end = stack[depth - 1].name_end;
         }
         if position == source.len { return error(TYPE, INVALID_JSON, position); }
-        if w.node_count >= limits.nodes || w.storage_left < 80 { return error(work_status(meter), 0, position); }
+        if w.node_count >= limits.nodes || w.storage_left < NODE_CHARGE { return error(work_status(meter), 0, position); }
         var node = JsonNode { start: position, name_start: name_start, name_end: name_end };
         let c = source[position];
         var token = JsonResult {};
@@ -367,8 +418,9 @@ fn parse_metered<Ctx,Poll>(source: const u8[:], w: JsonWorkspace&, limits: JsonL
         if token.status != 0 { return token; }
         node.end = position;
         let index = w.node_count;
+        if index == w.nodes.len && !charge(w,NODE_CHARGE) { return storage_error(w,meter,position); }
         gs_prefix::append(w.nodes,w.node_count,node);
-        w.storage_left -= 80;
+        w.storage_left -= NODE_CHARGE;
         if parent >= 0 {
             let last = w.nodes[parent].last;
             if last < 0 { w.nodes[parent].first = index; }
@@ -429,6 +481,7 @@ fn select_metered<Ctx,Poll>(source: const u8[:], pointer: const u8[:], w: JsonWo
             if w.token_count >= limits.decoded_bytes - w.text_count || w.storage_left < 1 {
                 return error(work_status(meter), 0, offset);
             }
+            if w.token_count == w.token.len && !charge(w,1) { return storage_error(w,meter,offset); }
             gs_prefix::append(w.token,w.token_count,c);
             w.storage_left -= 1;
         }

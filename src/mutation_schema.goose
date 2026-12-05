@@ -233,7 +233,7 @@ fn prepare_metered<C,Poll>(view: const gs_catalog::View&, table: const gs_table_
     prepared.ready = true; return Result {};
 }
 fn execute_metered<C,Poll>(programs: gs_schema_program::Pool&, broker: gs_memory::Broker&, handle: gs_schema_program::Handle,
-    row: const gs_value::Value[:], registers: gs_value::Value[:], defined: bool[:], arena: u8[:], json: gs_json::JsonWorkspace&,
+    row: const gs_value::Value[:], registers: gs_value::Value[:], defined: bool[:], arena: u8[:], json: gs_json::Budget?,
     clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> gs_expression::Result {
     let at = gs_schema_program::index(programs,broker,handle); if at < 0 { return gs_expression::Result { status: gs_memory::MISUSE }; }
     let program: const gs_expression::Program& = programs.contexts[at].program;
@@ -242,7 +242,7 @@ fn execute_metered<C,Poll>(programs: gs_schema_program::Pool&, broker: gs_memory
 }
 fn candidate_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: const Prepared&, programs: gs_schema_program::Pool&,
     broker: gs_memory::Broker&, row: gs_value::Value[:], registers: gs_value::Value[:], defined: bool[:], arena: u8[:],
-    json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Result {
+    json: gs_json::Budget?, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Result {
     if !prepared.ready || prepared.table != table.object || prepared.epoch != table.epoch || row.len != table.storage.bindings.len {
         return Result { status: gs_memory::MISUSE };
     }
@@ -253,7 +253,7 @@ fn candidate_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared
     }
     let generated = gs_generated_row::evaluate_metered(programs,broker,prepared.storage.generated[..prepared.generated],prepared.storage.order[..prepared.generated],
         row,registers,defined,arena,json,clock,meter,context,Poll);
-    if generated.status != 0 { return Result { status: generated.status, object: table.object }; }
+    if generated.status != 0 { return Result { status: generated.status, subcode: generated.subcode, object: table.object }; }
     var used = generated.bytes_used;
     for i in prepared.constraints {
         let constraint = prepared.storage.constraints[i];
@@ -266,27 +266,29 @@ fn candidate_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared
             }
         } else if constraint.kind == CHECK {
             let checked = execute_metered(programs,broker,constraint.program,row,registers,defined,arena[used..],json,clock,meter,context,Poll);
-            if checked.status != 0 { return Result { status: checked.status, object: table.object, constraint: constraint.object }; }
+            if checked.status != 0 { return Result { status: checked.status, subcode: checked.subcode, object: table.object, constraint: constraint.object }; }
             used += checked.bytes_used;
             if !checked.value.is_null && checked.value.integer == 0 { return Result { status: gs_catalog::CONSTRAINT, subcode: gs_error::CHECK, object: table.object, constraint: constraint.object }; }
         }
     }
     return Result { bytes_used: used };
 }
-struct Entry { status: i32 = 0, present: bool = true, nullable: bool = false, bytes: i64 = 0, key_bytes: i64 = 0 }
+struct Entry {
+    status: i32 = 0, present: bool = true, nullable: bool = false, bytes: i64 = 0, key_bytes: i64 = 0, subcode: u32 = 0
+}
 // Canonical logical key plus RowId suffix permits statement-final UNIQUE checks,
 // including swaps. INCLUDE fields are payload, never part of logical identity.
 fn entry_metered<C,Poll>(table: const gs_table_schema::Descriptor&, index: const Index&, row_id: u64,
     row: const gs_value::Value[:], programs: gs_schema_program::Pool&, broker: gs_memory::Broker&,
     terms: gs_key::Term[:], included: gs_value::Value[:], registers: gs_value::Value[:], defined: bool[:], arena: u8[:], output: u8[:],
-    json: gs_json::JsonWorkspace&, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Entry {
+    json: gs_json::Budget?, clock: const gs_builtin::StatementClock&, meter: gs_work::Meter&, context: C&) -> Entry {
     if !gs_tree_page::valid_row_id(row_id) || row.len != table.storage.bindings.len || terms.len < index.count || included.len < index.includes || output.len < 16 {
         return Entry { status: gs_memory::MISUSE };
     }
     var used: i64 = 0; var result = Entry {};
     if index.predicate.pool != 0 {
         let predicate = execute_metered(programs,broker,index.predicate,row,registers,defined,arena,json,clock,meter,context,Poll);
-        if predicate.status != 0 { return Entry { status: predicate.status }; }
+        if predicate.status != 0 { return Entry { status: predicate.status, subcode: predicate.subcode }; }
         if predicate.value.is_null || predicate.value.integer == 0 { return Entry { present: false }; } used += predicate.bytes_used;
     }
     for i in index.count {
@@ -295,16 +297,14 @@ fn entry_metered<C,Poll>(table: const gs_table_schema::Descriptor&, index: const
         if term.column >= 0 { terms[i] = gs_key::Term { value: row[term.column], descending: term.descending }; }
         else {
             let value = execute_metered(programs,broker,term.program,row,registers,defined,arena[used..],json,clock,meter,context,Poll);
-            if value.status != 0 { return Entry { status: value.status }; }
+            if value.status != 0 { return Entry { status: value.status, subcode: value.subcode }; }
             terms[i] = gs_key::Term { value: value.value, descending: term.descending }; used += value.bytes_used;
         }
         if !gs_cast::identical(terms[i].value.descriptor,term.descriptor) { return Entry { status: gs_binder::TYPE }; }
         if terms[i].value.is_null { result.nullable = true; }
     }
-    let size = gs_key::size(terms[..index.count]); if size.status != 0 { return Entry { status: size.status }; }
-    if size.bytes > output.len - 16 { return Entry { status: gs_memory::LIMIT }; }
-    if !gs_work::spend(meter,context,size.bytes as u64,Poll) { return Entry { status: meter.status }; }
-    let encoded = gs_key::encode(terms[..index.count],output[16..16 + size.bytes]); if encoded != 0 { return Entry { status: encoded }; }
+    let size = gs_key::size(terms[..index.count]);
+    if size.status != 0 { return Entry { status: size.status, subcode: if size.status == gs_memory::LIMIT { gs_error::INDEX_KEY } else { 0 } }; }
     var payload: i64 = 0;
     for i in index.includes {
         let at = column(table,gs_page::read_u64(index.included,4 + i * 8),meter,context,Poll);
@@ -312,12 +312,21 @@ fn entry_metered<C,Poll>(table: const gs_table_schema::Descriptor&, index: const
     }
     if index.includes > 0 {
         let included_size = gs_value::row_size_metered(included[..index.includes],meter,context,Poll);
-        if included_size.status != 0 { return Entry { status: included_size.status }; } payload = included_size.bytes;
-        if payload > output.len - 16 - size.bytes { return Entry { status: gs_memory::LIMIT }; }
-        let status = gs_value::encode_row_metered(included[..index.includes],output[16 + size.bytes..16 + size.bytes + payload],meter,context,Poll);
+        if included_size.status != 0 {
+            return Entry { status: included_size.status,
+                subcode: if included_size.status == gs_memory::LIMIT && meter.status == 0 { gs_error::INDEX_CELL } else { 0 } };
+        }
+        payload = included_size.bytes;
+    }
+    let length = 16 + size.bytes + payload;
+    if length > gs_tree_page::MAX_INDEX_CELL_BYTES { return Entry { status: gs_memory::LIMIT, subcode: gs_error::INDEX_CELL }; }
+    if length > output.len { return Entry { status: gs_memory::LIMIT }; }
+    if !gs_work::spend(meter,context,size.bytes as u64,Poll) { return Entry { status: meter.status }; }
+    let encoded = gs_key::encode(terms[..index.count],output[16..16 + size.bytes]); if encoded != 0 { return Entry { status: encoded }; }
+    if index.includes > 0 {
+        let status = gs_value::encode_validated_row_metered(included[..index.includes],output[16 + size.bytes..length],meter,context,Poll);
         if status != 0 { return Entry { status: status }; }
     }
-    if 16 + size.bytes + payload > gs_tree_page::MAX_INDEX_CELL_BYTES { return Entry { status: gs_memory::LIMIT }; }
     gs_page::write_u16(output,0,size.bytes as u16); gs_page::write_u16(output,2,0); gs_page::write_u64(output,4,row_id);
-    gs_page::write_u32(output,12,payload as u32); result.bytes = 16 + size.bytes + payload; result.key_bytes = size.bytes; return result;
+    gs_page::write_u32(output,12,payload as u32); result.bytes = length; result.key_bytes = size.bytes; return result;
 }

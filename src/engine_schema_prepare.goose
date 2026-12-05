@@ -107,7 +107,8 @@ fn structural(h: gs_statement_pool::Handle, sql: const u8[:], ast: gs_parser::As
     result.status = gs_host::admit(gs_engine_runtime::broker,h.owner,gs_memory::METADATA,need.charge,lease).status;
     if result.status != 0 { return result; }
     {
-        var blueprint = gs_schema_ddl::Blueprint {}; var json = gs_json::JsonWorkspace {};
+        var blueprint = gs_schema_ddl::Blueprint {};
+        var json = gs_json::Budget { gs_engine_runtime::broker,h.owner };
         var pool = gs_schema_verify::filled_metered(need.pool,0 as u8,s.work,s.polling,gs_polling::poll);
         var columns = gs_schema_verify::filled_metered(need.columns,gs_schema_ddl::Column {},s.work,s.polling,gs_polling::poll);
         var constraints = gs_schema_verify::filled_metered(need.constraints,gs_schema_ddl::Constraint {},s.work,s.polling,gs_polling::poll);
@@ -143,8 +144,7 @@ fn structural(h: gs_statement_pool::Handle, sql: const u8[:], ast: gs_parser::As
     return result;
 }
 fn metadata(h: gs_statement_pool::Handle, sql: const u8[:], hosts: const gs_query_catalog::Hosts&,
-    syntax: gs_parser::Ast&, workspace: gs_query_compile::Workspace&, scalar: gs_binder::Plan&, plan: gs_relational::Plan&,
-    compilation: gs_host::Lease, options: gs_query_compile::Options) -> gs_binder::Diagnostic {
+    syntax: gs_parser::Ast&, compilation: gs_host::Lease, options: gs_query_compile::Options) -> gs_binder::Diagnostic {
     let s .= gs_engine_runtime::statements.contexts[h.index]; let c .= gs_engine_runtime::connections.contexts[s.connection.index];
     let schema = gs_catalog::view(c.cache); let kind = syntax.nodes[syntax.statement].kind;
     let need = gs_schema_binding::capacity_metered(sql.len,syntax.nodes.len,schema,options,s.work,s.polling,gs_polling::poll);
@@ -158,8 +158,12 @@ fn metadata(h: gs_statement_pool::Handle, sql: const u8[:], hosts: const gs_quer
         if result.status != 0 { break; } count += 1;
     }
     if result.status == 0 {
+        // Canonical rebinding clears the query owners. Keep those roots local
+        // so they cannot alias the catalog view or the caller's parser.
+        var workspace = gs_query_compile::Workspace {}; var scalar = gs_binder::Plan {}; var plan = gs_relational::Plan {};
         var declaration = gs_parser::Ast {}; var paths = gs_parser::Ast {}; var canonical = gs_query_canonical::Canonical {};
-        var blueprint = gs_schema_ddl::Blueprint {}; var json = gs_json::JsonWorkspace {}; var empty = gs_parser::Ast {};
+        var blueprint = gs_schema_ddl::Blueprint {}; var empty = gs_parser::Ast {};
+        var json = gs_json::Budget { gs_engine_runtime::broker,h.owner };
         var buffers = gs_schema_binding::Buffers {
             sql: gs_schema_verify::filled_metered(need.pool,0 as u8,s.work,s.polling,gs_polling::poll),
             columns: gs_schema_verify::filled_metered(column_bytes,0 as u8,s.work,s.polling,gs_polling::poll),
@@ -221,8 +225,7 @@ fn metadata(h: gs_statement_pool::Handle, sql: const u8[:], hosts: const gs_quer
     return result;
 }
 fn prepare_parsed(h: gs_statement_pool::Handle, sql: const u8[:], hosts: const gs_query_catalog::Hosts&,
-    syntax: gs_parser::Ast&, workspace: gs_query_compile::Workspace&, scalar: gs_binder::Plan&, plan: gs_relational::Plan&,
-    compilation: gs_host::Lease, options: gs_query_compile::Options = gs_query_compile::Options {}) -> gs_binder::Diagnostic {
+    syntax: gs_parser::Ast&, compilation: gs_host::Lease, options: gs_query_compile::Options = gs_query_compile::Options {}) -> gs_binder::Diagnostic {
     let i = gs_engine_query::statement_index(h); if i < 0 { return gs_binder::Diagnostic { status: gs_memory::MISUSE }; }
     let s .= gs_engine_runtime::statements.contexts[i];
     if s.state != gs_statement_pool::PREPARED || gs_statement_pool::children(s) || s.read_counted ||
@@ -242,7 +245,7 @@ fn prepare_parsed(h: gs_statement_pool::Handle, sql: const u8[:], hosts: const g
         if node.kind == gs_parser::PARAMETER { return gs_binder::Diagnostic { status: gs_binder::TYPE, start: node.start, end: node.end }; }
     }
     let result = if kind == gs_parser::CREATE_VIEW || kind == gs_parser::CREATE_TRIGGER {
-        metadata(h,sql,hosts,syntax,workspace,scalar,plan,compilation,options)
+        metadata(h,sql,hosts,syntax,compilation,options)
     } else { structural(h,sql,syntax,options) };
     s.diagnostic.binder = result;
     if result.status == 0 {

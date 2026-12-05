@@ -235,7 +235,10 @@ fn all_rows_endpoints() {
                         let frame = rows(start,before,end,after);
                         for kind in kinds {
                             output = Results {};
-                            assert(run(source,output,kind,gs_value::Type {},frame,deque) == 0 && output.written == 4);
+                            // An unbounded start never needs a deque, even when
+                            // the inclusive end trails or leads the output row.
+                            let scratch = if start == gs_window::UNBOUNDED_PRECEDING { deque[..0] } else { deque[..] };
+                            assert(run(source,output,kind,gs_value::Type {},frame,scratch) == 0 && output.written == 4);
                             for row in 4 {
                                 let low = reference_endpoint(start,before,row,false);
                                 let high = reference_endpoint(end,after,row,true);

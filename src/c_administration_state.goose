@@ -14,11 +14,12 @@ const SLOT_CHARGE: u64 = 8192;
 struct Options {
     operation: gs_operation::Options = gs_operation::Options {},
     integrity: u8 = gs_integrity::FULL, pages_per_step: u64 = 128,
-    temp_parent: u64 = 0, sort_bytes: i64 = 262144, bitmap_bytes: i64 = 262144,
+    sort_bytes: i64 = 262144, bitmap_bytes: i64 = 262144,
     byte_limit: u64 = 9223372036854775807
 }
 struct Result {
     status: i32 = 0, cleanup_status: i32 = 0,
+    subcode: u32 = 0, restore_status: i32 = 0,
     job: gs_runtime::Handle = gs_runtime::Handle {},
     backup: gs_backup::Result = gs_backup::Result {},
     integrity: gs_integrity::Result = gs_integrity::Result {},

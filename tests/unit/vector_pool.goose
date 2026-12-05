@@ -56,6 +56,7 @@ fn main() {
     assert(gs_vector_pool::finish_after_scope(receipts,broker) == 0);
     borrowed_values(broker,second);
     query_capacity(broker,second);
+    owned_before_transfer(broker,second);
     for account in broker.accounts {
         assert(account.counters[gs_memory::METADATA].retained == account.metadata_floor && account.counters[gs_memory::METADATA].live == 0);
         assert(account.counters[gs_memory::QUERY].retained == 0 && account.counters[gs_memory::QUERY].live == 0);
@@ -131,4 +132,35 @@ fn query_capacity(broker: gs_memory::Broker&, metadata: gs_memory::Handle) {
         assert(gs_vector_pool::retire(pool.registry,receipts,broker) == 0);
     }
     assert(gs_vector_pool::finish_after_scope(receipts,broker) == 0);
+}
+
+fn owned_before_transfer(broker: gs_memory::Broker&, other: gs_memory::Handle) {
+    let charge = gs_vector_pool::REGION_CHARGE + 32 * 8;
+    var owner = gs_memory::open(broker,gs_memory::Limits { query: charge }).handle;
+    var starved = gs_memory::open(broker,gs_memory::Limits { query: 128 }).handle;
+    var receipts = gs_vector_pool::Receipts {};
+    {
+        var pool = gs_vector_pool::Pool<i64> {};
+        var local = gs_vector_pool::Region {}; var remote = gs_vector_pool::Region {}; var empty = gs_vector_pool::Region {};
+        {
+            let lane = gs_vector_pool::lane(pool.storage,pool.index,pool.registry);
+            assert(gs_vector_pool::init(lane,receipts,broker,other,9714,8,gs_memory::QUERY) == 0);
+            let first = gs_vector_pool::vector(lane,owner,local);
+            let second = gs_vector_pool::vector(lane,other,remote);
+            assert(gs_vector_pool::reserve(first,receipts,broker,32) == 0 && gs_vector_pool::reserve(second,receipts,broker,32) == 0);
+            let original = local.slot;
+            assert(gs_vector_pool::release(first,broker) == 0 && gs_vector_pool::release(second,broker) == 0);
+            assert(gs_memory::available(broker,owner,gs_memory::QUERY) == 0);
+            assert(gs_vector_pool::reserve(first,receipts,broker,32) == 0 && local.slot == original);
+            let refused = gs_vector_pool::vector(lane,starved,empty);
+            var meter = gs_work::unlimited(); var pure = gs_work::Pure {};
+            let result = gs_vector_pool::reserve_checked_metered(refused,receipts,broker,32,meter,pure,gs_work::uninterrupted);
+            assert(result.status == gs_memory::LIMIT && result.subcode == gs_error::QUERY_MEMORY &&
+                result.required == charge && result.available == 128 && empty.slot < 0);
+            assert(gs_vector_pool::release(first,broker) == 0);
+        }
+        assert(gs_vector_pool::retire(pool.registry,receipts,broker) == 0);
+    }
+    assert(gs_vector_pool::finish_after_scope(receipts,broker) == 0);
+    assert(gs_memory::close(broker,owner) == 0 && gs_memory::close(broker,starved) == 0);
 }

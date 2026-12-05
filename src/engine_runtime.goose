@@ -56,7 +56,6 @@ var plans = gs_plan_store::Store {};
 // payloads remain owned by plans, never by an operation-local wrapper.
 var current_plan = gs_plan_store::empty(plans);
 var plan_receipts = gs_plan_store::Receipts {};
-var json = gs_json::JsonWorkspace {};
 var sources = gs_query_source::Pool {};
 var source_accounting = gs_query_source::Accounting {};
 var programs = gs_schema_program::Pool {};
