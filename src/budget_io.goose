@@ -39,6 +39,13 @@ fn qualified(adapter: Adapter&, error: gs_native::Error&) -> bool, i32 {
     let status = gs_native::capabilities(capabilities,error);
     return capabilities.qualified_durable == 1, status;
 }
+fn directory_qualified(adapter: Adapter&, directory: u64, error: gs_native::Error&) -> bool, i32 {
+    let adapter_ok, status = qualified(adapter,error);
+    if status != 0 || !adapter_ok { return false, status; }
+    var dir_ok: u32 = 0;
+    let dir_status = gs_native::directory_durable_qualified(directory,dir_ok,error);
+    return dir_status == 0 && dir_ok == 1, dir_status;
+}
 fn read(adapter: Adapter&, file: u64, output: u8[:], offset: u64) -> gs_native::TransferResult {
     return gs_native::read_all(file,output,offset,adapter.budget);
 }

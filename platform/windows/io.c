@@ -234,6 +234,21 @@ int32_t gs_native_get_capabilities(gs_native_capabilities *out, gs_native_error 
     return gs_native_result(error, GS_NATIVE_OK, 0);
 }
 
+int32_t gs_native_directory_durable_qualified(gs_native_handle directory,
+                                              uint32_t *qualified,
+                                              gs_native_error *error)
+{
+    HANDLE handle;
+    if (qualified == NULL)
+        return gs_native_result(error, GS_NATIVE_INVALID, 0);
+    *qualified = 0;
+    int32_t status = windows_handle(directory, GS_NATIVE_KIND_DIRECTORY, &handle, error);
+    if (status != GS_NATIVE_OK)
+        return status;
+    (void)handle;
+    return gs_native_result(error, GS_NATIVE_OK, 0);
+}
+
 int32_t gs_native_open_directory(const uint8_t *path, uint64_t length,
                                  gs_native_handle *out, gs_native_error *error)
 {

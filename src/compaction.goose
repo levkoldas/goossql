@@ -169,6 +169,11 @@ fn construct<A>(adapter: A&, source: gs_backup::Source&, file: u64, uuid: u8[16]
     if !gs_bytes::matches(identity_check.identity.uuid,0,source.uuid) { return Built { status: gs_backup::CORRUPT }; }
     let decoded = read_state(adapter,source,source.file,source.bytes,s.writer.io); if decoded.status != 0 { return Built { status: decoded.status }; }
     let original = decoded.state; if original.sequence != source.sequence { return Built { status: gs_backup::CORRUPT }; }
+    // Reserve page 2 for the first catalog leaf so user table/index roots
+    // always satisfy the catalog contract (root PageId >= 3) and empty
+    // databases still have catalog_root == 2 and page_count == 3.
+    let catalog_first = gs_private_image::allocate(image);
+    if catalog_first.status != 0 { return Built { status: catalog_first.status, failure: image.failure }; }
     var cursor = gs_compaction_scan::Cursor { file: source.file, pages: original.page_count, sequence: original.sequence, owner: 1, kind: gs_page::TREE_CATALOG };
     var status = gs_compaction_scan::start(adapter,source,cursor,s.catalog_page,original.catalog_root); if status != 0 { return Built { status: status }; }
     var roots: i64 = 0; var visited: u64 = 0;
@@ -189,7 +194,7 @@ fn construct<A>(adapter: A&, source: gs_backup::Source&, file: u64, uuid: u8[16]
     if result.discarded_statistics != 0 && original.statistics_generation == 18446744073709551615 { return Built { status: 1011 }; }
     cursor = gs_compaction_scan::Cursor { file: source.file, pages: original.page_count, sequence: original.sequence, owner: 1, kind: gs_page::TREE_CATALOG };
     status = gs_compaction_scan::start(adapter,source,cursor,s.catalog_page,original.catalog_root); if status != 0 { return Built { status: status }; }
-    var catalog = gs_private_image::Bulk {}; status = gs_private_image::start(image,catalog,s.writer,1,gs_page::TREE_CATALOG);
+    var catalog = gs_private_image::Bulk {}; status = gs_private_image::start_at(image,catalog,s.writer,1,gs_page::TREE_CATALOG,catalog_first.page);
     if status != 0 { return Built { status: status }; } var at: i64 = 0;
     while !cursor.ended {
         let r = record(adapter,source,cursor,s); if r.status != 0 { return Built { status: r.status }; }

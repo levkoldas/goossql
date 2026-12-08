@@ -85,9 +85,17 @@ fn fixture(broker: gs_memory::Broker&, owner: gs_memory::Handle,
     }
     var error = gs_native::Error {};
     let qualified, qualification = adapter.qualified(error);
-    assert(qualification == 0 && !qualified);
-    let denied = gs_pager::attach_native(store,broker,owner,adapter,context,false,2,2,1048576,19,53,71,work,polling,adapter.budget);
-    assert(denied.status == 1002);
+    assert(qualification == 0);
+    if !qualified {
+        let denied = gs_pager::attach_native(store,broker,owner,adapter,context,false,2,2,1048576,19,53,71,work,polling,adapter.budget);
+        assert(denied.status == 1002);
+    } else {
+        let writable = gs_pager::attach_native(store,broker,owner,adapter,context,false,2,2,1048576,19,53,71,work,polling,adapter.budget);
+        assert(writable.status == 0 && broker.retained == retained);
+        assert(gs_pager::read(store,broker,writable.index,last,page) == 0 && page == original);
+        let consumed = gs_pager::operation(store,writable.index); work = consumed.work; polling = consumed.polling; adapter.budget = consumed.io;
+        assert(gs_pager::close(store,broker,writable.index) == 0);
+    }
     assert(adapter.pending_handle == 0 && !adapter.tracker.in_flight);
     // A checker owns an unpublished fd, not a database journal namespace. A
     // sibling journal must neither block the private image nor be touched.

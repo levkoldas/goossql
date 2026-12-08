@@ -35,7 +35,8 @@ struct Frame {
     bytes: u8[4096] = [0;4096],
     next: i64 = -1, prior: i64 = -1, undo: i64 = -1, slot: i64 = -1,
     epoch: u64 = 0, frozen_sequence: u64 = 0, sequenced: bool = false,
-    collecting: bool = false, needed: bool = false
+    collecting: bool = false, needed: bool = false,
+    valid: bool = false, tree_validated: bool = false
 }
 struct Mark { name: u64 = 0, undo: i64 = -1, previous: i64 = -1, next: i64 = -1 }
 struct AdmissionFailure { subcode: u32 = 0, required: u64 = 0, available: u64 = 0 }
@@ -170,13 +171,15 @@ fn acquire(s: Store&, b: gs_memory::Broker&, db: i64, committed: bool) -> Result
     let d .= s.databases[db]; let free = d.private_free;
     if committed && d.committed_free >= 0 {
         let frame = d.committed_free; d.committed_free = s.frames[frame].next;
-        s.frames[frame].next = -1; return Result { index: frame };
+        s.frames[frame].next = -1; s.frames[frame].valid = false; s.frames[frame].tree_validated = false;
+        return Result { index: frame };
     }
     if !committed && free >= 0 {
         d.private_free = s.frames[free].next;
         s.frames[free].next = -1; s.frames[free].prior = -1;
         s.frames[free].undo = -1; s.frames[free].slot = -1;
         s.frames[free].sequenced = false;
+        s.frames[free].valid = false; s.frames[free].tree_validated = false;
         return Result { index: free };
     }
     let status = charge(s,b,db,if committed { gs_memory::PRIVATE_DB } else { gs_memory::DIRTY },FRAME_CHARGE);
@@ -185,6 +188,7 @@ fn acquire(s: Store&, b: gs_memory::Broker&, db: i64, committed: bool) -> Result
 }
 fn recycle(s: Store&, db: i64, frame: i64) {
     if s.databases[db].overlay_state_frame == frame { s.databases[db].overlay_state_frame = -1; }
+    s.frames[frame].valid = false; s.frames[frame].tree_validated = false;
     s.frames[frame].next = s.databases[db].private_free;
     s.databases[db].private_free = frame;
 }
@@ -328,6 +332,36 @@ fn validate_private_tree(s: Store&, db: i64, bytes: const u8[:], id: u64, sequen
     let status = validate_tree(s,db,bytes,decoded.header,kind,owner);
     return gs_page::DecodedHeader { status: status, header: decoded.header };
 }
+// Unscoped raw/integrity reads (kind == 0) always re-hash RAM frames. Tree
+// navigation caches checksum and structural validation per private frame,
+// matching native page_cache::with_tree_page.
+fn validate_frame_tree(s: Store&, db: i64, frame: i64, id: u64, sequence: u64,
+    kind: u32, owner: u64) -> gs_page::DecodedHeader {
+    let bytes = s.frames[frame].bytes[..];
+    if kind == 0 { return validate_private(s,db,bytes,id,sequence); }
+    if s.frames[frame].valid {
+        let decoded = gs_page::decode_checksummed_header(bytes,id,sequence);
+        if decoded.status != OK { return decoded; }
+        let h = decoded.header;
+        if (h.type_id != gs_page::LEAF && h.type_id != gs_page::INTERNAL) ||
+           h.flags != kind || h.owner_id != owner {
+            return gs_page::DecodedHeader { status: CORRUPT };
+        }
+        if s.frames[frame].tree_validated {
+            if !spend(s,db,1) { return gs_page::DecodedHeader { status: s.databases[db].work.status }; }
+            return decoded;
+        }
+        let status = validate_tree(s,db,bytes,h,kind,owner);
+        if status == OK { s.frames[frame].tree_validated = true; }
+        return gs_page::DecodedHeader { status: status, header: h };
+    }
+    let decoded = validate_private_tree(s,db,bytes,id,sequence,kind,owner);
+    if decoded.status == OK {
+        s.frames[frame].valid = true;
+        s.frames[frame].tree_validated = true;
+    }
+    return decoded;
+}
 fn load_native<Poll>(loader: Loader&, id: u64, output: u8[:], meter: gs_work::Meter&) -> gs_page_cache::LoadResult {
     if id >= MAX_PAGES { return gs_page_cache::LoadResult { status: CORRUPT }; }
     let transferred = gs_native::read_all(loader.file,output,id * 4096,loader.budget);
@@ -350,10 +384,10 @@ fn with_committed_tree<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u
         let slot = lookup(s,db,id);
         if s.databases[db].work.status != OK { return s.databases[db].work.status; }
         if slot < 0 || s.pages[slot].committed < 0 { return CORRUPT; }
-        let bytes = s.frames[s.pages[slot].committed].bytes[..];
-        let decoded = validate_private_tree(s,db,bytes,id,s.databases[db].committed_sequence,tree_kind,tree_owner);
+        let frame = s.pages[slot].committed;
+        let decoded = validate_frame_tree(s,db,frame,id,s.databases[db].committed_sequence,tree_kind,tree_owner);
         if decoded.status != OK { return decoded.status; }
-        return Visit(context,bytes,decoded.header);
+        return Visit(context,s.frames[frame].bytes[..],decoded.header);
     }
     let d .= s.databases[db];
     d.native_status = 0; d.native_error = gs_native::Error {};
@@ -432,10 +466,9 @@ fn with_tree_page_view<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u
         if slot < 0 || s.pages[slot].committed < 0 { return CORRUPT; }
         frame = s.pages[slot].committed; sequence = d.committed_sequence;
     }
-    let bytes = s.frames[frame].bytes[..];
-    let decoded = validate_private_tree(s,db,bytes,id,sequence,tree_kind,tree_owner);
+    let decoded = validate_frame_tree(s,db,frame,id,sequence,tree_kind,tree_owner);
     if decoded.status != OK { return decoded.status; }
-    let status = Visit(context,bytes,decoded.header);
+    let status = Visit(context,s.frames[frame].bytes[..],decoded.header);
     if reuse && status == OK && decoded.header.type_id == gs_page::LEAF {
         leaf = LeafView { true,db,d.view_generation,frame,decoded.header };
     }
@@ -481,6 +514,7 @@ fn writable(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, fresh: bool) -> 
     if id == 1 { d.overlay_state_frame = -1; }
     if old >= 0 && s.frames[old].epoch == d.epoch {
         invalidate_view(s,db);
+        s.frames[old].valid = false; s.frames[old].tree_validated = false;
         if fresh { for &byte in s.frames[old].bytes { byte = 0; } }
         return Result { index: old };
     }
@@ -510,7 +544,28 @@ fn write(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, bytes: const u8[:])
     if checked.status != OK { return checked.status; }
     let frame = writable(s,b,db,id,false);
     if frame.status != OK { return frame.status; }
-    s.frames[frame.index].bytes[..].move_from(bytes); return OK;
+    s.frames[frame.index].bytes[..].move_from(bytes);
+    s.frames[frame.index].valid = true; s.frames[frame.index].tree_validated = false;
+    return OK;
+}
+// Internal B-tree write path: caller just produced and CRC-sealed a valid
+// LEAF/INTERNAL page via gs_tree_page/gs_page. Avoids re-hashing 4096 bytes
+// and re-validating every cell on the next tree access while keeping header
+// checks intact and raw/integrity reads (kind == 0) fully CRC-authenticated.
+fn write_tree(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, bytes: const u8[:]) -> i32 {
+    if bytes.len != 4096 { return MISUSE; }
+    let st = state(s,b,db);
+    if st.status != OK { return st.status; }
+    if id >= st.state.page_count { return CORRUPT; }
+    if bytes[0] != 'G' || bytes[1] != 'S' || bytes[2] != 'P' || bytes[3] != 'G' { return CORRUPT; }
+    let checked = gs_page::decode_checksummed_header(bytes, id, st.state.sequence);
+    if checked.status != OK { return checked.status; }
+    if checked.header.type_id != gs_page::LEAF && checked.header.type_id != gs_page::INTERNAL { return CORRUPT; }
+    let frame = writable(s,b,db,id,false);
+    if frame.status != OK { return frame.status; }
+    s.frames[frame.index].bytes[..].move_from(bytes);
+    s.frames[frame.index].valid = true; s.frames[frame.index].tree_validated = true;
+    return OK;
 }
 fn put_state(s: Store&, b: gs_memory::Broker&, db: i64, st: const gs_format::State&) -> i32 {
     if !gs_format::valid_state(st) { return CORRUPT; }
@@ -954,7 +1009,7 @@ fn attach_native<A>(s: Store&, b: gs_memory::Broker&, owner: gs_memory::Handle,
     var loader = Loader { file: context.file, budget: io, polling: polling, native_status: native_status, native_error: native_error };
     if !gs_work::spend(work,loader,1,poll_loader) { return OpenResult { status: work.status }; }
     if !readonly {
-        let supported = gs_recovery::qualified(adapter);
+        let supported = gs_recovery::qualified_directory(adapter,context.directory);
         if supported.status != OK { return OpenResult { status: supported.status, recovery: supported }; }
     }
     let recovered = gs_recovery::recover(adapter,context,!readonly);

@@ -454,6 +454,7 @@ class Campaign:
                 self.run(state, "reconcile", "reopen-reconcile")
                 self.finish(state, reopened=True, snapshots=snapshots, expected="new")
         self.document["baseline_events"] = baseline[-1]["event"]
+        seen_recovery = {}
         for event in baseline[::2]:
             number = event["event"]
             for edge in ("before", "after"):
@@ -464,7 +465,15 @@ class Campaign:
                     expected = None if snapshots is None else cut_outcome((number, edge), marker_write)
                     # Clone the entire interrupted namespace before any reopen
                     # changes it. Nested cuts exercise recovery, not a clean seed.
-                    self.recovery_matrix(name, state[1], snapshots, expected)
+                    if self.args.dedup_recovery:
+                        digest_key = (json.dumps(namespace_digest(state[1]), sort_keys=True), expected)
+                        if digest_key in seen_recovery:
+                            state[2]["recovery_dedup_of"] = seen_recovery[digest_key]
+                        else:
+                            self.recovery_matrix(name, state[1], snapshots, expected)
+                            seen_recovery[digest_key] = name
+                    else:
+                        self.recovery_matrix(name, state[1], snapshots, expected)
                     self.finish(state, snapshots=snapshots, expected=expected)
         sync_events = [event for event in baseline if event["edge"] == "after"
                        and event["operation"] in SYNCS and event["result"] == 0]
@@ -513,6 +522,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=30.0, help="seconds per subprocess")
     parser.add_argument("--log-limit", type=int, default=65536, help="maximum bytes per stdout/stderr stream")
     parser.add_argument("--trace-limit", type=int, default=64 * 1024 * 1024, help="maximum trace bytes per command")
+    parser.add_argument("--dedup-recovery", action="store_true",
+                        help="run nested recovery matrix once per distinct interrupted namespace byte state")
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("real boundary campaigns require Linux /proc and LD_PRELOAD")

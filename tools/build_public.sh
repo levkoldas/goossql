@@ -25,11 +25,11 @@ esac
 record python3 tools/sdk_version.py --goose "$GOOSE" --cc "$CC" --ar "$AR" --cflags="$CFLAGS" \
     --generated-c build/public/goossql_generated.c --generated-header build/public/goossql_generated.h \
     --platform "$platform" --output build/public/goossql_sdk_version.h
-for source in build/public/goossql_generated.c platform/public.c platform/public_records.c platform/native.c platform/ffi.c platform/host.c platform/arrow.c platform/trace.c "platform/$platform/io.c"; do
+for source in build/public/goossql_generated.c platform/public.c platform/public_records.c platform/native.c platform/ffi.c platform/crc32c.c platform/host.c platform/arrow.c platform/trace.c "platform/$platform/io.c"; do
     object="build/public/$(basename "$source" .c).o"
     record "$CC" -std=c11 $CFLAGS -fPIC -fvisibility=hidden -DGOOSSQL_BUILDING_LIBRARY -fno-fast-math -ffp-contract=off -Ibuild/public -c "$source" -o "$object" -pthread
 done
-objects='build/public/goossql_generated.o build/public/public.o build/public/public_records.o build/public/native.o build/public/ffi.o build/public/host.o build/public/arrow.o build/public/trace.o build/public/io.o'
+objects='build/public/goossql_generated.o build/public/public.o build/public/public_records.o build/public/native.o build/public/ffi.o build/public/crc32c.o build/public/host.o build/public/arrow.o build/public/trace.o build/public/io.o'
 record "$AR" rcs build/public/libgoossql.a $objects
 record "$CC" -shared $objects -o "build/public/$shared" $libraries $shared_flags
 python3 tests/abi/public_exports.py "build/public/$shared"

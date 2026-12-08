@@ -112,7 +112,9 @@ fn cases(broker: gs_memory::Broker&, declaration: gs_parser::Ast&, workspace: gs
     let target = gs_schema_binding::bind_trigger_target_metered(trigger,declaration,schema,buffers.name,meter,context,gs_work::uninterrupted);
     assert(target.diagnostic.status == 0 && target.object == 16 && target.event == 2 && target.when >= 0 && target.body >= 0);
 }
-fn trigger_compile(broker: gs_memory::Broker&, declaration: gs_parser::Ast&, workspace: gs_query_compile::Workspace&, syntax: gs_parser::Ast&, scalar: gs_binder::Plan&, plan: gs_relational::Plan&, paths: gs_parser::Ast&, canonical: gs_query_canonical::Canonical&, buffers: gs_schema_binding::Buffers&, leases: const gs_host::Lease[:], hosts: const gs_query_catalog::Hosts&, storage: gs_schema_binding::TriggerStorage&, schema: const gs_catalog::View&, source: const u8[:], status: i32 = 0) -> gs_schema_binding::TriggerResult {
+fn trigger_compile(broker: gs_memory::Broker&, canonical: gs_query_canonical::Canonical&, buffers: gs_schema_binding::Buffers&, leases: const gs_host::Lease[:], hosts: const gs_query_catalog::Hosts&, storage: gs_schema_binding::TriggerStorage&, schema: const gs_catalog::View&, source: const u8[:], status: i32 = 0) -> gs_schema_binding::TriggerResult {
+    var declaration = gs_parser::Ast {}; var workspace = gs_query_compile::Workspace {}; var syntax = gs_parser::Ast {};
+    var scalar = gs_binder::Plan {}; var plan = gs_relational::Plan {}; var paths = gs_parser::Ast {};
     clear(declaration,workspace,syntax,scalar,plan,paths,canonical); var meter = gs_work::Meter { remaining: 16777216 }; var context = gs_work::Pure {};
     let result = gs_schema_binding::compile_trigger_metered(source,schema,hosts,declaration,workspace,syntax,scalar,plan,canonical,storage,buffers,
         gs_query_compile::Options {},broker,leases[0],leases[1],leases[3],meter,context,gs_work::uninterrupted);
@@ -129,23 +131,31 @@ fn trigger_record(output: u8[:], buffers: const gs_schema_binding::Buffers&, can
     put(fields,count,pool,used,144,manifest); count += 1;
     let encoded = gs_catalog::encode(gs_catalog::TRIGGER,18,fields[..count],pool[..used],output); assert(encoded.status == 0); return encoded.bytes;
 }
-fn trigger_verify(broker: gs_memory::Broker&, declaration: gs_parser::Ast&, workspace: gs_query_compile::Workspace&, syntax: gs_parser::Ast&, scalar: gs_binder::Plan&, plan: gs_relational::Plan&, paths: gs_parser::Ast&, canonical: gs_query_canonical::Canonical&, buffers: gs_schema_binding::Buffers&, leases: const gs_host::Lease[:], hosts: const gs_query_catalog::Hosts&, storage: gs_schema_binding::TriggerStorage&, schema: const gs_catalog::View&, record: const u8[:], status: i32 = 0) {
+fn trigger_verify(broker: gs_memory::Broker&, canonical: gs_query_canonical::Canonical&, buffers: gs_schema_binding::Buffers&, leases: const gs_host::Lease[:], hosts: const gs_query_catalog::Hosts&, storage: gs_schema_binding::TriggerStorage&, schema: const gs_catalog::View&, record: const u8[:], status: i32 = 0) {
+    var declaration = gs_parser::Ast {}; var workspace = gs_query_compile::Workspace {}; var syntax = gs_parser::Ast {};
+    var scalar = gs_binder::Plan {}; var plan = gs_relational::Plan {}; var paths = gs_parser::Ast {};
     clear(declaration,workspace,syntax,scalar,plan,paths,canonical); var meter = gs_work::Meter { remaining: 16777216 }; var context = gs_work::Pure {};
     let diagnostic = gs_schema_binding::verify_trigger_metered(record,schema,hosts,declaration,workspace,syntax,scalar,plan,canonical,storage,buffers,
         gs_query_compile::Options {},broker,leases[0],leases[1],leases[3],meter,context,gs_work::uninterrupted);
     assert(diagnostic.status == status);
 }
-fn trigger_cases(broker: gs_memory::Broker&, declaration: gs_parser::Ast&, workspace: gs_query_compile::Workspace&, syntax: gs_parser::Ast&,
-    scalar: gs_binder::Plan&, plan: gs_relational::Plan&, paths: gs_parser::Ast&, canonical: gs_query_canonical::Canonical&,
+fn trigger_rename(broker: gs_memory::Broker&, canonical: gs_query_canonical::Canonical&, buffers: gs_schema_binding::Buffers&, leases: const gs_host::Lease[:], hosts: const gs_query_catalog::Hosts&, storage: gs_schema_binding::TriggerStorage&, schema: const gs_catalog::View&, prospective: const gs_catalog::View&, record: const u8[:]) -> gs_schema_binding::TriggerResult {
+    var declaration = gs_parser::Ast {}; var workspace = gs_query_compile::Workspace {}; var syntax = gs_parser::Ast {};
+    var scalar = gs_binder::Plan {}; var plan = gs_relational::Plan {}; var paths = gs_parser::Ast {};
+    clear(declaration,workspace,syntax,scalar,plan,paths,canonical); var meter = gs_work::Meter { remaining: 16777216 }; var context = gs_work::Pure {};
+    return gs_schema_binding::rename_trigger_metered(record,schema,prospective,hosts,declaration,workspace,syntax,scalar,plan,canonical,storage,buffers,
+        gs_query_compile::Options {},broker,leases[0],leases[1],leases[3],meter,context,gs_work::uninterrupted);
+}
+fn trigger_cases(broker: gs_memory::Broker&, canonical: gs_query_canonical::Canonical&,
     buffers: gs_schema_binding::Buffers&, leases: const gs_host::Lease[:], hosts: const gs_query_catalog::Hosts&, storage: gs_schema_binding::TriggerStorage&) {
     var tables: u8[8192] = [0;8192]; let length = table(tables,"t","a"); let entries = [gs_catalog::Entry { id: 16, kind: gs_catalog::TABLE, offset: 0, length: length }];
     let schema = gs_catalog::View { entries: entries, bytes: tables[..length] };
     let source = "CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW WHEN (OLD.a <> NEW.a) BEGIN INSERT INTO t(a) VALUES(NEW.a); UPDATE t SET a=OLD.a WHERE a=NEW.a; DELETE FROM t WHERE a=OLD.a; END";
-    let result = trigger_compile(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,source); assert(result.when_bytes > 0 && result.object == 16 && result.event == 2);
+    let result = trigger_compile(broker,canonical,buffers,leases,hosts,storage,schema,source); assert(result.when_bytes > 0 && result.object == 16 && result.event == 2);
     assert(gs_page::read_u32(buffers.dependencies,0) == 2 && gs_page::read_u32(canonical.manifest,0) > 8);
     var record: u8[16384] = [0;16384]; let record_length = trigger_record(record,buffers,canonical,storage,result,canonical.manifest);
-    trigger_verify(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,record[..record_length]);
-    let repeated = trigger_compile(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,source); var second: u8[16384] = [0;16384]; let second_length = trigger_record(second,buffers,canonical,storage,repeated,canonical.manifest);
+    trigger_verify(broker,canonical,buffers,leases,hosts,storage,schema,record[..record_length]);
+    let repeated = trigger_compile(broker,canonical,buffers,leases,hosts,storage,schema,source); var second: u8[16384] = [0;16384]; let second_length = trigger_record(second,buffers,canonical,storage,repeated,canonical.manifest);
     assert(record_length == second_length && record[..record_length] == second[..second_length]);
     var extra_manifest: u8[4096] = [0;4096]; let manifest_length = canonical.manifest.len; extra_manifest[..manifest_length].move_from(canonical.manifest[..]);
     gs_page::write_u32(extra_manifest,0,gs_page::read_u32(extra_manifest,0) + 1);
@@ -154,27 +164,25 @@ fn trigger_cases(broker: gs_memory::Broker&, declaration: gs_parser::Ast&, works
     gs_page::write_u64(extra_manifest,manifest_length + 20,gs_catalog::MAX_ID);
     assert(gs_value::encode_type(gs_value::Type {},extra_manifest[manifest_length + 28..manifest_length + 36]) == 0);
     var extra: u8[16384] = [0;16384]; let extra_length = trigger_record(extra,buffers,canonical,storage,repeated,extra_manifest[..manifest_length + 36]);
-    let empty: u8[4] = [0;4]; let omitted = trigger_record(second,buffers,canonical,storage,repeated,empty); trigger_verify(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,second[..omitted],gs_catalog::CORRUPT);
-    trigger_verify(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,extra[..extra_length],gs_catalog::CORRUPT);
+    let empty: u8[4] = [0;4]; let omitted = trigger_record(second,buffers,canonical,storage,repeated,empty); trigger_verify(broker,canonical,buffers,leases,hosts,storage,schema,second[..omitted],gs_catalog::CORRUPT);
+    trigger_verify(broker,canonical,buffers,leases,hosts,storage,schema,extra[..extra_length],gs_catalog::CORRUPT);
     // OLD/NEW event rules apply to WHEN and to body expressions.
-    trigger_compile(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW WHEN (OLD.a=1) BEGIN DELETE FROM t; END",gs_binder::NAME);
-    trigger_compile(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER DELETE ON t FOR EACH ROW BEGIN INSERT INTO t VALUES(NEW.a); END",gs_binder::NAME);
-    trigger_compile(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW BEGIN UPDATE t SET a=1 RETURNING a; END",gs_parser::UNSUPPORTED);
-    trigger_compile(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO t VALUES(?); END",gs_binder::TYPE);
+    trigger_compile(broker,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW WHEN (OLD.a=1) BEGIN DELETE FROM t; END",gs_binder::NAME);
+    trigger_compile(broker,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER DELETE ON t FOR EACH ROW BEGIN INSERT INTO t VALUES(NEW.a); END",gs_binder::NAME);
+    trigger_compile(broker,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW BEGIN UPDATE t SET a=1 RETURNING a; END",gs_parser::UNSUPPORTED);
+    trigger_compile(broker,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER UPDATE ON t FOR EACH ROW BEGIN INSERT INTO t VALUES(?); END",gs_binder::TYPE);
     // A real subquery read and INSERT SELECT share the ordinary body binder.
-    let selected = trigger_compile(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN INSERT INTO t(a) SELECT a FROM t WHERE a=NEW.a; DELETE FROM t WHERE a=(SELECT MAX(a) FROM t); END");
-    let selected_length = trigger_record(second,buffers,canonical,storage,selected,canonical.manifest); trigger_verify(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,schema,second[..selected_length]);
+    let selected = trigger_compile(broker,canonical,buffers,leases,hosts,storage,schema,"CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN INSERT INTO t(a) SELECT a FROM t WHERE a=NEW.a; DELETE FROM t WHERE a=(SELECT MAX(a) FROM t); END");
+    let selected_length = trigger_record(second,buffers,canonical,storage,selected,canonical.manifest); trigger_verify(broker,canonical,buffers,leases,hosts,storage,schema,second[..selected_length]);
     // Stable IDs and WHEN scope bytes survive target/column attribute changes.
     var changed: u8[32768] = [0;32768]; let changed_length = table(changed,"renamed","a_new");
     changed[changed_length..changed_length + record_length].move_from(record[..record_length]);
     let prospective_entries = [gs_catalog::Entry { id: 16, kind: gs_catalog::TABLE, offset: 0, length: changed_length },
         gs_catalog::Entry { id: 18, kind: gs_catalog::TRIGGER, offset: changed_length, length: record_length }];
     let prospective = gs_catalog::View { entries: prospective_entries, bytes: changed[..changed_length + record_length] };
-    clear(declaration,workspace,syntax,scalar,plan,paths,canonical); var meter = gs_work::Meter { remaining: 16777216 }; var context = gs_work::Pure {};
-    let renamed = gs_schema_binding::rename_trigger_metered(record[..record_length],schema,prospective,hosts,declaration,workspace,syntax,scalar,plan,canonical,storage,buffers,
-        gs_query_compile::Options {},broker,leases[0],leases[1],leases[3],meter,context,gs_work::uninterrupted);
+    let renamed = trigger_rename(broker,canonical,buffers,leases,hosts,storage,schema,prospective,record[..record_length]);
     assert(renamed.diagnostic.status == 0 && renamed.when_bytes == result.when_bytes);
-    let renamed_length = trigger_record(second,buffers,canonical,storage,renamed,canonical.manifest); trigger_verify(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,storage,prospective,second[..renamed_length]);
+    let renamed_length = trigger_record(second,buffers,canonical,storage,renamed,canonical.manifest); trigger_verify(broker,canonical,buffers,leases,hosts,storage,prospective,second[..renamed_length]);
 }
 
 fn main() {
@@ -194,7 +202,7 @@ fn main() {
                 insert_columns: [0;16], conflict_columns: [0;16], references: [gs_query_catalog::Binding {};256], traversal: [0;4096] },
             references: [gs_query_catalog::Binding {};512], access: [0;512], when_bindings: [gs_schema_compile::Binding {};32], expression: [0;16384],
             nodes: [gs_schema_expression::Node {};4096], edges: [0;4095], atoms: [0;16384], children: [0;4096], literal: [0;8192] };
-        trigger_cases(broker,declaration,workspace,syntax,scalar,plan,paths,canonical,buffers,leases,hosts,trigger_storage);
+        trigger_cases(broker,canonical,buffers,leases,hosts,trigger_storage);
     }
     for i in 5 { assert(gs_host::release(broker,leases[4 - i]) == 0); }
     assert(gs_memory::close(broker,owner) == 0);

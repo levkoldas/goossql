@@ -16,6 +16,8 @@
 
 #define GS_POSIX_PLATFORM GS_NATIVE_PLATFORM_MACOS
 #define GS_POSIX_STRONG_FLUSH_CAP GS_NATIVE_CAP_STRONG_FLUSH
+#define GS_POSIX_QUALIFIED_PRIMITIVES UINT64_C(0)
+#define GS_POSIX_QUALIFIED_DURABLE UINT32_C(0)
 
 /* Target: macOS 10.12+. Cross-compiled and linked with Zig 0.17.1; execution,
  * APFS persistence, full-flush behavior and lock qualification remain unverified.
@@ -123,6 +125,13 @@ static int gs_posix_directory_entry(int fd, uint64_t *cursor, uint8_t *name,
 
 static int32_t gs_posix_process_birth(uint64_t *high, uint64_t *low,
     gs_native_error *error);
+static int32_t gs_posix_directory_qualified(int fd, uint32_t *qualified,
+    gs_native_error *error)
+{
+    (void)fd;
+    *qualified = 0;
+    return gs_native_result(error, GS_NATIVE_OK, 0);
+}
 
 #include "../posix_io.h"
 

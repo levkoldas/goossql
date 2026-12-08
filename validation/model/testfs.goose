@@ -178,6 +178,9 @@ fn qualified(fs: VirtualFS&, error: gs_native::Error&) -> bool, i32 {
     set_error(error,status);
     return status == gs_native::OK, status;
 }
+fn directory_qualified(fs: VirtualFS&, directory: u64, error: gs_native::Error&) -> bool, i32 {
+    return qualified(fs,error);
+}
 fn open(fs: VirtualFS&, directory: u64, name: const u8[:], writable: bool) -> gs_native::OpenResult {
     let mode = begin(fs,OP_OPEN,directory,0,name.len as u64);
     if mode < 0 { return gs_native::OpenResult { status: gs_native::EXHAUSTED, error: gs_native::Error { code: gs_native::EXHAUSTED } }; }

@@ -47,7 +47,7 @@ struct Choices { paths: Path[4] = [Path {};4] }
 
 fn classes(order: bool) -> i64 { return if order { 4 } else { 2 }; }
 fn slots(n: i64, order: bool = false) -> i64 {
-    if n < 3 || n > MAX_RELATIONS { return 0; }
+    if n < 2 || n > MAX_RELATIONS { return 0; }
     let beams = if order { 2 } else { 1 };
     let approximate = n + beams + (n - 1) * beams * BEAM;
     return if n <= EXACT_RELATIONS { max(approximate,classes(order) * (1 << n)) } else { approximate };
@@ -152,9 +152,10 @@ fn alternatives<C,Poll>(memo: const Path[:], l: i64, r: i64, edges: const Edge[:
         2.0 * cost.spill_byte * (left.rows * left.width + right.rows * right.width)
     } else { 0.0 };
     let hashing = cost.hash_probe + key_bytes * cost.compared_byte;
+    let build = right.rows * right.width * cost.copied_byte;
     p.algorithm = HASH; p.ordered = false;
-    p.total = base + (left.rows + right.rows) * hashing + rows * predicate + spill;
-    p.startup = min(p.total,left.startup + right.total + (right.rows + 1.0) * hashing + spill);
+    p.total = base + (left.rows + right.rows) * hashing + build + rows * predicate + spill;
+    p.startup = min(p.total,left.startup + right.total + (right.rows + 1.0) * hashing + build + spill);
     consider(result,p);
 
     if index_edge >= 0 {

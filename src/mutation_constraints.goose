@@ -308,3 +308,67 @@ fn validate_metered<C,Poll>(view: const gs_catalog::View&, db: i64, mode: u8,
     }
     return gs_mutation_schema::Result {};
 }
+// Scoped DDL validation: validate only the affected index, constraint, or
+// table (including FKs where the table is child or referenced parent) instead
+// of rescanning unrelated tables in the database.
+fn validate_object_metered<C,Poll>(view: const gs_catalog::View&, db: i64, mode: u8,
+    target_table: u64, target_id: u64,
+    pager: gs_pager::Store&, broker: gs_memory::Broker&, values: gs_value::Value[:], terms: gs_key::Term[:], decoded_bytes: u8[:],
+    meter: gs_work::Meter&, context: C&) -> gs_mutation_schema::Result {
+    if mode > ALL { return gs_mutation_schema::Result { status: gs_memory::MISUSE }; }
+    if target_id != 0 {
+        let bytes = gs_catalog::lookup_id(view,target_id);
+        if bytes.len == 0 { return gs_mutation_schema::Result { status: gs_catalog::CORRUPT }; }
+        let record = gs_query_catalog::record_view(bytes,meter,context,Poll);
+        if record.status != 0 { return gs_mutation_schema::Result { status: record.status }; }
+        if record.kind == gs_catalog::INDEX {
+            if mode == DEFERRED { return gs_mutation_schema::Result {}; }
+            return unique_metered(view,db,bytes,record,pager,broker,meter,context,Poll);
+        }
+        if record.kind == gs_catalog::CONSTRAINT_OBJECT {
+            let kind = gs_page::read_u16(gs_catalog::data(bytes,record,120),0);
+            if kind == gs_mutation_schema::FOREIGN_KEY {
+                let definition = gs_catalog::data(bytes,record,123); let deferral = definition[definition.len - 2];
+                if mode == ALL || mode == deferral {
+                    return foreign_key_metered(view,db,target_id,pager,broker,values,terms,decoded_bytes,meter,context,Poll);
+                }
+            } else if (kind == gs_mutation_schema::PRIMARY_KEY || kind == gs_mutation_schema::UNIQUE) && mode != DEFERRED {
+                let index_id = gs_page::read_u64(gs_catalog::data(bytes,record,123),0);
+                let ibytes = gs_catalog::lookup_id(view,index_id);
+                if ibytes.len == 0 { return gs_mutation_schema::Result { status: gs_catalog::CORRUPT }; }
+                let irecord = gs_query_catalog::record_view(ibytes,meter,context,Poll);
+                if irecord.status != 0 { return gs_mutation_schema::Result { status: irecord.status }; }
+                return unique_metered(view,db,ibytes,irecord,pager,broker,meter,context,Poll);
+            }
+        }
+        return gs_mutation_schema::Result {};
+    }
+    for entry in view.entries {
+        if !gs_work::spend(meter,context,1,Poll) { return gs_mutation_schema::Result { status: meter.status }; }
+        if entry.kind != gs_catalog::INDEX && entry.kind != gs_catalog::CONSTRAINT_OBJECT { continue; }
+        let bytes = view.bytes[entry.offset..entry.offset + entry.length]; let record = gs_query_catalog::record_view(bytes,meter,context,Poll);
+        if record.status != 0 { return gs_mutation_schema::Result { status: record.status }; }
+        if entry.kind == gs_catalog::INDEX {
+            if mode == DEFERRED { continue; }
+            if target_table != 0 && gs_page::read_u64(gs_catalog::data(bytes,record,110),0) != target_table { continue; }
+            let result = unique_metered(view,db,bytes,record,pager,broker,meter,context,Poll); if result.status != 0 { return result; }
+        } else if gs_page::read_u16(gs_catalog::data(bytes,record,120),0) == gs_mutation_schema::FOREIGN_KEY {
+            let definition = gs_catalog::data(bytes,record,123); let deferral = definition[definition.len - 2];
+            if mode != ALL && mode != deferral { continue; }
+            if target_table != 0 {
+                let child_table = gs_page::read_u64(gs_catalog::data(bytes,record,121),0);
+                var touches = child_table == target_table;
+                if !touches {
+                    let parent_bytes = gs_catalog::lookup_id(view,gs_page::read_u64(definition,8));
+                    if parent_bytes.len == 0 { return gs_mutation_schema::Result { status: gs_catalog::CORRUPT }; }
+                    let parent_record = gs_query_catalog::record_view(parent_bytes,meter,context,Poll);
+                    if parent_record.status != 0 { return gs_mutation_schema::Result { status: parent_record.status }; }
+                    touches = gs_page::read_u64(gs_catalog::data(parent_bytes,parent_record,121),0) == target_table;
+                }
+                if !touches { continue; }
+            }
+            let result = foreign_key_metered(view,db,entry.id,pager,broker,values,terms,decoded_bytes,meter,context,Poll); if result.status != 0 { return result; }
+        }
+    }
+    return gs_mutation_schema::Result {};
+}

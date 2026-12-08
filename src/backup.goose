@@ -272,7 +272,7 @@ fn begin<A>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, owner: gs_memory::H
             native_status: source.previous_cleanup.native_status, error: source.previous_cleanup.error,
             cleanup_status: source.previous_cleanup.secondary_status, cleanup_error: source.previous_cleanup.secondary_error, cleanup_pending: true };
     }
-    var error = gs_native::Error {}; let supported, qualified = adapter.qualified(error);
+    var error = gs_native::Error {}; let supported, qualified = adapter.directory_qualified(destination.directory,error);
     if qualified != 0 { return native_failure(qualified,error,PREFLIGHT); }
     if !supported { return Result { status: 1002, native_status: gs_native::UNSUPPORTED }; }
     let initial_poll = adapter.poll(); if initial_poll != 0 { return Result { status: initial_poll }; }

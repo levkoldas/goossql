@@ -155,7 +155,7 @@ fn source_path(kind_id: u8, source: const gs_relational::Source&) -> const u8[:]
         else if kind_id == gs_relational::INDEX_UNION { "row_id_union" }
         else if source.row_identity >= 0 { if source.index_id == 0 { "row_id_lookup" } else { "index_row_ids" } }
         else if source.index_id == 0 { "table_scan" }
-        else if !source.covering { "index_interval" }
+        else if !source.covering { if source.bound_count == 0 { "index_scan" } else { "index_interval" } }
         else if source.bound_count == 0 { "covering_index_scan" } else { "covering_index_interval" };
 }
 

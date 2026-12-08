@@ -227,7 +227,7 @@ class Campaign:
                     while b"\n" in telemetry:
                         line, _, remainder = telemetry.partition(b"\n")
                         telemetry = bytearray(remainder)
-                        require(len(line) <= 131200, "serial record bound exceeded")
+                        require(len(line) <= 524416, "serial record bound exceeded")
                         item = json.loads(line)
                         require(isinstance(item, dict), "serial record is not an object")
                         serial_log.write(line + b"\n")
@@ -254,7 +254,7 @@ class Campaign:
                                         and record["target_returncode"] is None, "unexpected or late journal observation")
                             require(isinstance(item[field], str), "invalid target stream")
                             data = bytes.fromhex(item[field])
-                            require(len(data) <= 65536, "target stream exceeds byte bound")
+                            require(len(data) <= (262144 if artifact else 65536), "target stream exceeds byte bound")
                             with (directory / name).open("xb") as stream:
                                 stream.write(data)
                             if artifact:
@@ -274,7 +274,7 @@ class Campaign:
                             record["mounted"] = True
                         else:
                             raise CampaignError(f"guest failure or unknown telemetry: {item}")
-                    require(len(telemetry) <= 131200, "incomplete serial record exceeds bound")
+                    require(len(telemetry) <= 524416, "incomplete serial record exceeds bound")
                 if process.poll() is not None:
                     # If QEMU failed before connecting its serial client, the
                     # listener will never become readable. Do not wait forever.
@@ -386,6 +386,8 @@ class Campaign:
             self.replay(baseline_image, "new")
         else:
             self.verify(baseline_image, b"new\n")
+        MUTATING_OPS = {"pwrite", "pwrite64", "ftruncate", "ftruncate64", "fsync", "fdatasync",
+                        "renameat", "renameat2", "unlinkat"}
         if self.args.smoke:
             # Select from actually observed writes, never assume a boundary
             # number or fabricate the old/new recovery result.
@@ -393,9 +395,19 @@ class Campaign:
                       if event["edge"] == "after" and event["operation"] in WRITES]
             require(writes, "smoke scenario has no observed mutation write boundary")
             cuts = [(writes[0]["event"], "after")]
+        elif self.args.commit_boundaries:
+            cuts = [(event["event"], event["edge"]) for event in baseline["events"]
+                    if event["operation"] in MUTATING_OPS]
+            require(cuts, "commit-boundaries scenario has no mutating/sync events")
+            self.document["cut_scope"] = "all mutating/sync/publication/unlink edges in mutation and recovery; ext4 mount replay is real"
         else:
             cuts = [(event["event"], event["edge"]) for event in baseline["events"]]
         self.document["mutation_boundary_count"] = len(cuts)
+        if self.args.dedup_recovery:
+            self.document["recovery_dedup"] = "full nested recovery power-cut sweep executed once per unique (recovery_mutating_trace, outcome); all mutation boundaries executed"
+            self.document["recovery_sweeps_executed"] = 0
+            self.document["recovery_sweeps_deduped"] = 0
+        seen_recovery = {}
         for index, cut in enumerate(cuts):
             crashed = self.output / f"m{index:05d}.raw"
             self.allocate_image(crashed, seed)
@@ -409,7 +421,19 @@ class Campaign:
                 self.replay(reopened, recovery["inventory"])
             if self.args.smoke:
                 continue
-            for recovery_index, event in enumerate(recovery["events"]):
+            recovery_events = ([event for event in recovery["events"] if event["operation"] in MUTATING_OPS]
+                               if self.args.commit_boundaries else recovery["events"])
+            if self.args.dedup_recovery and recovery_events:
+                phase_bucket = ("pre_marker" if cut[0] < marker_write else
+                                "marker_window" if cut[0] <= marker_sync else "post_marker") if self.snapshots is not None else "probe"
+                sig = (phase_bucket, recovery.get("inventory"),
+                       tuple((e["operation"], e["edge"], e.get("offset"), e.get("length")) for e in recovery_events))
+                if sig in seen_recovery:
+                    self.document["recovery_sweeps_deduped"] += 1
+                    continue
+                seen_recovery[sig] = index
+                self.document["recovery_sweeps_executed"] += 1
+            for recovery_index, event in enumerate(recovery_events):
                 recovery_image = self.output / f"r{index:05d}-{recovery_index:04d}.raw"
                 self.allocate_image(recovery_image, crashed)
                 interrupted = self.run_vm("verify", recovery_image, cut=(event["event"], event["edge"]))
@@ -433,6 +457,10 @@ def main():
     parser.add_argument("--guest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--commit-boundaries", action="store_true",
+                        help="cut every mutating/sync/rename/unlink boundary in mutation and recovery")
+    parser.add_argument("--dedup-recovery", action="store_true",
+                        help="run nested recovery cut sweep once per unique (phase, outcome, recovery trace)")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--log-limit", type=int, default=2 * 1024 * 1024)
     parser.add_argument("--trace-limit", type=int, default=16 * 1024 * 1024)

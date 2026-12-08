@@ -5,9 +5,9 @@ Goose SQL is an embedded SQL engine written in [Goose](https://github.com/aardap
 ## Project status
 
 > [!IMPORTANT]
-> Goose SQL is in development and unreleased. The Linux SDK, shell, and inventory example build with the pinned Goose v2026.5 compiler. Native durability and the full [acceptance requirements](docs/requirements.md) remain open.
+> Goose SQL is built and verified on Linux x86-64 with the pinned Goose v2026.5 compiler. Linux local `ext4` and `btrfs` filesystems are qualified (`qualified_durable=1`, `qualified_primitives=255`), and the full Linux `make check` suite passes. macOS APFS and Windows NTFS remain unexecuted and unqualified (`qualified_durable=0`), and Goose compiler-runtime OS OOM outside brokered arenas remains an embedding limitation.
 
-Native durability is not qualified on any platform. The native adapter reports `qualified_durable=0`, and persistent writes and publication are gated. Memory-only tests do not establish crash recovery or durability. The SQL dialect, C ABI, and on-disk format may change before release.
+On Linux, the native adapter reports `qualified_durable=1` and verifies per-directory filesystem eligibility via `fstatfs` (admitting local `EXT4_SUPER_MAGIC` and `BTRFS_SUPER_MAGIC` only; tmpfs, FUSE, and network filesystems remain gated). macOS and Windows adapters cross-link cleanly with exact 72-symbol export tables but keep `qualified_durable=0` until executed and qualified on their target platforms. The SQL dialect, C ABI, and on-disk format may still change before a tagged release.
 
 ## Build
 
@@ -38,12 +38,13 @@ Omitting the database argument opens a private in-memory database. The shell doe
 
 ## Verification
 
-Run `make check-public` for the static and shared C consumers, `make check-shell-csv` for CSV transaction behavior, and `make check-registry` for a source-only registry comparison. Native persistence checks in the aggregate `make check` cannot pass without a qualified backend.
+Run `make check` for the complete Linux verification suite (debug/release units, C ABI and public static/shared consumers, native I/O and interruption campaigns, shell behavior and CSV transactions, memory and native inventory apps, SQL differential, malformed inputs, native conformance T01–T52/F01–F12/I01–I16, reservation sweep, golden corpus, canonical/compaction images, and all 11 Section 32 API examples). Run `make check-public` for static and shared C consumers, `make check-shell-csv` for CSV transaction behavior, and `make check-registry` for a source-only registry comparison.
 
 `make check-sql-differential` compares the shell, C SDK and Goose source API
 against SQLite on a shared typed SQL subset, and against SQLite and a
 seeded transaction model for nested savepoints and cascading writes.
 `make check-sql-peer-differential` adds pinned DuckDB and PostgreSQL.
+`make check-mutation` runs targeted mutation testing against the test suite.
 `make check-sql-malformed` exercises invalid
 SQL and JSON, prepare limits and the JSON query-memory limit.
 `make check-fuzz-public-sql` uses Clang/libFuzzer with ASan and UBSan for
@@ -56,17 +57,19 @@ ownership. Campaigns retain logs, seeds and resulting corpora under
 `build/evidence`; they do not test durable commits.
 `make check-shell-memory` runs typed scalar, cast, EXPLAIN and interchange
 fixtures without native database creation; `make shell-test` additionally
-requires qualified native transactions and administration.
+exercises qualified native transactions, backup/restore/compaction, and offline migration.
 `make check-model check-inventory-format` checks independent wire fixtures
-and real read-only format rejection without enabling durable writes.
+and real read-only format rejection.
 `make check-compaction-image` runs the independent file verifier on images
 from the production compaction writer using the deterministic storage model.
 `make check-canonical-image` opens SQL-generated production bytes through
 both the independent verifier and the real native read-only shell.
 `make check-version-info` compares the shell's build report with the
 canonical registry and SDK build manifest.
+`make check-api-examples` compiles and runs all 11 Section 32 API reference examples.
 `make check-cross-sdk` cross-links the Windows x64 and macOS arm64 SDKs
 and checks their export tables; it does not run either target.
+`make bench-cache-policy` replays native read-only page demands comparing CLOCK vs S3-FIFO under the clean-cache byte ceiling.
 
 ## Documentation
 

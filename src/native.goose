@@ -63,6 +63,7 @@ extern fn init(error: Error&) -> i32 = "goose_sql_native_init";
 extern fn shutdown(error: Error&) -> i32 = "goose_sql_native_shutdown";
 extern fn runtime_identity(out: u64&, error: Error&) -> i32 = "goose_sql_native_runtime_identity";
 extern fn capabilities(out: Capabilities&, error: Error&) -> i32 = "goose_sql_native_get_capabilities";
+extern fn directory_durable_qualified(directory: u64, out: u32&, error: Error&) -> i32 = "goose_sql_native_directory_durable_qualified";
 extern fn cancel_token_required() -> u64 = "gs_native_cancel_token_required";
 extern fn memory_plan(additional_resources: u64, additional_tokens: u64, out: MemoryPlan&, error: Error&) -> i32 = "goose_sql_native_memory_plan";
 extern fn memory_stats(out: MemoryStats&, error: Error&) -> i32 = "goose_sql_native_memory_stats";

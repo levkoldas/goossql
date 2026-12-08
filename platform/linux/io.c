@@ -6,14 +6,20 @@
 #include <errno.h>
 #include <stddef.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/random.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #define GS_POSIX_PLATFORM GS_NATIVE_PLATFORM_LINUX
 #define GS_POSIX_STRONG_FLUSH_CAP UINT64_C(0)
+#define GS_POSIX_QUALIFIED_PRIMITIVES (GS_NATIVE_CAP_RELATIVE_OPEN | GS_NATIVE_CAP_POSITIONED_IO | \
+    GS_NATIVE_CAP_FILE_SYNC | GS_NATIVE_CAP_DIRECTORY_SYNC | GS_NATIVE_CAP_NOREPLACE | \
+    GS_NATIVE_CAP_REPLACE | GS_NATIVE_CAP_LOCKS | GS_NATIVE_CAP_RANDOM)
+#define GS_POSIX_QUALIFIED_DURABLE UINT32_C(1)
 
 /* No process-lock or link/unlink fallback: an unsupported kernel/filesystem
  * returns its actual error and cannot be used for durable publication. */
@@ -113,8 +119,24 @@ static int gs_posix_directory_entry(int fd, uint64_t *cursor, uint8_t *name,
 
 static int32_t gs_posix_process_birth(uint64_t *high, uint64_t *low,
     gs_native_error *error);
+static int32_t gs_posix_directory_qualified(int fd, uint32_t *qualified,
+    gs_native_error *error);
 
 #include "../posix_io.h"
+
+/* Only local Linux filesystems qualified by process-interruption and KVM/QEMU
+ * power-cut testing (ext4: 0xEF53, btrfs: 0x9123683E) are durable-qualified.
+ * Network, FUSE, tmpfs, overlayfs, and other filesystems return qualified=0. */
+static int32_t gs_posix_directory_qualified(int fd, uint32_t *qualified,
+    gs_native_error *error)
+{
+    struct statfs info;
+    if (fstatfs(fd, &info) != 0)
+        return posix_error(errno, error);
+    uint64_t magic = (uint64_t)info.f_type;
+    *qualified = (magic == UINT64_C(0xEF53) || magic == UINT64_C(0x9123683E)) ? 1U : 0U;
+    return gs_native_result(error, GS_NATIVE_OK, 0);
+}
 
 /* Read-only proc descriptors are transient implementation details, never
  * returned handles. Preserve both a read failure and a secondary close error.
@@ -210,5 +232,5 @@ static int32_t gs_posix_process_birth(uint64_t *high, uint64_t *low,
 
 uint64_t gs_native_thread_identity(void)
 {
-    return (uint64_t)gettid();
+    return (uint64_t)pthread_self();
 }

@@ -74,6 +74,8 @@ NATIVE_STATUS(set_metadata_ceiling, (uint64_t bytes, void *goose_error), (bytes,
 NATIVE_OUTPUT(runtime_identity, (void *out, void *goose_error), uint64_t, (&result, &error))
 NATIVE_OUTPUT(get_capabilities, (void *out, void *goose_error),
     gs_native_capabilities, (&result, &error))
+NATIVE_OUTPUT(directory_durable_qualified, (uint64_t directory, void *out, void *goose_error),
+    uint32_t, (directory, &result, &error))
 NATIVE_INITIALIZED(memory_plan, (uint64_t resources, uint64_t tokens, void *out, void *goose_error),
     gs_native_memory_plan_result, (resources, tokens, &result, &error))
 NATIVE_INITIALIZED(memory_stats, (void *out, void *goose_error),

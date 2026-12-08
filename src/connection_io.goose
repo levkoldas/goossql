@@ -146,6 +146,12 @@ fn open_at(c: Context&, store: gs_pager::Store&, broker: gs_memory::Broker&, tra
     let opened_directory = gs_native_budget::open_directory(broker,tracker,directory_path,c.directory);
     if opened_directory.status != 0 { return failed(c,store,broker,tracker,io,native_result(opened_directory)); }
     var error = gs_native::Error {};
+    if !options.readonly {
+        var dir_qualified: u32 = 0;
+        let dir_status = gs_native::directory_durable_qualified(c.directory,dir_qualified,error);
+        if dir_status != 0 { return failed(c,store,broker,tracker,io,primitive(dir_status,error)); }
+        if dir_qualified != 1 { return failed(c,store,broker,tracker,io,Result { status: 1002 }); }
+    }
     var status = gs_native::file_identity(c.directory,c.directory_identity,error);
     if status != 0 { return failed(c,store,broker,tracker,io,primitive(status,error)); }
     for alias in aliases {

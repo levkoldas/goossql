@@ -87,7 +87,7 @@ def build_target(output, platform, target, tools, goose, generated, expected_fil
               "--cflags=" + shlex.join(library_flags), "--generated-c", generated,
               "--generated-header", generated.with_suffix(".h"), "--output", version_header])
     sources = [generated, *(Path("platform") / name for name in
-               ("public.c", "public_records.c", "native.c", "ffi.c", "host.c", "arrow.c", "trace.c", f"{platform}/io.c"))]
+               ("public.c", "public_records.c", "native.c", "ffi.c", "crc32c.c", "host.c", "arrow.c", "trace.c", f"{platform}/io.c"))]
     objects = []
     for source in sources:
         object_file = directory / (source.stem + ".o")

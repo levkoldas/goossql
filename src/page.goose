@@ -60,15 +60,23 @@ fn write_uint_le(bytes: u8[:], offset: i64, width: i64, value: u64) -> i32 {
 }
 
 fn read_u16(bytes: const u8[:], offset: i64) -> u16, i32 {
-    let value, status = read_uint_le(bytes, offset, 2);
-    return value as u16, status;
+    if !contains(bytes, offset, 2) { return 0, CORRUPT; }
+    let value: u16 = bytes[offset] | ((bytes[offset + 1] as u16) << 8);
+    return value, OK;
 }
 fn read_u32(bytes: const u8[:], offset: i64) -> u32, i32 {
-    let value, status = read_uint_le(bytes, offset, 4);
-    return value as u32, status;
+    if !contains(bytes, offset, 4) { return 0, CORRUPT; }
+    let value: u32 = bytes[offset] | ((bytes[offset + 1] as u32) << 8) |
+        ((bytes[offset + 2] as u32) << 16) | ((bytes[offset + 3] as u32) << 24);
+    return value, OK;
 }
 fn read_u64(bytes: const u8[:], offset: i64) -> u64, i32 {
-    return read_uint_le(bytes, offset, 8);
+    if !contains(bytes, offset, 8) { return 0, CORRUPT; }
+    let value: u64 = bytes[offset] | ((bytes[offset + 1] as u64) << 8) |
+        ((bytes[offset + 2] as u64) << 16) | ((bytes[offset + 3] as u64) << 24) |
+        ((bytes[offset + 4] as u64) << 32) | ((bytes[offset + 5] as u64) << 40) |
+        ((bytes[offset + 6] as u64) << 48) | ((bytes[offset + 7] as u64) << 56);
+    return value, OK;
 }
 fn read_i32(bytes: const u8[:], offset: i64) -> i32, i32 {
     let value, status = read_u32(bytes, offset);
@@ -79,19 +87,59 @@ fn read_i64(bytes: const u8[:], offset: i64) -> i64, i32 {
     return value as! i64, status;
 }
 fn write_u16(bytes: u8[:], offset: i64, value: u16) -> i32 {
-    return write_uint_le(bytes, offset, 2, value);
+    if !contains(bytes, offset, 2) { return CORRUPT; }
+    bytes[offset] = value as! u8;
+    bytes[offset + 1] = (value >> 8) as! u8;
+    return OK;
 }
 fn write_u32(bytes: u8[:], offset: i64, value: u32) -> i32 {
-    return write_uint_le(bytes, offset, 4, value);
+    if !contains(bytes, offset, 4) { return CORRUPT; }
+    bytes[offset] = value as! u8;
+    bytes[offset + 1] = (value >> 8) as! u8;
+    bytes[offset + 2] = (value >> 16) as! u8;
+    bytes[offset + 3] = (value >> 24) as! u8;
+    return OK;
 }
 fn write_u64(bytes: u8[:], offset: i64, value: u64) -> i32 {
-    return write_uint_le(bytes, offset, 8, value);
+    if !contains(bytes, offset, 8) { return CORRUPT; }
+    bytes[offset] = value as! u8;
+    bytes[offset + 1] = (value >> 8) as! u8;
+    bytes[offset + 2] = (value >> 16) as! u8;
+    bytes[offset + 3] = (value >> 24) as! u8;
+    bytes[offset + 4] = (value >> 32) as! u8;
+    bytes[offset + 5] = (value >> 40) as! u8;
+    bytes[offset + 6] = (value >> 48) as! u8;
+    bytes[offset + 7] = (value >> 56) as! u8;
+    return OK;
 }
 fn write_i32(bytes: u8[:], offset: i64, value: i32) -> i32 {
     return write_u32(bytes, offset, value as! u32);
 }
 fn write_i64(bytes: u8[:], offset: i64, value: i64) -> i32 {
     return write_u64(bytes, offset, value as! u64);
+}
+// Chunked byte copy using move_from with exact work-meter semantics (draining
+// remaining work to 0 on LIMIT, bounded by poll interval).
+fn copy_bytes_metered<C,Poll>(dst: u8[:], src: const u8[:], meter: gs_work::Meter&, context: C&) -> i32 {
+    if dst.len < src.len { return CORRUPT; }
+    let step: i64 = if meter.interval > 0 && meter.interval < 256 { meter.interval as i64 } else { 256 };
+    var offset: i64 = 0;
+    while offset < src.len {
+        let chunk = min(src.len - offset, step);
+        if meter.remaining < chunk as u64 {
+            if meter.remaining > 0 {
+                let tail = meter.remaining as i64;
+                if !gs_work::spend(meter,context,meter.remaining,Poll) { return meter.status; }
+                dst[offset..offset + tail].move_from(src[offset..offset + tail]);
+            }
+            gs_work::spend(meter,context,1,Poll);
+            return meter.status;
+        }
+        if !gs_work::spend(meter,context,chunk as u64,Poll) { return meter.status; }
+        dst[offset..offset + chunk].move_from(src[offset..offset + chunk]);
+        offset += chunk;
+    }
+    return OK;
 }
 
 // CRC-32C/Castagnoli: RFC 3720 section 12.1 and Appendix B.4.
@@ -133,36 +181,67 @@ const CRC32C_TABLE: u32[256] = [
     0xf36e6f75,0x0105ec76,0x12551f82,0xe03e9c81,0x34f4f86a,0xc69f7b69,0xd5cf889d,0x27a40b9e,
     0x79b737ba,0x8bdcb4b9,0x988c474d,0x6ae7c44e,0xbe2da0a5,0x4c4623a6,0x5f16d052,0xad7d5351
 ];
+extern fn crc32c_raw(state: u32, data: const u8&, length: u64) -> u32 = "goose_sql_crc32c_slice";
 fn crc32c_byte(state: u32, byte: u8) -> u32 {
     return CRC32C_TABLE[(state ^ byte) & 0xff] ^ (state >> 8);
 }
+// Hardware-accelerated Castagnoli CRC-32C (SSE4.2 / ARMv8 CRC32 with portable
+// C table fallback in platform/ffi.c); bit-identical to crc32c_byte.
+fn crc32c_slice(state: u32, bytes: const u8[:]) -> u32 {
+    if bytes.len == 0 { return state; }
+    return crc32c_raw(state, bytes[0], bytes.len as u64);
+}
 fn crc32c(bytes: const u8[:]) -> u32 {
-    var state: u32 = 0xffffffff;
-    for byte in bytes { state = crc32c_byte(state, byte); }
-    return state ^ 0xffffffff;
+    return crc32c_slice(0xffffffff, bytes) ^ 0xffffffff;
 }
 
-// Streaming CRC-32C reuses the same byte kernel. state is the unfinalized
+// Streaming CRC-32C reuses the slicing-by-4 kernel. state is the unfinalized
 // accumulator (initially 0xffffffff); finalize once with xor 0xffffffff.
 // zero_offset=-1 hashes every byte, otherwise exactly four bytes are zeroed.
-// O(bytes) time/O(1) space; cancellation is checked for each admitted byte.
+// O(bytes) time/O(1) space; work is admitted in bounded chunks <= poll interval.
+fn crc32c_range_metered<C,Poll>(var state: u32, bytes: const u8[:],
+                                meter: gs_work::Meter&, context: C&) -> u32, i32 {
+    let step: i64 = if meter.interval > 0 && meter.interval < 256 { meter.interval as i64 } else { 256 };
+    var offset: i64 = 0;
+    while offset < bytes.len {
+        let chunk = min(bytes.len - offset, step);
+        if meter.remaining < chunk as u64 {
+            if meter.remaining > 0 {
+                let tail = meter.remaining as i64;
+                if !gs_work::spend(meter,context,meter.remaining,Poll) { return state, meter.status; }
+                state = crc32c_slice(state, bytes[offset..offset + tail]);
+                offset += tail;
+            }
+            gs_work::spend(meter,context,1,Poll);
+            return state, meter.status;
+        }
+        if !gs_work::spend(meter,context,chunk as u64,Poll) { return state, meter.status; }
+        state = crc32c_slice(state, bytes[offset..offset + chunk]);
+        offset += chunk;
+    }
+    return state, OK;
+}
 fn crc32c_update_metered<C,Poll>(var state: u32, bytes: const u8[:], zero_offset: i64,
                                 meter: gs_work::Meter&, context: C&) -> u32, i32 {
     if zero_offset != -1 && !contains(bytes,zero_offset,4) { return state, CORRUPT; }
-    for i in bytes.len {
+    if zero_offset < 0 { return crc32c_range_metered(state, bytes, meter, context, Poll); }
+    let before, status = crc32c_range_metered(state, bytes[..zero_offset], meter, context, Poll);
+    if status != OK { return before, status; }
+    state = before;
+    for i in 4 {
         if !gs_work::spend(meter,context,1,Poll) { return state, meter.status; }
-        state = crc32c_byte(state,if zero_offset >= 0 && i >= zero_offset && i - zero_offset < 4 { 0 } else { bytes[i] });
+        state = crc32c_byte(state, 0);
     }
-    return state, OK;
+    return crc32c_range_metered(state, bytes[zero_offset + 4..], meter, context, Poll);
 }
 
 // Hash the checksum field as zero without copying or mutating the page.
 fn page_checksum(bytes: const u8[:]) -> u32, i32 {
     if bytes.len != PAGE_BYTES { return 0, CORRUPT; }
-    var state: u32 = 0xffffffff;
-    for i in 32 { state = crc32c_byte(state, bytes[i]); }
-    for i in 4 { state = crc32c_byte(state, 0); }
-    for i in 36..PAGE_BYTES { state = crc32c_byte(state, bytes[i]); }
+    var state = crc32c_slice(0xffffffff, bytes[..32]);
+    let zero: u8[4] = [0; 4];
+    state = crc32c_slice(state, zero);
+    state = crc32c_slice(state, bytes[36..PAGE_BYTES]);
     return state ^ 0xffffffff, OK;
 }
 fn seal_page(bytes: u8[:]) -> i32 {

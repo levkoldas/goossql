@@ -8,7 +8,7 @@ ENGINE_STATEMENT_NAMES := engine_mutation engine_schema_prepare engine_administr
 EXTRA_UNIT_NAMES := $(SQL_KERNEL_NAMES) schema_ddl_readonly engine_connection engine_query engine_transaction $(ENGINE_STATEMENT_NAMES) database_create database_create_native compaction_native
 EXTRA_PROGRAMS := $(addprefix build/tests/,$(EXTRA_UNIT_NAMES))
 NATIVE_SOURCES := platform/native.c platform/native.h platform/internal.h platform/posix_io.h platform/linux/io.c
-NATIVE_PACKAGE := src/goossql.build platform/ffi.c platform/ffi.h platform/host.c platform/host.h platform/arrow.c platform/arrow.h platform/trace.c platform/public_records.c platform/public_records.h include/goossql.h include/goossql_host.h include/goossql_arrow.h include/goossql_types.h $(NATIVE_SOURCES)
+NATIVE_PACKAGE := src/goossql.build platform/ffi.c platform/ffi.h platform/crc32c.c platform/host.c platform/host.h platform/arrow.c platform/arrow.h platform/trace.c platform/public_records.c platform/public_records.h include/goossql.h include/goossql_host.h include/goossql_arrow.h include/goossql_types.h $(NATIVE_SOURCES)
 SCALAR_SOURCES := src/goossql.goose src/runtime.goose src/value.goose src/error.goose src/integer.goose src/unicode.goose src/work.goose src/bytes.goose src/calendar.goose src/wide.goose src/decimal.goose src/cast.goose src/builtins.goose src/page.goose
 QUERY_PROGRAMS := build/tests/query_rows build/tests/query_join build/tests/query_sort build/tests/query_execute
 QUERY_COMMON := $(SCALAR_SOURCES) src/memory.goose src/vector_pool.goose src/slab.goose src/native.goose src/native_budget.goose src/spill_format.goose src/temporary_native.goose src/temporary.goose src/spool.goose src/query_rows.goose src/equivalence.goose src/siphash.goose $(NATIVE_PACKAGE)
@@ -33,11 +33,15 @@ build/abi/foundation.c build/abi/foundation.h &: tests/abi/foundation.goose src/
 build/abi/foundation.o: build/abi/foundation.c
 	$(CC) $(CFLAGS) -fPIC -c $< -o $@ -pthread
 
-build/abi/libfoundation.a: build/abi/foundation.o
-	ar rcs $@ $<
+build/abi/crc32c.o: platform/crc32c.c platform/ffi.h
+	@mkdir -p build/abi
+	$(CC) -std=c11 $(CFLAGS) -fPIC -c $< -o $@
 
-build/abi/libfoundation.so: build/abi/foundation.o
-	$(CC) -shared $< -o $@ -lm -pthread
+build/abi/libfoundation.a: build/abi/foundation.o build/abi/crc32c.o
+	ar rcs $@ $^
+
+build/abi/libfoundation.so: build/abi/foundation.o build/abi/crc32c.o
+	$(CC) -shared $^ -o $@ -lm -pthread
 
 build/abi/consumer-static: tests/abi/consumer.c build/abi/foundation.h build/abi/libfoundation.a
 	$(CC) $(CFLAGS) -Wall -Wextra -Werror -Ibuild/abi $< build/abi/libfoundation.a -o $@ -lm -pthread
@@ -53,8 +57,8 @@ build/model/codec.c build/model/codec.h &: tests/model/codec.goose $(SCALAR_SOUR
 	@mkdir -p build/model
 	$(GOOSE) -o build/model/codec.c --header build/model/codec.h --standalone tests/model/codec.goose
 
-build/model/libcodec.so: build/model/codec.c
-	$(CC) $(CFLAGS) -fPIC -shared $< -o $@ -lm -pthread
+build/model/libcodec.so: build/model/codec.c platform/crc32c.c platform/ffi.h
+	$(CC) $(CFLAGS) -fPIC -shared build/model/codec.c platform/crc32c.c -o $@ -lm -pthread
 
 check-model: build/abi/libfoundation.so build/model/libcodec.so
 	python3 tests/model/foundation.py
@@ -63,8 +67,8 @@ build/model/schema_codec.c build/model/schema_codec.h &: tests/model/schema_code
 	@mkdir -p build/model
 	$(GOOSE) -o build/model/schema_codec.c --header build/model/schema_codec.h --standalone $<
 
-build/model/libschema_codec.so: build/model/schema_codec.c
-	$(CC) $(CFLAGS) -fPIC -shared $< -o $@ -lm -pthread
+build/model/libschema_codec.so: build/model/schema_codec.c platform/crc32c.c platform/ffi.h
+	$(CC) $(CFLAGS) -fPIC -shared build/model/schema_codec.c platform/crc32c.c -o $@ -lm -pthread
 
 .PHONY: check-schema-format
 check-schema-format: build/model/libschema_codec.so
@@ -228,8 +232,8 @@ build/abi/arrow_exports.c build/abi/arrow_exports.h &: tests/abi/arrow_exports.g
 	@mkdir -p build/abi
 	$(GOOSE) -o build/abi/arrow_exports.c --header build/abi/arrow_exports.h --standalone tests/abi/arrow_exports.goose
 
-build/abi/libarrow_exports.so: build/abi/arrow_exports.c platform/arrow.c platform/arrow.h platform/ffi.c platform/ffi.h include/goossql_types.h $(NATIVE_SOURCES)
-	$(CC) -std=c11 $(CFLAGS) -fPIC -shared build/abi/arrow_exports.c platform/ffi.c platform/arrow.c platform/native.c platform/linux/io.c -o $@ -lm -pthread
+build/abi/libarrow_exports.so: build/abi/arrow_exports.c platform/arrow.c platform/arrow.h platform/ffi.c platform/ffi.h platform/crc32c.c include/goossql_types.h $(NATIVE_SOURCES)
+	$(CC) -std=c11 $(CFLAGS) -fPIC -shared build/abi/arrow_exports.c platform/ffi.c platform/crc32c.c platform/arrow.c platform/native.c platform/linux/io.c -o $@ -lm -pthread
 
 build/tools/python/.arrow-consumers-ready:
 	@mkdir -p build/tools
@@ -413,7 +417,7 @@ check-sql-malformed: build/tests/malformed_sql
 	build/tests/malformed_sql
 
 FUZZ_FLAGS := -std=c11 -O0 -gline-tables-only -fno-omit-frame-pointer -fno-fast-math -ffp-contract=off -fno-sanitize-recover=all -Werror=align-mismatch
-FUZZ_PUBLIC_SOURCES := build/public/goossql_generated.c platform/public.c platform/public_records.c platform/native.c platform/ffi.c platform/host.c platform/arrow.c platform/trace.c platform/linux/io.c
+FUZZ_PUBLIC_SOURCES := build/public/goossql_generated.c platform/public.c platform/public_records.c platform/native.c platform/ffi.c platform/crc32c.c platform/host.c platform/arrow.c platform/trace.c platform/linux/io.c
 
 build/tests/fuzz/libgoossql.a: build/public/.built Makefile
 	@mkdir -p $(@D)
@@ -461,9 +465,13 @@ build/tests/fuzz/formats.c build/tests/fuzz/formats.h &: tests/fuzz/formats.goos
 build/tests/fuzz/formats.o: build/tests/fuzz/formats.c Makefile
 	clang $(FUZZ_FLAGS) -fsanitize=fuzzer-no-link,address,undefined -c $< -o $@
 
-$(addprefix build/tests/fuzz/,$(FUZZ_FORMAT_TARGETS)): tests/fuzz/formats.c build/tests/fuzz/formats.h build/tests/fuzz/formats.o
+build/tests/fuzz/crc32c.o: platform/crc32c.c platform/ffi.h Makefile
+	@mkdir -p $(@D)
+	clang $(FUZZ_FLAGS) -fsanitize=fuzzer-no-link,address,undefined -c $< -o $@
+
+$(addprefix build/tests/fuzz/,$(FUZZ_FORMAT_TARGETS)): tests/fuzz/formats.c build/tests/fuzz/formats.h build/tests/fuzz/formats.o build/tests/fuzz/crc32c.o
 	clang $(FUZZ_FLAGS) -Wall -Wextra -Werror -I$(@D) -DGOOSSQL_FORMAT_ENTRY=$(FUZZ_FORMAT_ENTRY_$(@F)) \
-		-fsanitize=fuzzer,address,undefined $< $(word 3,$^) -o $@ -lm -pthread
+		-fsanitize=fuzzer,address,undefined $< $(word 3,$^) $(word 4,$^) -o $@ -lm -pthread
 
 .PHONY: check-fuzz-formats
 check-fuzz-formats: $(addprefix build/tests/fuzz/,$(FUZZ_FORMAT_TARGETS))
@@ -478,6 +486,39 @@ check-dataset:
 		python3 bench/dataset.py verify --output "$$output"; \
 	done
 
-check: check-native-interrupt check-public shell-test check-inventory-memory check-inventory-format check-sql-differential check-sql-malformed check-dataset
+build/tests/native_conformance: tests/abi/native_conformance.c build/public/.built
+	@mkdir -p build/tests
+	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Iinclude $< build/public/libgoossql.a -o $@ -lm -pthread
+
+.PHONY: check-native-conformance
+check-native-conformance: build/tests/native_conformance $(BOUNDARY_BUILD)/interrupt.so
+	python3 tests/abi/native_conformance.py build/tests/native_conformance $(BOUNDARY_BUILD)/interrupt.so
+
+build/tests/reservation_sweep: tests/abi/reservation_sweep.c build/public/.built
+	@mkdir -p build/tests
+	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Iinclude $< build/public/libgoossql.a -o $@ -lm -pthread
+
+.PHONY: check-reservation-sweep
+check-reservation-sweep: build/tests/reservation_sweep
+	build/tests/reservation_sweep
+
+.PHONY: check-golden-corpus
+check-golden-corpus: shell $(BOUNDARY_BUILD)/interrupt.so
+	python3 tests/abi/golden_corpus.py build/public/goossql $(BOUNDARY_BUILD)/interrupt.so
+
+build/tests/api_examples: tests/abi/api_examples.c build/public/.built
+	@mkdir -p build/tests
+	$(CC) -std=c11 $(CFLAGS) -Wall -Wextra -Werror -Iinclude $< build/public/libgoossql.a -o $@ -lm -pthread
+
+.PHONY: check-api-examples
+check-api-examples: build/tests/api_examples
+	@set -eu; d=$$(mktemp -d "$(CURDIR)/build/tools/tmp/api-ex.XXXXXXXX"); trap 'rm -rf -- "$$d"' EXIT; build/tests/api_examples "$$d"
+
+.PHONY: check-mutation
+check-mutation: $(GOOSE)
+	@mkdir -p build/evidence
+	python3 validation/mutation_check.py --goose "$(GOOSE)" --output "build/evidence/mutation-check-$$(date +%s%N)"
+
+check: check-native-interrupt check-public shell-test check-inventory-memory check-inventory-native check-inventory-format check-sql-differential check-sql-malformed check-dataset check-native-conformance check-reservation-sweep check-golden-corpus check-api-examples
 
 include bench/native.mk

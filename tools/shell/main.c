@@ -284,6 +284,7 @@ static int administration(sh_shell *s, const char *command, int argc, char **arg
 {
     gs_administration_options options=SH_HEADER(gs_administration_options);
     gs_backup_progress_info progress=SH_HEADER(gs_backup_progress_info);
+    progress.manifest=(gs_backup_manifest)SH_HEADER(gs_backup_manifest);
     gs_backup_manifest manifest=SH_HEADER(gs_backup_manifest);
     gs_backup_job cleanup={0}; gs_connection source={0};
     int32_t status=gs_administration_options_default(&options);

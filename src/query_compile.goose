@@ -52,7 +52,9 @@ const JOIN_RELATIONS: i64 = gs_query_join_search::MAX_RELATIONS;
 const JOIN_SHAPES: i64 = JOIN_RELATIONS * 2 - 1;
 const JOIN_LINKS: i64 = (JOIN_RELATIONS - 1) * MAX_HASH_KEYS;
 struct JoinRegion {
-    leaves: i64[JOIN_RELATIONS] = [-1;JOIN_RELATIONS], relations: i64 = 0,
+    leaves: i64[JOIN_RELATIONS] = [-1;JOIN_RELATIONS],
+    leaf_filters: i64[JOIN_RELATIONS] = [-1;JOIN_RELATIONS],
+    relations: i64 = 0,
     shape: gs_query_join_search::Shape[JOIN_SHAPES] = [gs_query_join_search::Shape {};JOIN_SHAPES],
     nodes: i64[JOIN_SHAPES] = [-1;JOIN_SHAPES], count: i64 = 0,
     predicates: i64[JOIN_RELATIONS - 1] = [-1;JOIN_RELATIONS - 1], joins: i64 = 0,
@@ -2990,6 +2992,99 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
         }
     }
 
+    recursive fn collect_conjuncts<C,Poll>(ast: i64, out: i64[:], count: i64&, meter: gs_work::Meter&, context: C&) {
+        let id = unwrapped(ast);
+        if id < 0 || count >= out.len || !charge(meter,context,Poll) { return; }
+        if index_operator(id,meter,context,Poll) == gs_expression::BOOLEAN_AND {
+            collect_conjuncts(child(id,0),out,count,meter,context,Poll);
+            collect_conjuncts(child(id,1),out,count,meter,context,Poll);
+        } else {
+            out[count] = id; count += 1;
+        }
+    }
+
+    recursive fn collect_column_fields<C,Poll>(ast: i64, out: i64[:], count: i64&, ok: bool&, meter: gs_work::Meter&, context: C&) {
+        if ast < 0 || !ok || !charge(meter,context,Poll) { return; }
+        let operand = scalar_plan.bound[ast].column;
+        if operand >= 0 {
+            if plan.operands[operand].kind != gs_relational::COLUMN_INPUT { ok = false; return; }
+            let src = plan.operands[operand].source;
+            for i in count { if out[i] == src { return; } }
+            if count >= out.len { ok = false; return; }
+            out[count] = src; count += 1;
+            return;
+        }
+        var edge = syntax.nodes[ast].first;
+        while edge >= 0 && ok {
+            collect_column_fields(syntax.edges[edge].child,out,count,ok,meter,context,Poll);
+            edge = syntax.edges[edge].next;
+        }
+    }
+
+    recursive fn find_push_target<C,Poll>(n: i64, parent: i64, side: i32, referenced: const i64[:],
+        target_scan: i64&, target_parent: i64&, target_side: i32&, meter: gs_work::Meter&, context: C&) {
+        if n < 0 || target_scan >= 0 || !charge(meter,context,Poll) { return; }
+        let item = plan.nodes[n];
+        if item.kind == gs_relational::SCAN && plan.sources[item.spec].row_identity < 0 {
+            for f in referenced {
+                if !join_field(item.fields,f,meter,context,Poll) { return; }
+            }
+            target_scan = n; target_parent = parent; target_side = side;
+            return;
+        }
+        if item.kind == gs_relational::JOIN {
+            let jk = plan.joins[item.spec].kind;
+            if jk == gs_relational::INNER || jk == gs_relational::LEFT {
+                find_push_target(item.left,n,0,referenced,target_scan,target_parent,target_side,meter,context,Poll);
+            }
+            if jk == gs_relational::INNER {
+                find_push_target(item.right,n,1,referenced,target_scan,target_parent,target_side,meter,context,Poll);
+            }
+        }
+    }
+
+    // Push pure, non-erroring single-relation WHERE conjuncts down across
+    // INNER JOIN (and onto the preserved side of LEFT JOIN) so base scans
+    // can exploit indexes and join search sees filtered cardinalities.
+    fn push_filters<C,Poll>(meter: gs_work::Meter&, context: C&) {
+        let count = plan.nodes.len;
+        for f in count {
+            if !charge(meter,context,Poll) { return; }
+            let item = plan.nodes[f];
+            if item.kind != gs_relational::FILTER || item.left < 0 || plan.nodes[item.left].kind != gs_relational::JOIN { continue; }
+            let predicate = requested_ast(workspace,item.spec);
+            if predicate < 0 { continue; }
+            let effects = scalar_plan.bound[predicate].effects;
+            if effects.volatility != gs_binder::IMMUTABLE || effects.external_effects || effects.may_error { continue; }
+            var conjuncts: i64[32] = [-1;32]; var c_count: i64 = 0;
+            collect_conjuncts(predicate,conjuncts,c_count,meter,context,Poll);
+            if workspace.diagnostic.status != 0 || c_count == 0 { continue; }
+            for ci in c_count {
+                let c_ast = conjuncts[ci];
+                var refs: i64[32] = [-1;32]; var r_count: i64 = 0; var ok = true;
+                collect_column_fields(c_ast,refs,r_count,ok,meter,context,Poll);
+                if workspace.diagnostic.status != 0 || !ok || r_count == 0 { continue; }
+                var target_scan: i64 = -1; var target_parent: i64 = -1; var target_side: i32 = 0;
+                find_push_target(item.left,f,0,refs[..r_count],target_scan,target_parent,target_side,meter,context,Poll);
+                if workspace.diagnostic.status != 0 || target_scan < 0 || target_parent < 0 { continue; }
+                var pushed_expr = item.spec;
+                if c_count > 1 {
+                    pushed_expr = append(plan.expressions,7,gs_relational::Expression {});
+                    if pushed_expr < 0 { return; }
+                    append(workspace.requests,8,Request {
+                        scalar: gs_binder::Request { node: c_ast, context: gs_expression::boolean_type() },
+                        expression: pushed_expr, scope: workspace.requests[item.spec].scope });
+                    if workspace.diagnostic.status != 0 { return; }
+                }
+                let nf = node(gs_relational::Node { kind: gs_relational::FILTER, left: target_scan,
+                    spec: pushed_expr, fields: plan.nodes[target_scan].fields });
+                if nf < 0 { return; }
+                if target_side == 0 { plan.nodes[target_parent].left = nf; }
+                else { plan.nodes[target_parent].right = nf; }
+            }
+        }
+    }
+
     fn access_paths<C,Poll>(meter: gs_work::Meter&, context: C&) {
         let count = plan.nodes.len;
         for n in count {
@@ -2999,7 +3094,14 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
                 if !choose_index(item.left,predicate,gs_relational::Span {},meter,context,Poll) {
                     choose_index_union(item.left,predicate,meter,context,Poll);
                 }
-            } else if item.kind == gs_relational::JOIN {
+                if plan.nodes[item.left].estimated_rows != 0 {
+                    plan.nodes[n].estimated_rows = plan.nodes[item.left].estimated_rows;
+                }
+            }
+        }
+        for n in count {
+            if !charge(meter,context,Poll) { return; } let item = plan.nodes[n];
+            if item.kind == gs_relational::JOIN {
                 choose_join_access(item,meter,context,Poll);
             }
         }
@@ -3028,7 +3130,19 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
         if item.kind == gs_relational::SCAN && plan.sources[item.spec].row_identity < 0 {
             if region.relations == JOIN_RELATIONS || region.count == JOIN_SHAPES { return -1; }
             let index = region.count; let relation = region.relations;
-            region.leaves[relation] = n; region.relations += 1;
+            region.leaves[relation] = n; region.leaf_filters[relation] = -1; region.relations += 1;
+            region.shape[index].relation = relation;
+            region.nodes[index] = n; region.count += 1; return index;
+        }
+        if item.kind == gs_relational::FILTER && item.left >= 0 && plan.nodes[item.left].kind == gs_relational::SCAN &&
+           plan.sources[plan.nodes[item.left].spec].row_identity < 0 {
+            let fp = requested_ast(workspace,item.spec);
+            if fp < 0 { return -1; }
+            let fe = scalar_plan.bound[fp].effects;
+            if fe.volatility != gs_binder::IMMUTABLE || fe.external_effects || fe.may_error { return -1; }
+            if region.relations == JOIN_RELATIONS || region.count == JOIN_SHAPES { return -1; }
+            let index = region.count; let relation = region.relations;
+            region.leaves[relation] = item.left; region.leaf_filters[relation] = n; region.relations += 1;
             region.shape[index].relation = relation;
             region.nodes[index] = n; region.count += 1; return index;
         }
@@ -3083,6 +3197,7 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
             if owner < 0 || (relation >= 0 && owner != relation) { return JoinOrdering {}; }
             relation = owner; keys[i].field = field;
         }
+        if region.leaf_filters[relation] >= 0 { return JoinOrdering {}; }
         let scan = region.leaves[relation]; let source = table_source(scan);
         var winner = JoinOrdering {};
         var positions: i64[1024] = [0;1024];
@@ -3127,8 +3242,8 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
         }
         let an = region.leaves[a]; let bn = region.leaves[b];
         let af = plan.nodes[an].fields; let bf = plan.nodes[bn].fields;
-        let toward_a = find_index(table_source(an),af,id,bf,meter,context,Poll);
-        let toward_b = find_index(table_source(bn),bf,id,af,meter,context,Poll);
+        let toward_a = if region.leaf_filters[a] >= 0 { IndexChoice {} } else { find_index(table_source(an),af,id,bf,meter,context,Poll) };
+        let toward_b = if region.leaf_filters[b] >= 0 { IndexChoice {} } else { find_index(table_source(bn),bf,id,af,meter,context,Poll) };
         let cost = options.join_search.cost;
         var distinct_a = max(1.0,sqrt(scans[a].rows)); var distinct_b = max(1.0,sqrt(scans[b].rows));
         var fraction_a = 1.0; var fraction_b = 1.0;
@@ -3163,7 +3278,19 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
         if !charge(meter,context,Poll) { return -1; }
         let path = memo[at];
         if path.relation >= 0 {
-            let old = region.leaves[path.relation]; var access = table_source(old);
+            let old = region.leaves[path.relation];
+            let filter_node = region.leaf_filters[path.relation];
+            if filter_node >= 0 {
+                let access = plan.sources[plan.nodes[old].spec];
+                let source = append(plan.sources,23,access);
+                let scan_node = node(gs_relational::Node { kind: gs_relational::SCAN, spec: source, fields: plan.nodes[old].fields,
+                    estimated_rows: plan_number(path.rows), estimated_bytes: plan_number(path.rows * path.width) });
+                if scan_node < 0 { return -1; }
+                return node(gs_relational::Node { kind: gs_relational::FILTER, left: scan_node, spec: plan.nodes[filter_node].spec,
+                    fields: plan.nodes[old].fields,
+                    estimated_rows: plan_number(path.rows), estimated_bytes: plan_number(path.rows * path.width) });
+            }
+            var access = table_source(old);
             if path.ordered { access.index_id = order.index; access.index_reverse = order.reverse; }
             let source = append(plan.sources,23,access);
             return node(gs_relational::Node { kind: gs_relational::SCAN, spec: source, fields: plan.nodes[old].fields,
@@ -3230,10 +3357,13 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
                 if !charge(meter,context,Poll) { return; }
                 if objects[j] == source.object_id { known = j; break; }
             }
-            if known >= 0 { stats[i] = stats[known]; scans[i] = scans[known]; continue; }
-            stats[i] = gs_query_catalog::table_statistics(schema,source.object_id,meter,context,Poll);
-            objects[i] = source.object_id;
-            if stats[i].status != 0 { fail(stats[i].status,-1); return; }
+            if known >= 0 {
+                stats[i] = stats[known];
+            } else {
+                stats[i] = gs_query_catalog::table_statistics(schema,source.object_id,meter,context,Poll);
+                objects[i] = source.object_id;
+                if stats[i].status != 0 { fail(stats[i].status,-1); return; }
+            }
             let s = stats[i].summary; let fields = plan.nodes[scan].fields;
             if !s.absent && !s.stale {
                 scans[i] = gs_query_join_search::Scan { s.total_rows,s.leaf_pages,s.average_width };
@@ -3242,6 +3372,16 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
                 if workspace.diagnostic.status != 0 { return; }
                 let width = 8.0 + 12.0 * fields.count;
                 scans[i] = gs_query_join_search::Scan { rows,ceil(rows * width / 4096.0),width };
+            }
+            if region.leaf_filters[i] >= 0 {
+                let scan_source = plan.sources[plan.nodes[scan].spec];
+                if scan_source.index_id != 0 && plan.nodes[scan].estimated_rows != 0 {
+                    let filtered = max(1.0,plan.nodes[scan].estimated_rows as f64);
+                    scans[i].rows = min(scans[i].rows,filtered);
+                    scans[i].pages = max(1.0,ceil(scans[i].rows * scans[i].width / 4096.0));
+                } else {
+                    scans[i].rows = max(1.0,scans[i].rows * 0.25);
+                }
             }
         }
         if order.index != 0 {
@@ -3304,7 +3444,7 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
     }
 
     fn reorder_joins<C,Poll>(root: i64, meter: gs_work::Meter&, context: C&) {
-        if options.join_search.work == 0 || plan.joins.len < 2 { return; }
+        if options.join_search.work == 0 || plan.joins.len < 1 { return; }
         for r in workspace.requests {
             if !charge(meter,context,Poll) { return; }
             let effects = scalar_plan.bound[r.scalar.node].effects;
@@ -3358,7 +3498,7 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
             if workspace.diagnostic.status != 0 { return; }
             budget -= min(budget,before - meter.remaining);
             if budget == 0 { return; }
-            if gathered < 0 || region.relations < 3 { continue; }
+            if gathered < 0 || region.relations < 2 { continue; }
             for member in region.nodes[..region.count] { visited[member] = true; }
             var opts = options.join_search; opts.work = budget;
             let sort = if sorted_by.len == 0 { -1 } else { sorted_by[n] };
@@ -3862,8 +4002,29 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
         return result;
     }
 
-    fn order_index_scans<C,Poll>(meter: gs_work::Meter&, context: C&) {
+    fn bounded_sort_limit<C,Poll>(sort_id: i64, meter: gs_work::Meter&, context: C&) -> i64 {
         for item in plan.nodes {
+            if !charge(meter,context,Poll) { return -1; }
+            if item.kind != gs_relational::LIMIT { continue; }
+            var at = item.left;
+            while at >= 0 && plan.nodes[at].kind == gs_relational::PROJECT {
+                if !charge(meter,context,Poll) { return -1; }
+                at = plan.nodes[at].left;
+            }
+            if at != sort_id { continue; }
+            let limit = plan.limits[item.spec];
+            let count = constant_row_count(limit.limit,meter,context,Poll);
+            if count <= 0 { continue; }
+            let skip = if limit.offset < 0 { 0 } else { constant_row_count(limit.offset,meter,context,Poll) };
+            if skip < 0 || count > 9223372036854775807 - skip { continue; }
+            return count + skip;
+        }
+        return -1;
+    }
+
+    fn order_index_scans<C,Poll>(meter: gs_work::Meter&, context: C&) {
+        for n in plan.nodes.len {
+            let item = plan.nodes[n];
             if !charge(meter,context,Poll) { return; }
             if item.kind != gs_relational::SORT { continue; }
             let terms = plan.sorts[item.spec].terms;
@@ -3912,8 +4073,12 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
                 if layout.status != 0 { return; }
                 direction = index_direction(layout,source,inputs[..count],terms,meter,context,Poll);
             } else {
-                // Without an interval, only complete covering indexes
-                // compete here. Avoid a random base-row fetch per entry.
+                // Prefer a complete covering index. Under a small bounded LIMIT
+                // with no intermediate filter, a non-covering ordered index avoids
+                // scanning and sorting the entire table.
+                let wanted = if plan.nodes[project.left].kind == gs_relational::SCAN { bounded_sort_limit(n,meter,context,Poll) } else { -1 };
+                let allow_noncovering = wanted > 0 && wanted <= 2000;
+                var fallback_id: u64 = 0; var fallback_direction: i32 = 0;
                 var positions: i64[1024] = [0;1024];
                 for entry in schema.entries {
                     if !charge(meter,context,Poll) { return; }
@@ -3926,12 +4091,21 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
                     let layout = index_layout(bytes,record,meter,context,Poll);
                     if layout.status != 0 { return; }
                     let matched = index_direction(layout,source,inputs[..count],terms,meter,context,Poll);
-                    if matched == 0 || !covering_positions(layout,gs_catalog::data(bytes,record,116),scan.required,positions,meter,context,Poll) { continue; }
+                    if matched == 0 { continue; }
+                    if !covering_positions(layout,gs_catalog::data(bytes,record,116),scan.required,positions,meter,context,Poll) {
+                        if allow_noncovering && fallback_id == 0 { fallback_id = entry.id; fallback_direction = matched; }
+                        continue;
+                    }
                     if source.index_id != entry.id {
                         attach_covering(source,positions[..scan.required.count],meter,context,Poll);
                         source.index_id = entry.id;
                     }
                     direction = matched; break;
+                }
+                if direction == 0 && fallback_id != 0 {
+                    source.index_id = fallback_id;
+                    source.covering = false;
+                    direction = fallback_direction;
                 }
             }
             if !charge(meter,context,Poll) { return; }
@@ -4330,6 +4504,8 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
         if workspace.diagnostic.status != 0 { return workspace.diagnostic,gs_relational::Span {}; }
         bind_all(meter,context,Poll);
         if workspace.diagnostic.status != 0 { return workspace.diagnostic,gs_relational::Span {}; }
+        push_filters(meter,context,Poll);
+        if workspace.diagnostic.status != 0 { return workspace.diagnostic,gs_relational::Span {}; }
         access_paths(meter,context,Poll);
         if workspace.diagnostic.status != 0 { return workspace.diagnostic,gs_relational::Span {}; }
         reorder_joins(root,meter,context,Poll);
@@ -4391,6 +4567,8 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
             return gs_binder::Diagnostic { status: TYPE, node: binding.node, start: syntax.nodes[binding.node].start, end: syntax.nodes[binding.node].end },gs_relational::Span {};
         }
     }
+    push_filters(meter,context,Poll);
+    if workspace.diagnostic.status != 0 { return workspace.diagnostic,gs_relational::Span {}; }
     access_paths(meter,context,Poll);
     if workspace.diagnostic.status != 0 { return workspace.diagnostic,gs_relational::Span {}; }
     reorder_joins(root,meter,context,Poll);

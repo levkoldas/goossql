@@ -560,7 +560,8 @@ static void unsupported_progress(const gs_backup_progress_info *progress, gs_bac
 }
 
 static void native_database(const char *source_path, const char *destination_path,
-                            const gs_open_options *defaults, const gs_administration_options *options)
+                            const gs_open_options *defaults, const gs_administration_options *options,
+                            uint32_t qualified_durable)
 {
     gs_open_options readonly = *defaults;
     readonly.flags = GS_OPEN_READ_ONLY;
@@ -572,30 +573,40 @@ static void native_database(const char *source_path, const char *destination_pat
     integrity(source, options, GS_INTEGRITY_QUICK, 0, 0);
     integrity(source, options, GS_INTEGRITY_FULL, 0, 0);
     gs_backup_job job = {0};
-    assert(gs_backup_begin(source, destination, length, options, &job) == GS_UNSUPPORTED);
-    assert(null_job(job));
-    gs_error_details error = HEADER(gs_error_details);
-    assert(gs_connection_error_info(source, &error) == GS_OK);
-    assert(error.category == GS_UNSUPPORTED && error.effect == GS_EFFECT_UNCHANGED);
-    assert(gs_restore_begin(source, destination, length, NULL, options, &job) == GS_UNSUPPORTED);
-    assert(null_job(job));
-    gs_backup_progress_info progress = progress_record();
-    assert(gs_backup(source, destination, length, options, &progress, &job) == GS_UNSUPPORTED);
-    unsupported_progress(&progress, job);
-    progress = progress_record();
-    assert(gs_restore(source, destination, length, NULL, options, &progress, &job) == GS_UNSUPPORTED);
-    unsupported_progress(&progress, job);
-    progress = progress_record();
-    assert(gs_compact_to(source, destination, length, options, &progress, &job) == GS_UNSUPPORTED);
-    unsupported_progress(&progress, job);
-    gs_connection created = {0};
-    assert(gs_create(destination, length, defaults, &created) == GS_UNSUPPORTED);
-    /* A failed create may return its allocated cleanup owner. Consume it rather
-     * than treating failure as evidence that no public resource was retained. */
-    if (created.runtime_id != 0 || created.object_id != 0) {
-        assert(created.runtime_id != 0 && created.object_id != 0);
-        assert(gs_close(&created) == GS_OK);
-        assert(created.runtime_id == 0 && created.object_id == 0);
+    if (!qualified_durable) {
+        assert(gs_backup_begin(source, destination, length, options, &job) == GS_UNSUPPORTED);
+        assert(null_job(job));
+        gs_error_details error = HEADER(gs_error_details);
+        assert(gs_connection_error_info(source, &error) == GS_OK);
+        assert(error.category == GS_UNSUPPORTED && error.effect == GS_EFFECT_UNCHANGED);
+        assert(gs_restore_begin(source, destination, length, NULL, options, &job) == GS_UNSUPPORTED);
+        assert(null_job(job));
+        gs_backup_progress_info progress = progress_record();
+        assert(gs_backup(source, destination, length, options, &progress, &job) == GS_UNSUPPORTED);
+        unsupported_progress(&progress, job);
+        progress = progress_record();
+        assert(gs_restore(source, destination, length, NULL, options, &progress, &job) == GS_UNSUPPORTED);
+        unsupported_progress(&progress, job);
+        progress = progress_record();
+        assert(gs_compact_to(source, destination, length, options, &progress, &job) == GS_UNSUPPORTED);
+        unsupported_progress(&progress, job);
+        gs_connection created = {0};
+        assert(gs_create(destination, length, defaults, &created) == GS_UNSUPPORTED);
+        if (created.runtime_id != 0 || created.object_id != 0) {
+            assert(created.runtime_id != 0 && created.object_id != 0);
+            assert(gs_close(&created) == GS_OK);
+            assert(created.runtime_id == 0 && created.object_id == 0);
+        }
+    } else {
+        assert(gs_backup_begin(source, destination, length, options, &job) == GS_OK && !null_job(job));
+        assert(gs_backup_step(job, 1) == GS_OK);
+        assert(gs_backup_cancel(&job) == GS_OK && null_job(job));
+        gs_backup_progress_info progress = progress_record();
+        assert(gs_backup(source, destination, length, options, &progress, &job) == GS_OK);
+        assert(null_job(job) && progress.state == GS_BACKUP_PUBLISHED && progress.has_manifest);
+        progress = progress_record();
+        assert(gs_compact_to(source, destination, length, options, &progress, &job) == GS_OK);
+        assert(null_job(job) && progress.state == GS_BACKUP_PUBLISHED && progress.has_manifest);
     }
     scalar(source, "SELECT 42", 42);
     integrity(source, options, GS_INTEGRITY_FULL, 0, 0);
@@ -615,7 +626,9 @@ int main(int argc, char **argv)
     assert(gs_runtime_options_default(&runtime) == GS_OK);
     assert(gs_init(&runtime) == GS_OK);
     gs_capability_info capabilities = HEADER(gs_capability_info);
-    assert(gs_capabilities(&capabilities) == GS_OK && capabilities.qualified_durable == 0);
+    assert(gs_capabilities(&capabilities) == GS_OK);
+    assert((capabilities.qualified_primitives & capabilities.implemented_primitives) == capabilities.qualified_primitives);
+    assert(capabilities.platform != 1 || capabilities.qualified_durable == 1);
     gs_open_options open_options = HEADER(gs_open_options);
     assert(gs_open_options_default(&open_options) == GS_OK);
     gs_administration_options options = HEADER(gs_administration_options);
@@ -628,7 +641,7 @@ int main(int argc, char **argv)
     oversize_query_memory(&open_options);
     overflow_query_memory(&open_options);
     retry_rolled_back_catalog(&open_options);
-    if (argc == 3) native_database(argv[1], argv[2], &open_options, &options);
+    if (argc == 3) native_database(argv[1], argv[2], &open_options, &options, capabilities.qualified_durable);
     assert(gs_shutdown() == GS_OK);
     puts("independent stable C administration consumer passed");
     return 0;

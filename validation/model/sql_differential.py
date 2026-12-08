@@ -701,6 +701,189 @@ def conformance_examples(shell, consumers, output, timeout):
             "oracles": ["normative typed SQL examples"], "interfaces": ["shell", *consumers], "status": "passed"}
 
 
+def dialect_matrix(shell, consumers, output, timeout):
+    directory = output / "dialect-matrix"
+    directory.mkdir()
+    program, expected = [], []
+
+    def query(feature, sql, kinds, rows):
+        program.append(sql)
+        expected.append({"feature": feature, "query": sql, "types": kinds, "rows": rows})
+
+    # 1. Qualified star, derived tables, grouped joins, RIGHT JOIN, and USING across INNER/LEFT/RIGHT/FULL
+    program.extend([
+        "CREATE TABLE IF NOT EXISTS ja(k BIGINT PRIMARY KEY, a TEXT)",
+        "CREATE TABLE IF NOT EXISTS ja(k BIGINT PRIMARY KEY, a TEXT)",
+        "CREATE TABLE jb(k BIGINT PRIMARY KEY, b TEXT)",
+        "CREATE TABLE jc(k BIGINT PRIMARY KEY, c TEXT)",
+        "INSERT INTO ja VALUES (1,'a1'),(2,'a2')",
+        "INSERT INTO jb VALUES (2,'b2'),(3,'b3')",
+        "INSERT INTO jc VALUES (1,'c1'),(3,'c3')",
+    ])
+    query("qualified-star", "SELECT ja.*, jb.b FROM ja INNER JOIN jb USING(k) ORDER BY k",
+          ["BIGINT", "TEXT", "TEXT"], [[2, "a2", "b2"]])
+    query("right-join", "SELECT ja.k, jb.k, jb.b FROM ja RIGHT JOIN jb ON ja.k = jb.k ORDER BY jb.k",
+          ["BIGINT", "BIGINT", "TEXT"], [[2, 2, "b2"], [None, 3, "b3"]])
+    query("left-join-using", "SELECT k, a, b FROM ja LEFT JOIN jb USING(k) ORDER BY k",
+          ["BIGINT", "TEXT", "TEXT"], [[1, "a1", None], [2, "a2", "b2"]])
+    query("right-join-using", "SELECT k, a, b FROM ja RIGHT JOIN jb USING(k) ORDER BY k",
+          ["BIGINT", "TEXT", "TEXT"], [[2, "a2", "b2"], [3, None, "b3"]])
+    query("full-join-using", "SELECT k, a, b FROM ja FULL JOIN jb USING(k) ORDER BY k",
+          ["BIGINT", "TEXT", "TEXT"], [[1, "a1", None], [2, "a2", "b2"], [3, None, "b3"]])
+    query("grouped-join-derived",
+          "SELECT sub.k, sub.a, jc.c FROM (ja LEFT JOIN jb USING(k)) LEFT JOIN jc ON ja.k = jc.k "
+          "JOIN (SELECT k, a FROM ja) AS sub ON sub.k = ja.k ORDER BY sub.k",
+          ["BIGINT", "TEXT", "TEXT"], [[1, "a1", "c1"], [2, "a2", None]])
+
+    # Lossless mixed-DECIMAL FULL JOIN USING rule: s=max(s1,s2), p=max(p1-s1,p2-s2)+s
+    program.extend([
+        "CREATE TABLE dm1(k DECIMAL(4,1), v1 BIGINT)",
+        "CREATE TABLE dm2(k DECIMAL(5,3), v2 BIGINT)",
+        "INSERT INTO dm1 VALUES (CAST(12.5 AS DECIMAL(4,1)), 1), (CAST(1.0 AS DECIMAL(4,1)), 2)",
+        "INSERT INTO dm2 VALUES (CAST(12.500 AS DECIMAL(5,3)), 10), (CAST(0.125 AS DECIMAL(5,3)), 20)",
+    ])
+    query("full-join-using-decimal",
+          "SELECT k, v1, v2 FROM dm1 FULL JOIN dm2 USING(k) ORDER BY k",
+          [("DECIMAL", 6, 3), "BIGINT", "BIGINT"],
+          [["0.125", None, 20], ["1.000", 2, None], ["12.500", 1, 10]])
+
+    # 2. Set operator precedence (INTERSECT binds tighter than UNION/EXCEPT) & parenthesization & UNION ALL
+    query("set-precedence",
+          "SELECT 1 UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1",
+          ["BIGINT"], [[1], [2]])
+    query("set-precedence-2",
+          "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3 ORDER BY 1",
+          ["BIGINT"], [[1]])
+    query("set-parenthesized",
+          "(SELECT 1 UNION SELECT 2) INTERSECT SELECT 2 ORDER BY 1",
+          ["BIGINT"], [[2]])
+    query("union-all",
+          "SELECT 1 UNION ALL SELECT 1 ORDER BY 1",
+          ["BIGINT"], [[1], [1]])
+
+    # 3. Three-valued IS tests, LIKE/ESCAPE, concatenation ||, NULLIF
+    query("is-tests",
+          "SELECT TRUE IS TRUE, FALSE IS TRUE, CAST(NULL AS BOOLEAN) IS NULL, "
+          "CAST(NULL AS BOOLEAN) IS NOT TRUE, FALSE IS FALSE, FALSE IS NOT NULL, "
+          "1 IS NOT DISTINCT FROM 1, CAST(NULL AS BIGINT) IS NOT DISTINCT FROM CAST(NULL AS BIGINT)",
+          ["BOOLEAN"] * 8, [[True, False, True, True, True, True, True, True]])
+    query("like-concat-nullif",
+          "SELECT 'a_b' LIKE 'a!_%' ESCAPE '!', 'abc' NOT LIKE 'z%', 'hi' || '-' || 'go', NULLIF(5, 5), NULLIF(5, 6)",
+          ["BOOLEAN", "BOOLEAN", "TEXT", "BIGINT", "BIGINT"], [[True, True, "hi-go", None, 5]])
+
+    # 4. DEFAULT VALUES, DEFAULT keyword, INSERT..SELECT, ON CONFLICT DO NOTHING / DO UPDATE WHERE, RETURNING
+    program.extend([
+        "CREATE TABLE items(id BIGINT PRIMARY KEY DEFAULT 100, label TEXT DEFAULT 'init', qty BIGINT DEFAULT 1)",
+        "INSERT INTO items DEFAULT VALUES",
+        "INSERT INTO items(id, label, qty) VALUES (1, DEFAULT, 10), (2, 'two', 20)",
+        "INSERT INTO items(id, label, qty) SELECT id + 10, label || '!', qty FROM items WHERE id IN (1, 2)",
+        "INSERT INTO items VALUES (1, 'ignored', 99) ON CONFLICT(id) DO NOTHING",
+        "INSERT INTO items VALUES (2, 'updated', 5) ON CONFLICT(id) DO UPDATE SET label = EXCLUDED.label, qty = items.qty + EXCLUDED.qty WHERE EXCLUDED.qty > 0",
+        "INSERT INTO items VALUES (2, 'skipped', -5) ON CONFLICT(id) DO UPDATE SET label = EXCLUDED.label WHERE EXCLUDED.qty > 0",
+        "UPDATE items SET label = DEFAULT WHERE id = 11",
+    ])
+    query("returning-insert",
+          "INSERT INTO items VALUES (3, 'three', 30) RETURNING id, label, qty",
+          ["BIGINT", "TEXT", "BIGINT"], [[3, "three", 30]])
+    query("returning-update",
+          "UPDATE items SET qty = qty + 1 WHERE id = 3 RETURNING id, qty",
+          ["BIGINT", "BIGINT"], [[3, 31]])
+    query("returning-delete",
+          "DELETE FROM items WHERE id = 3 RETURNING id, label",
+          ["BIGINT", "TEXT"], [[3, "three"]])
+    query("items-after-dml",
+          "SELECT id, label, qty FROM items ORDER BY id",
+          ["BIGINT", "TEXT", "BIGINT"],
+          [[1, "init", 10], [2, "updated", 25], [11, "init", 10], [12, "two!", 20], [100, "init", 1]])
+
+    # 5. Views, Triggers (AFTER INSERT/UPDATE/DELETE, WHEN, multi-statement body), ANALYZE, EXPLAIN non-execution
+    program.extend([
+        "CREATE VIEW active_items AS SELECT id, qty FROM items WHERE qty >= 10",
+        "CREATE TABLE trig_log(kind TEXT, row_id BIGINT, delta BIGINT)",
+        "CREATE TRIGGER tr_ins AFTER INSERT ON items FOR EACH ROW WHEN (NEW.qty > 0) "
+        "BEGIN INSERT INTO trig_log VALUES('ins1', NEW.id, NEW.qty); INSERT INTO trig_log VALUES('ins2', NEW.id, NEW.qty * 2); END",
+        "CREATE TRIGGER tr_upd AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.qty <> OLD.qty) "
+        "BEGIN INSERT INTO trig_log VALUES('upd', NEW.id, NEW.qty - OLD.qty); END",
+        "CREATE TRIGGER tr_del AFTER DELETE ON items FOR EACH ROW "
+        "BEGIN INSERT INTO trig_log VALUES('del', OLD.id, OLD.qty); END",
+        "INSERT INTO items VALUES (50, 'fifty', 5)",
+        "UPDATE items SET qty = 8 WHERE id = 50",
+        "DELETE FROM items WHERE id = 50",
+        "ANALYZE items",
+    ])
+    query("view-query", "SELECT id, qty FROM active_items ORDER BY id",
+          ["BIGINT", "BIGINT"], [[1, 10], [2, 25], [11, 10], [12, 20]])
+    query("trigger-log", "SELECT kind, row_id, delta FROM trig_log ORDER BY kind, delta",
+          ["TEXT", "BIGINT", "BIGINT"],
+          [["del", 50, 8], ["ins1", 50, 5], ["ins2", 50, 10], ["upd", 50, 3]])
+
+    # 6. All 6 ALTER TABLE variants + IF EXISTS/IF NOT EXISTS drops
+    program.extend([
+        "CREATE TABLE alt(id BIGINT PRIMARY KEY, x BIGINT)",
+        "CREATE INDEX alt_x ON alt(x)",
+        "INSERT INTO alt VALUES (1, 10), (2, 20)",
+        "ALTER TABLE alt ADD COLUMN note TEXT DEFAULT 'ok'",
+        "ALTER TABLE alt RENAME COLUMN note TO memo",
+        "ALTER TABLE alt ADD CONSTRAINT chk_x CHECK (x > 0)",
+        "ALTER TABLE alt DROP CONSTRAINT chk_x",
+        "ALTER TABLE alt DROP COLUMN memo",
+        "ALTER TABLE alt RENAME TO alt_renamed",
+        "DROP INDEX IF EXISTS alt_x",
+        "DROP INDEX IF EXISTS alt_x",
+        "DROP VIEW IF EXISTS active_items",
+        "DROP VIEW IF EXISTS active_items",
+        "DROP TRIGGER IF EXISTS tr_del",
+        "DROP TRIGGER IF EXISTS tr_del",
+    ])
+    query("alter-table-all-6", "SELECT id, x FROM alt_renamed ORDER BY id",
+          ["BIGINT", "BIGINT"], [[1, 10], [2, 20]])
+    program.extend([
+        "DROP TABLE IF EXISTS alt_renamed",
+        "DROP TABLE IF EXISTS alt_renamed",
+    ])
+
+    verify_interfaces(shell, consumers, directory, program, expected, "dialect-matrix", timeout)
+
+    # 7. Excluded syntax & feature rejections (must return GS_UNSUPPORTED=1002 at phase=2 across all 3 interfaces)
+    excluded = [
+        ("temp-table", "CREATE TEMP TABLE tmp(a BIGINT)"),
+        ("before-trigger", "CREATE TRIGGER bt BEFORE INSERT ON t FOR EACH ROW BEGIN INSERT INTO t VALUES(1); END"),
+        ("natural-join", "SELECT * FROM a NATURAL JOIN b"),
+        ("pragma", "PRAGMA page_size"),
+        ("vacuum", "VACUUM"),
+        ("groups-frame", "SELECT COUNT(*) OVER (ORDER BY 1 GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW)"),
+        ("range-offset", "SELECT COUNT(*) OVER (ORDER BY 1 RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)"),
+        ("window-clause", "SELECT 1 WINDOW w AS (ORDER BY 1)"),
+        ("begin-immediate", "BEGIN IMMEDIATE"),
+        ("drop-cascade", "DROP TABLE t CASCADE"),
+        ("alter-column", "ALTER TABLE t ALTER COLUMN a SET DEFAULT 1"),
+        ("explain-query-plan", "EXPLAIN QUERY PLAN SELECT 1"),
+        ("merge-stmt", "MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE"),
+    ]
+    for name, sql in excluded:
+        verify_error(shell, consumers, directory / f"excluded-{name}", sql, timeout,
+                     category=1002, subcode=0, phase=2)
+
+    # 8. EXPLAIN (FORMAT TEXT/JSON) non-execution check via shell + C + Goose
+    explain_dir = directory / "explain-nonexec"
+    explain_dir.mkdir()
+    explain_setup = ["CREATE TABLE ex(id BIGINT PRIMARY KEY)", "INSERT INTO ex VALUES (1)"]
+    explain_script = ";\n".join(explain_setup + [
+        "EXPLAIN (FORMAT TEXT) INSERT INTO ex VALUES (2)",
+        "EXPLAIN (FORMAT JSON) DELETE FROM ex",
+        "SELECT id FROM ex ORDER BY id",
+    ]) + ";\n"
+    run_consumer([str(shell), "--json"], explain_dir / "stdout.jsonl", explain_dir / "stderr.log",
+                 timeout, input_bytes=explain_script.encode("utf-8"))
+    explain_docs = [json.loads(line) for line in (explain_dir / "stdout.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(explain_docs) != 3 or explain_docs[2]["rows"] != [[1]]:
+        raise ValueError(f"EXPLAIN executed side-effecting DML; evidence: {explain_dir}")
+    json.loads(explain_docs[1]["rows"][0][0])  # Must be valid JSON plan
+
+    return {"queries": len(expected), "excluded_syntax_cases": len(excluded), "explain_nonexec": True,
+            "interfaces": ["shell", *consumers], "status": "passed"}
+
+
 
 def spill_matrix(consumer, output, seed, timeout):
     directory = output / f"spill-{seed}"
@@ -824,6 +1007,7 @@ def main():
                                 "SQLite transaction index omits INCLUDE columns; predicate and key expression unchanged"],
                 "typed_wire_sha256": digest(ROOT / "validation/inventory_wire.py"),
                 "results": [], "transactions": [], "scalars": [], "scalar_errors": None, "conformance_examples": None,
+                "dialect_matrix": None,
                 "cast_matrix_sha256": digest(ROOT / "validation/cast_matrix.py"), "cast_matrix": None,
                 "rows_frames": None, "spill_matrix": None}
     try:
@@ -848,6 +1032,7 @@ def main():
             evidence["cast_matrix"] = cast_matrix(shell, consumers, output, args.timeout)
             evidence["rows_frames"] = row_frame_matrix(shell, consumers, output, args.timeout)
             evidence["conformance_examples"] = conformance_examples(shell, consumers, output, args.timeout)
+            evidence["dialect_matrix"] = dialect_matrix(shell, consumers, output, args.timeout)
             evidence["spill_matrix"] = spill_matrix(consumers["c"], output, args.seeds[0], args.timeout)
         evidence["status"] = "passed"
     finally:

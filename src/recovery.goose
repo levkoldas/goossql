@@ -110,6 +110,13 @@ fn qualified<A>(adapter: A&) -> Result {
     if !supported { return Result { status: 1002, native_status: gs_native::UNSUPPORTED }; }
     return Result {};
 }
+fn qualified_directory<A>(adapter: A&, directory: u64) -> Result {
+    var error = gs_native::Error {};
+    let supported, status = adapter.directory_qualified(directory,error);
+    if status != 0 { return failure(status,error,PREFLIGHT); }
+    if !supported { return Result { status: 1002, native_status: gs_native::UNSUPPORTED }; }
+    return Result {};
+}
 fn identity_file<A>(adapter: A&, file: u64, uuid: const u8[:], contract: const gs_format::Contract&) -> Result {
     if uuid.len != 16 { return Result { status: MISUSE }; }
     var bytes: u8[4096] = [0;4096];
@@ -157,7 +164,7 @@ fn retry_cleanup<A>(adapter: A&, context: Context&) -> Result {
     // recovery artifacts. Reopen must decide their outcome.
     if context.retired { result.effect = RETIRED; result.recovery_required = true; return result; }
     if !context.cleanup_owned { return result; }
-    result = qualified(adapter); if result.status != 0 { return result; }
+    result = qualified_directory(adapter,context.directory); if result.status != 0 { return result; }
     result.phase = CLEANUP; cleanup(adapter,context,result); return result;
 }
 // O(journal bytes) time, O(1) memory: one 4112-byte record and one 4096-byte
@@ -292,7 +299,7 @@ fn recover<A>(adapter: A&, context: Context&, writable: bool) -> Result {
         result = Result { status: RECOVERY_REQUIRED, recovery_required: true, phase: VALIDATION };
         close_file(adapter,context,journal,result); return result;
     }
-    result = qualified(adapter);
+    result = qualified_directory(adapter,context.directory);
     if result.status != 0 { close_file(adapter,context,journal,result); return result; }
     let checked = validate(adapter,journal,context.uuid);
     result = checked.result;
@@ -515,7 +522,7 @@ fn commit_source<A,S,Next>(adapter: A&, context: Context&, source: S&, final_byt
     if !context.locks_held || context.retired || context.cleanup_pending || context.cleanup_owned || context.pending_handle != 0 || context.journal_name.len == 0 {
         return Result { status: MISUSE };
     }
-    var result = qualified(adapter); if result.status != 0 { return result; }
+    var result = qualified_directory(adapter,context.directory); if result.status != 0 { return result; }
     result = identity(adapter,context); if result.status != 0 { return result; }
     let checked, records, pages = validate_source(context,source,final_bytes,Next);
     if checked != 0 { return Result { status: checked }; }

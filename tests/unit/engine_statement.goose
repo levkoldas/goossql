@@ -624,10 +624,10 @@ fn main() {
     statement = prepared(connection,"SELECT CAST(:value AS BIGINT)");
     assert(gs_engine_statement::parameter(statement,1).nullable); finalized(statement);
     statement = prepared(connection,"SELECT a FROM t");
-    assert(gs_engine_statement::step_for_batch(statement) == 1);
+    assert(gs_engine_statement::step_for_batch(statement,1) == 1);
     assert(gs_engine_statement::column(statement,0).status == gs_memory::MISUSE);
     assert(gs_engine_statement::step(statement) == gs_memory::MISUSE);
-    assert(gs_engine_statement::step_for_batch(statement) == 2); finalized(statement);
+    assert(gs_engine_statement::step_for_batch(statement,1) == 2); finalized(statement);
     statement = prepared(connection,"EXPLAIN SELECT a FROM t");
     assert(gs_engine_statement::column_count(statement).count == 1);
     assert(gs_engine_statement::column_metadata(statement,0).descriptor.tag == gs_value::TEXT);

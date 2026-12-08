@@ -139,8 +139,8 @@ def corpus(manifest, seed):
     for action, operation in (("backup", "backup"), ("restore", "restore"), ("integrity_full", "integrity"), ("compact", "compact"), ("open_small_catalog", "open"), ("open_large_catalog", "open"), ("recover_prepared", "recover_prepared"), ("recover_committed", "recover_committed")):
         setup = teardown = ""
         if action == "open_large_catalog":
-            setup = ";".join(f"CREATE TABLE bench_catalog_{i}(id BIGINT PRIMARY KEY)" for i in range(256))
-            teardown = ";".join(f"DROP TABLE bench_catalog_{i}" for i in range(256))
+            setup = "BEGIN;" + ";".join(f"CREATE TABLE bench_catalog_{i}(id BIGINT PRIMARY KEY)" for i in range(256)) + ";COMMIT"
+            teardown = "BEGIN;" + ";".join(f"DROP TABLE bench_catalog_{i}" for i in range(256)) + ";COMMIT"
         add(f"operations.{action}", "operations", f"@operation:{operation} {verification}", setup, teardown, portable=False, native_required=True, sqlite_comparable=not operation.startswith("recover_"), adaptation="requires actually qualified native storage for Goose; unsupported/unqualified is FAIL")
     add("embedding.prepare", "embedding", ";".join(f"SELECT id FROM customers WHERE id={customer}" for _ in range(1000)), adaptation="1000 short statements, each prepared/finalized through native API")
     for action, operation, sql in (("bind_reuse", "bind", "SELECT id FROM customers WHERE id=?"), ("callback", "callback", "SELECT bench_identity(id) FROM customers ORDER BY id"), ("row_copy", "rowcopy", "SELECT name,note FROM customers ORDER BY id")):

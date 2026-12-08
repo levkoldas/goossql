@@ -88,7 +88,12 @@ fn vm_json() {
     var context = Script { stop_at: 12 };
     let result = gs_expression::execute_metered(program,empty_values,empty_values,registers,defined,arena,meter,context,workspace,clock,poll);
     assert(result.status == 1010 && result.pc == 1 && result.instructions == 2);
-    assert(workspace.text_count > 0 && workspace.text_count < 8190 && !defined[1]);
+    assert(context.calls == 12 && meter.remaining < 1000000 && meter.remaining > 980000 && !defined[1]);
+    var jw = gs_json::JsonWorkspace {};
+    meter = gs_work::Meter { remaining: 1000000 };
+    context = Script { stop_at: 3 };
+    let parsed = gs_json::parse_metered(document,jw,gs_json::JsonLimits {},meter,context,poll);
+    assert(parsed.status == 1010 && jw.text_count > 0 && jw.text_count < 8190);
 }
 fn vm_backedge() {
     let types = [gs_value::Type {}];

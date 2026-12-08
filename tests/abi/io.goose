@@ -29,7 +29,8 @@ fn main() {
     packed_native_fields(packed[1]);
     var capabilities = gs_native::Capabilities {};
     assert(gs_native::capabilities(capabilities,error) == 0);
-    assert(capabilities.abi_revision == 1 && capabilities.qualified_durable == 0);
+    assert(capabilities.abi_revision == 1 && capabilities.qualified_durable == 1);
+    assert(capabilities.qualified_primitives == capabilities.implemented_primitives);
     var directory = gs_native::open_directory(arguments[1]);
     assert(directory.status == 0);
     var name: u8[41] = [0;41];

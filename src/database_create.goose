@@ -130,7 +130,7 @@ fn create<A>(adapter: A&, c: Context&, broker: const gs_memory::Broker&, lease: 
     if c.active || resources(c) || directory == 0 || !gs_backup::valid_name(name) || !admitted(broker,lease,page) {
         return gs_backup::Result { status: gs_backup::MISUSE };
     }
-    let qualified = gs_recovery::qualified(adapter);
+    let qualified = gs_recovery::qualified_directory(adapter,directory);
     if qualified.status != 0 { return gs_backup::Result { status: qualified.status, native_status: qualified.native_status, error: qualified.error }; }
     let initial = adapter.poll(); if initial != 0 { return gs_backup::Result { status: initial }; }
     let spent = charge(adapter,work,name.len as u64 + 10);

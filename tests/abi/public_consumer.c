@@ -346,7 +346,9 @@ int main(void)
     assert(gs_init(&bad_runtime) == GS_MISUSE);
     assert(gs_init(&runtime) == GS_OK && gs_init(&runtime) == GS_MISUSE);
     gs_capability_info caps = HEADER(gs_capability_info);
-    assert(gs_capabilities(&caps) == GS_OK && caps.qualified_durable == 0);
+    assert(gs_capabilities(&caps) == GS_OK);
+    assert((caps.qualified_primitives & caps.implemented_primitives) == caps.qualified_primitives);
+    assert(caps.platform != 1 || (caps.qualified_durable == 1 && caps.qualified_primitives == caps.implemented_primitives));
     assert(version.platform == caps.platform && version.qualified_durable == caps.qualified_durable &&
            version.qualified_primitives == caps.qualified_primitives);
     gs_open_options options = HEADER(gs_open_options);

@@ -471,7 +471,11 @@ fn persist_statistics_changes(x: Execution&) -> i32 {
         if record.status != 0 { return record.status; }
         let object = gs_page::read_u64(gs_catalog::data(bytes,record,150),0);
         let table = table_index(x,object);
-        if table < 0 { return if s.work.status != 0 { s.work.status } else { gs_catalog::CORRUPT }; }
+        if table < 0 {
+            if s.work.status != 0 { return s.work.status; }
+            if x.tables.len == 1 { continue; }
+            return gs_catalog::CORRUPT;
+        }
         let count = x.statistics_changes[table]; if count == 0 { continue; }
         let slot = gs_catalog::field(record,153); let payload = bytes[slot.offset..slot.offset + slot.length];
         let counter,status = gs_statistics::change_counter_offset(payload,s.work,s.polling,gs_polling::poll);
@@ -489,6 +493,53 @@ fn persist_statistics_changes(x: Execution&) -> i32 {
     }
     return 0;
 }
+fn needs_candidate_arena(prepared: const gs_mutation_schema::Prepared&) -> bool {
+    if prepared.generated > 0 { return true; }
+    for i in prepared.constraints {
+        if prepared.storage.constraints[i].kind == gs_mutation_schema::CHECK { return true; }
+    }
+    return false;
+}
+fn needs_change_arena(prepared: const gs_mutation_schema::Prepared&) -> bool {
+    if prepared.triggers > 0 { return true; }
+    for i in prepared.indexes {
+        let index: const gs_mutation_schema::Index& = prepared.storage.indexes[i];
+        if index.predicate.pool != 0 { return true; }
+        for j in index.count { if index.terms[j].column < 0 { return true; } }
+    }
+    return false;
+}
+fn eval_arena_size(plan: const gs_relational::View&, compiled: const gs_mutation_compile::Prepared&,
+    parameters: const gs_value::Value[:], fallback: i64) -> i64 {
+    if compiled.source_query >= 0 || compiled.kind != gs_mutation_compile::INSERT ||
+       compiled.conflict_index != 0 || compiled.outputs != 0 {
+        return fallback;
+    }
+    var total: i64 = 0;
+    for i in compiled.expressions.count {
+        let expr = plan.expressions[compiled.expressions.start + i];
+        if expr.inputs.count > 0 { return fallback; }
+        for j in expr.instructions.count {
+            let ins = plan.instructions[expr.instructions.start + j];
+            if ins.opcode == gs_expression::LOAD_CONSTANT {
+                let c = plan.constants[expr.constants.start + ins.index];
+                if !c.is_null && (c.descriptor.tag == gs_value::TEXT || c.descriptor.tag == gs_value::BLOB) {
+                    if c.bytes.count > fallback - total { return fallback; }
+                    total += c.bytes.count;
+                }
+            } else if ins.opcode == gs_expression::LOAD_PARAMETER && ins.index >= 0 && ins.index < parameters.len {
+                let p = parameters[ins.index];
+                if !p.is_null && (p.descriptor.tag == gs_value::TEXT || p.descriptor.tag == gs_value::BLOB) {
+                    if p.bytes.len > fallback - total { return fallback; }
+                    total += p.bytes.len;
+                }
+            } else if ins.opcode != gs_expression::RETURN {
+                return fallback;
+            }
+        }
+    }
+    return total;
+}
 recursive fn change(x: Execution&, at: i64, kind: u16, row: u64, old_span: gs_relational::Span, new_span: gs_relational::Span,
     expected: u64, check: bool, upsert: bool, direct: bool, returned_span: gs_relational::Span, snapshot: gs_mutation_rows::Snapshot&,
     entries: gs_mutation_apply::Version[>..]&, version_lease: gs_host::Lease&,
@@ -504,8 +555,9 @@ recursive fn change(x: Execution&, at: i64, kind: u16, row: u64, old_span: gs_re
     let old_size = gs_value::row_size_metered(old,s.work,s.polling,gs_polling::poll);
     let new_size = gs_value::row_size_metered(new,s.work,s.polling,gs_polling::poll);
     if old_size.status != 0 || new_size.status != 0 { return remember(h,if old_size.status != 0 { old_size.status } else { new_size.status }); }
-    let row_bytes = max(4096,max(old_size.bytes,new_size.bytes));
-    let byte_counts: i64[10] = [row_bytes,x.options.query.expression_bytes,0,0,2048,2048,0,0,0,1024];
+    let row_bytes = max(256,max(old_size.bytes,new_size.bytes));
+    let arena_bytes = if needs_change_arena(prepared) { x.options.query.expression_bytes } else { 0 };
+    let byte_counts: i64[10] = [row_bytes,arena_bytes,0,0,2048,2048,0,0,0,1024];
     let value_counts: i64[10] = [table.storage.bindings.len,table.storage.bindings.len * 2,registers_count,32,0,0,0,0,0,0];
     let frame,allocated = gs_mutation_workspace::enter(w,accounting,gs_engine_runtime::broker,byte_counts,value_counts,registers_count,s.work,s.polling);
     if allocated != 0 {
@@ -755,8 +807,13 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
     if register_count < 0 { return remember(h,gs_memory::MISUSE); }
     // INSERT reads old bytes only for a real DO UPDATE conflict; size that
     // buffer from the conflicting row below, not a pass over the target table.
+    let new_arena_bytes = if needs_candidate_arena(physical_schema) { x.options.query.expression_bytes } else { 0 };
+    let bi = gs_bindings::index(gs_engine_runtime::bindings,gs_engine_runtime::broker,s.bindings);
+    let eval_arena_bytes = if bi >= 0 {
+        eval_arena_size(plan,compiled,gs_vector_pool::items(gs_engine_runtime::bindings.contexts[bi].values),x.options.query.expression_bytes)
+    } else { x.options.query.expression_bytes };
     let byte_counts: i64[10] = [row_bytes,if scanning || probing { x.options.query.expression_bytes } else { 0 },
-        x.options.query.expression_bytes,x.options.query.expression_bytes,if scanning || (probing && !compiled.do_nothing) { 2048 } else { 0 },
+        new_arena_bytes,eval_arena_bytes,if scanning || (probing && !compiled.do_nothing) { 2048 } else { 0 },
         if probing { 2048 } else { 0 },0,0,0,0];
     let value_counts: i64[10] = [columns,columns,if probing && !compiled.do_nothing { columns } else { 0 },
         compiled.inputs.count,compiled.requests,compiled.outputs,compiled.insert_columns,register_count,if probing { 32 } else { 0 },0];
@@ -963,6 +1020,35 @@ recursive fn run_plan(x: Execution&, handle: gs_plan_store::Handle, mutation: gs
     let cleaned = gs_mutation_workspace::leave(w,gs_engine_runtime::broker,frame); remember(h,status,cleaned);
     return if status != 0 { status } else { cleaned };
 }
+fn has_non_column_operand(plan: const gs_relational::View&, compiled: const gs_mutation_compile::Prepared&) -> bool {
+    for i in compiled.expressions.count {
+        let expr = plan.expressions[compiled.expressions.start + i];
+        for j in expr.inputs.count {
+            let op_id = plan.ids[expr.inputs.start + j];
+            if plan.operands[op_id].kind != gs_relational::COLUMN_INPUT { return true; }
+        }
+    }
+    return false;
+}
+fn copy_bytes_metered(dst: u8[:], src: const u8[:], meter: gs_work::Meter&, polling: gs_polling::Native&) {
+    let step: i64 = if meter.interval > 0 && meter.interval < 256 { meter.interval as i64 } else { 256 };
+    var offset: i64 = 0;
+    while offset < dst.len {
+        let chunk = min(dst.len - offset, step);
+        if meter.remaining < chunk as u64 {
+            if meter.remaining > 0 {
+                let tail = meter.remaining as i64;
+                if !gs_work::spend(meter,polling,meter.remaining,gs_polling::poll) { return; }
+                dst[offset..offset + tail].move_from(src[offset..offset + tail]);
+            }
+            gs_work::spend(meter,polling,1,gs_polling::poll);
+            return;
+        }
+        if !gs_work::spend(meter,polling,chunk as u64,gs_polling::poll) { return; }
+        dst[offset..offset + chunk].move_from(src[offset..offset + chunk]);
+        offset += chunk;
+    }
+}
 fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Result {
     let i = gs_engine_query::statement_index(h);
     if i < 0 { return Result { diagnostic: gs_query_execute::Diagnostic { status: gs_memory::MISUSE } }; }
@@ -985,12 +1071,25 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
         s.spill = allocated.handle; status = allocated.status;
     }
     if status != 0 { remember(h,status); s.state = gs_statement_pool::ERROR; return close(h); }
+    var top_compiled = gs_mutation_compile::Prepared {};
+    var top_storage = gs_mutation_store::empty(gs_engine_runtime::mutations);
+    status = gs_mutation_store::view(gs_engine_runtime::mutations,gs_engine_runtime::broker,s.mutation,top_compiled,top_storage);
+    if status == 0 { status = gs_plan_store::view(gs_engine_runtime::plans,gs_engine_runtime::broker,s.plan,gs_engine_runtime::current_plan); }
+    if status != 0 { remember(h,status); s.state = gs_statement_pool::ERROR; return close(h); }
     s.state = gs_statement_pool::READY;
     let original = gs_catalog::view(c.cache); var counts: i64[10] = [0;10]; var charge = 262144 as u64 + original.bytes.len as u64 * 130;
     var has_statistics = false;
+    var has_triggers = false;
+    for entry in original.entries { if entry.kind == gs_catalog::TRIGGER { has_triggers = true; break; } }
+    // Plain INSERT VALUES without triggers or subqueries never visits another
+    // table's TableSchema/Prepared entry; FK checks read final_schema directly.
+    let single_target = !has_triggers && top_compiled.kind == gs_mutation_compile::INSERT &&
+        top_compiled.source_query < 0 && !has_non_column_operand(gs_engine_runtime::current_plan,top_compiled);
+    let target_table = top_compiled.table;
     for entry in original.entries {
         if !gs_work::spend(s.work,s.polling,1,gs_polling::poll) { status = s.work.status; break; }
         if entry.kind == gs_catalog::TABLE {
+            if single_target && entry.id != target_table { continue; }
             let need = gs_table_schema::requirements(original,entry.id,s.work,s.polling,gs_polling::poll);
             if need.status != 0 { status = need.status; break; }
             counts[0] += 1; counts[1] += need.columns; counts[2] += need.layouts; counts[3] += need.columns * need.layouts; counts[4] += need.virtuals;
@@ -1041,7 +1140,7 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
             var entries_copy = gs_schema_verify::filled_metered(original.entries.len,gs_catalog::Entry {},s.work,s.polling,gs_polling::poll);
             var bytes_copy = gs_schema_verify::filled_metered(original.bytes.len,0 as u8,s.work,s.polling,gs_polling::poll);
             for j in entries_copy.len { entries_copy[j] = original.entries[j]; }
-            for j in bytes_copy.len { if !gs_work::spend(s.work,s.polling,1,gs_polling::poll) { break; } bytes_copy[j] = original.bytes[j]; }
+            copy_bytes_metered(bytes_copy,original.bytes,s.work,s.polling);
             let schema = gs_catalog::View { entries: entries_copy, bytes: bytes_copy };
             var bindings = gs_schema_verify::filled_metered(counts[1],gs_schema_compile::Binding {},s.work,s.polling,gs_polling::poll);
             var defaults = gs_schema_verify::filled_metered(counts[1],gs_value::Value {},s.work,s.polling,gs_polling::poll);
@@ -1066,6 +1165,7 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
             if status == 0 { status = gs_pager::set_operation(gs_engine_runtime::pager,c.database,s.work,s.polling,s.io); }
             for entry in schema.entries {
                 if status != 0 { break; } if entry.kind != gs_catalog::TABLE { continue; }
+                if single_target && entry.id != target_table { continue; }
                 let need = gs_table_schema::requirements(schema,entry.id,s.work,s.polling,gs_polling::poll);
                 if need.status != 0 { status = need.status; break; }
                 let b = positions[0]; let l = positions[1]; let o = positions[2]; let v = positions[3];

@@ -7,6 +7,9 @@ namespace gs_c_administration_io;
 struct Adapter { native: gs_budget_io::Adapter, polling: gs_polling::Native&, protected_file: u64 = 0 }
 fn poll(a: Adapter&) -> i32 { return if a.native.budget.mask_cancellation { 0 } else { gs_polling::poll(a.polling) }; }
 fn qualified(a: Adapter&, error: gs_native::Error&) -> bool, i32 { return gs_budget_io::qualified(a.native,error); }
+fn directory_qualified(a: Adapter&, directory: u64, error: gs_native::Error&) -> bool, i32 {
+    return gs_budget_io::directory_qualified(a.native,directory,error);
+}
 fn read(a: Adapter&, file: u64, output: u8[:], offset: u64) -> gs_native::TransferResult {
     let status = poll(a); if status != 0 { return gs_native::TransferResult { cancelled: status == gs_work::CANCELLED, status: if status == gs_work::CANCELLED { 0 } else { gs_native::IO } }; }
     return gs_budget_io::read(a.native,file,output,offset);

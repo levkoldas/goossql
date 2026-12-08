@@ -57,15 +57,22 @@ fn read<A>(adapter: A&, source: gs_backup::Source&, file: u64, bytes: u8[:], id:
     if spent != 0 { return gs_backup::Result { status: spent, phase: gs_backup::COPY }; }
     return gs_backup::exact_read(adapter,file,bytes,id * 4096,gs_backup::COPY);
 }
+fn start_at(image: Image&, bulk: Bulk&, s: Scratch, owner: u64, kind: u32, first_page: u64) -> i32 {
+    if bulk.started || s.page.len != 4096 || s.io.len != 4096 || s.previous.len < 2048 || s.separator.len < 1032 || s.entry.len < 1044 ||
+       (kind != gs_page::TREE_TABLE && kind != gs_page::TREE_INDEX && kind != gs_page::TREE_CATALOG) ||
+       (if kind == gs_page::TREE_CATALOG { owner != gs_page::SYSTEM_OWNER } else { !gs_page::valid_object_id(owner) }) ||
+       first_page < 2 || first_page >= image.next_page { return gs_backup::MISUSE; }
+    gs_tree_page::zero_page(s.page);
+    bulk.header = gs_page::Header { type_id: gs_page::LEAF, page_id: first_page, owner_id: owner,
+        sequence: image.sequence, flags: kind, lower: 64, upper: 4096 };
+    bulk.first = first_page; bulk.leaves = 1; bulk.started = true; return 0;
+}
 fn start(image: Image&, bulk: Bulk&, s: Scratch, owner: u64, kind: u32) -> i32 {
     if bulk.started || s.page.len != 4096 || s.io.len != 4096 || s.previous.len < 2048 || s.separator.len < 1032 || s.entry.len < 1044 ||
        (kind != gs_page::TREE_TABLE && kind != gs_page::TREE_INDEX && kind != gs_page::TREE_CATALOG) ||
        (if kind == gs_page::TREE_CATALOG { owner != gs_page::SYSTEM_OWNER } else { !gs_page::valid_object_id(owner) }) { return gs_backup::MISUSE; }
     let allocated = allocate(image); if allocated.status != 0 { return allocated.status; }
-    gs_tree_page::zero_page(s.page);
-    bulk.header = gs_page::Header { type_id: gs_page::LEAF, page_id: allocated.page, owner_id: owner,
-        sequence: image.sequence, flags: kind, lower: 64, upper: 4096 };
-    bulk.first = allocated.page; bulk.leaves = 1; bulk.started = true; return 0;
+    return start_at(image,bulk,s,owner,kind,allocated.page);
 }
 fn flush<A>(adapter: A&, source: gs_backup::Source&, image: Image&, s: Scratch, header: gs_page::Header) -> i32 {
     let encoded = gs_page::encode_common_header(s.page,header); if encoded != 0 { return encoded; }

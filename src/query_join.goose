@@ -284,12 +284,7 @@ fn append_encoded<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: 
     if values.len < types.len { return gs_temporary::Result { status: MISUSE }; }
     let directory = gs_query_order::directory(row,types,meter,context,Poll);
     if directory.status != 0 { return gs_temporary::Result { status: directory.status }; }
-    for column in types.len {
-        let decoded = gs_value::decode_field_metered(row,directory,column,types[column],meter,context,Poll);
-        if decoded.status != 0 { return gs_temporary::Result { status: decoded.status }; }
-        values[column] = decoded.value;
-    }
-    return gs_query_rows::append(b,slab,tracker,run,quota,rows,output,values[..types.len],parent,meter,context,io,Poll);
+    return gs_query_rows::append_raw(b,slab,tracker,run,quota,rows,output,row,types,parent,meter,context,io,Poll);
 }
 // Null-first ascending key comparison across different physical schemas. Shared
 // equivalence also normalizes decimal scale, finite double zeros and text bytes.
@@ -327,8 +322,7 @@ fn save<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, owner: gs_memory::H
         if view.bytes.len < row.len { let status = gs_slab::resize(slab,b,buffer,row.len); if status != 0 { return status; } }
     }
     let view = gs_slab::view(slab,b,buffer); if view.status != 0 { return view.status; }
-    for i in row.len { if !gs_work::spend(meter,context,1,Poll) { return meter.status; } view.bytes[i] = row[i]; }
-    return 0;
+    return gs_page::copy_bytes_metered(view.bytes[..row.len],row,meter,context,Poll);
 }
 struct Sorted {
     diagnostic: gs_temporary::Result = gs_temporary::Result {}, store: gs_query_rows::Handle = gs_query_rows::Handle {},

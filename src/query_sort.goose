@@ -13,7 +13,7 @@ namespace gs_query_sort;
 // Each sequential run takes one descriptor. Preserve one for merge output
 // before admitting another independent run.
 const ENTRY_CHARGE: u64 = 8192;
-const ROW_CHARGE: u64 = 40;
+const ROW_CHARGE: u64 = 48;
 const TYPE_CHARGE: u64 = 8;
 const KEY_CHARGE: u64 = 24;
 const MERGE_DESCRIPTORS: u64 = 1;
@@ -422,10 +422,8 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
         }
         let destination = gs_slab::view(slab,b,e.payload); if destination.status != 0 { return failure(destination.status); }
         let offset = if top { if slot == 0 && e.count == k { c.offsets[start] } else { slot * options.hard_row_bytes } } else { e.used };
-        for byte in row.bytes.len {
-            if !gs_work::spend(meter,context,1,Poll) { return failure(meter.status); }
-            destination.bytes[offset + byte] = row.bytes[byte];
-        }
+        let copied = gs_page::copy_bytes_metered(destination.bytes[offset..offset + row.bytes.len],row.bytes,meter,context,Poll);
+        if copied != 0 { return failure(copied); }
         c.rows[start + slot] = gs_query_order::Row { bytes: destination.bytes[offset..offset + row.bytes.len], sequence: decoded.row.sequence };
         c.offsets[start + slot] = offset;
         if slot == e.count { e.count += 1; }

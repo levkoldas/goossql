@@ -129,7 +129,7 @@ fn create(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, owner: u64, kind:
     let h = gs_page::Header { type_id: gs_page::LEAF, page_id: allocated.page_id, owner_id: owner,
         sequence: st.state.sequence, flags: kind, lower: 64, upper: 4096 };
     let status = gs_page::encode_common_header(bytes, h); if status != OK { return TreeResult { status: status }; }
-    let written = gs_pager::write(s,b,db, allocated.page_id, bytes);
+    let written = gs_pager::write_tree(s,b,db, allocated.page_id, bytes);
     return TreeResult { status: written, tree: Tree { db, allocated.page_id, owner, kind } };
 }
 fn probe_header(t: const Tree&) -> gs_page::Header {
@@ -241,7 +241,7 @@ fn neighbor_previous(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&,
     if decoded.status != OK { return decoded.status; }
     var h = decoded.header; if h.type_id != gs_page::LEAF { return CORRUPT; }
     h.auxiliary_zero = previous; gs_page::encode_common_header(bytes, h);
-    return gs_pager::write(s,b,t.db, id, bytes);
+    return gs_pager::write_tree(s,b,t.db, id, bytes);
 }
 fn internal_cell(output: u8[:], separator: const u8[:], child: u64) -> i64 {
     gs_page::write_u16(output, 0, separator.len as u16); gs_page::write_u16(output, 2, 0);
@@ -273,15 +273,15 @@ recursive fn insert_node(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tr
         position = probe.position;
     }
     let inserted = gs_tree_page::insert(page, scratch, entry[..length], position);
-    if inserted == OK { return Change { status: gs_pager::write(s,b,t.db, id, page) }; }
+    if inserted == OK { return Change { status: gs_pager::write_tree(s,b,t.db, id, page) }; }
     if inserted != LIMIT { return Change { status: inserted }; }
     let allocated = gs_pager::allocate(s,b,t.db); if allocated.status != OK { return Change { status: allocated.status }; }
     var right: u8[4096] = [0;4096]; var result = Change { right: allocated.page_id };
     let split = gs_tree_page::split(page, right, scratch, entry[..length], position, allocated.page_id, result.separator);
     if split.status != OK { return Change { status: split.status }; }
     result.length = split.separator_length;
-    let left_status = gs_pager::write(s,b,t.db, id, page); if left_status != OK { return Change { status: left_status }; }
-    let right_status = gs_pager::write(s,b,t.db, allocated.page_id, right); if right_status != OK { return Change { status: right_status }; }
+    let left_status = gs_pager::write_tree(s,b,t.db, id, page); if left_status != OK { return Change { status: left_status }; }
+    let right_status = gs_pager::write_tree(s,b,t.db, allocated.page_id, right); if right_status != OK { return Change { status: right_status }; }
     result.status = neighbor_previous(s,b,t, split.neighbor_page, split.neighbor_previous); return result;
 }
 fn publish_catalog_root(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, root: u64) -> i32 {
@@ -306,7 +306,7 @@ fn grow_root(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, change:
     gs_tree_page::append_cell(root,h,cell[..length]);
     let encoded = gs_page::encode_common_header(root,h);
     if encoded != OK { return encoded,t.root; }
-    let written = gs_pager::write(s,b,t.db,allocated.page_id,root);
+    let written = gs_pager::write_tree(s,b,t.db,allocated.page_id,root);
     if written != OK { return written,t.root; }
     let published = publish_catalog_root(s,b,t,allocated.page_id);
     return published,if published == OK { allocated.page_id } else { t.root };
@@ -386,7 +386,7 @@ fn rebalance(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, parent:
         else if i != boundary || lh.type_id == gs_page::LEAF { gs_tree_page::append_cell(right_out, right_header, bytes); }
     }
     gs_page::encode_common_header(left_out, a);
-    let written = gs_pager::write(s,b,t.db, left_id, left_out); if written != OK { return written; }
+    let written = gs_pager::write_tree(s,b,t.db, left_id, left_out); if written != OK { return written; }
     var scratch: u8[4096] = [0;4096];
     if merge {
         let removed = gs_tree_page::remove(parent, scratch, left_position); if removed != OK { return removed; }
@@ -397,7 +397,7 @@ fn rebalance(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, parent:
         return gs_pager::free_page(s,b,t.db, right_id);
     }
     gs_page::encode_common_header(right_out, right_header);
-    let status = gs_pager::write(s,b,t.db, right_id, right_out); if status != OK { return status; }
+    let status = gs_pager::write_tree(s,b,t.db, right_id, right_out); if status != OK { return status; }
     // The caller rebuilds exact separators, including a longer new minimum.
     return OK;
 }
@@ -429,7 +429,7 @@ fn rebuild_internal(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, 
     if used + 4 * count <= 4032 {
         for i in count { gs_tree_page::append_cell(page, h, stream[offsets[i]..offsets[i] + lengths[i]]); }
         gs_page::encode_common_header(page, h);
-        return Change { status: gs_pager::write(s,b,t.db, id, page) };
+        return Change { status: gs_pager::write_tree(s,b,t.db, id, page) };
     }
     // Deleting a variable-length minimum can grow its parent's separator.
     // Propagate this byte-balanced internal split just like insertion.
@@ -456,8 +456,8 @@ fn rebuild_internal(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, 
         else if i > boundary { gs_tree_page::append_cell(right, rh, bytes); }
     }
     gs_page::encode_common_header(page, h); gs_page::encode_common_header(right, rh);
-    let written = gs_pager::write(s,b,t.db, id, page); if written != OK { return Change { status: written }; }
-    result.status = gs_pager::write(s,b,t.db, allocated.page_id, right); return result;
+    let written = gs_pager::write_tree(s,b,t.db, id, page); if written != OK { return Change { status: written }; }
+    result.status = gs_pager::write_tree(s,b,t.db, allocated.page_id, right); return result;
 }
 recursive fn delete_node(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&, id: u64, probe: const u8[:], depth: i64, expected: i64) -> Change {
     if depth >= MAX_HEIGHT { return Change { status: CORRUPT }; }
@@ -476,7 +476,7 @@ recursive fn delete_node(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tr
             let status = free_overflow(s,b,t, cell); if status != OK { return Change { status: status }; }
         }
         let removed = gs_tree_page::remove(page, scratch, search.position); if removed != OK { return Change { status: removed }; }
-        return Change { status: gs_pager::write(s,b,t.db, id, page) };
+        return Change { status: gs_pager::write_tree(s,b,t.db, id, page) };
     }
     let change = delete_node(s,b,t, search.child, probe, depth + 1, h.level - 1);
     if change.status != OK { return change; }
@@ -594,7 +594,7 @@ fn inspect_patch_page(read: OverflowPatchPage&, bytes: const u8[:], h: gs_page::
     read.next = h.auxiliary_zero; return OK;
 }
 fn patch_fragment(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, id: u64, page: u8[:],
-    offset: i64, previous: const u8[:], replacement: const u8[:]) -> i32 {
+    offset: i64, previous: const u8[:], replacement: const u8[:], tree_page: bool) -> i32 {
     let lane = page[offset..offset + previous.len];
     for i in previous.len {
         if !gs_pager::spend(s,db,1) { return s.databases[db].work.status; }
@@ -602,7 +602,7 @@ fn patch_fragment(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, id: u64, 
     }
     lane.move_from(replacement);
     let sealed = gs_page::seal_page(page);
-    return if sealed != OK { sealed } else { gs_pager::write(s,b,db,id,page) };
+    return if sealed != OK { sealed } else if tree_page { gs_pager::write_tree(s,b,db,id,page) } else { gs_pager::write(s,b,db,id,page) };
 }
 // The key, row header, length, links and packing do not move. Like SQLite's
 // fixed-size btree payload overwrite, use the same pager undo as any write:
@@ -626,7 +626,7 @@ fn patch_catalog_u64(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&,
     var copied: i64 = 0;
     if offset < cell.payload_length {
         copied = min(8,cell.payload_length - offset);
-        let patched = patch_fragment(s,b,t.db,found.cursor.leaf,page,slot.offset + cell.payload_offset + offset,old[..copied],new[..copied]);
+        let patched = patch_fragment(s,b,t.db,found.cursor.leaf,page,slot.offset + cell.payload_offset + offset,old[..copied],new[..copied],true);
         if patched != OK { return patched; }
     }
     var position = cell.payload_length; var next = cell.first_overflow;
@@ -639,7 +639,7 @@ fn patch_catalog_u64(s: gs_pager::Store&, b: gs_memory::Broker&, t: const Tree&,
         if status != OK { return status; }
         if at < size {
             let count = min(8 - copied,size - at);
-            let patched = patch_fragment(s,b,t.db,next,page,64 + at,old[copied..copied + count],new[copied..copied + count]);
+            let patched = patch_fragment(s,b,t.db,next,page,64 + at,old[copied..copied + count],new[copied..copied + count],false);
             if patched != OK { return patched; }
             copied += count;
         }
@@ -695,7 +695,7 @@ fn bulk_build_stream<C,Next>(s: gs_pager::Store&, b: gs_memory::Broker&, seed: T
         if bulk_leaf_full(h.lower - 64 + 4096 - h.upper,bytes.len) {
             let allocated = gs_pager::allocate(s,b,db); if allocated.status != OK { return TreeResult { status: allocated.status }; }
             h.auxiliary_one = allocated.page_id; gs_page::encode_common_header(page, h);
-            let written = gs_pager::write(s,b,db, id, page); if written != OK { return TreeResult { status: written }; }
+            let written = gs_pager::write_tree(s,b,db, id, page); if written != OK { return TreeResult { status: written }; }
             h = gs_tree_page::empty_header(h); h.page_id = allocated.page_id; h.auxiliary_zero = id; h.auxiliary_one = gs_page::NULL_PAGE;
             id = allocated.page_id; for &byte in page { byte = 0; }
             leaves += 1;
@@ -704,7 +704,7 @@ fn bulk_build_stream<C,Next>(s: gs_pager::Store&, b: gs_memory::Broker&, seed: T
         previous = bytes.len;
     }
     if previous == 0 { return TreeResult { tree: t }; }
-    gs_page::encode_common_header(page, h); let written = gs_pager::write(s,b,db, id, page); if written != OK { return TreeResult { status: written }; }
+    gs_page::encode_common_header(page, h); let written = gs_pager::write_tree(s,b,db, id, page); if written != OK { return TreeResult { status: written }; }
     if leaves == 1 { return TreeResult { tree: t }; }
     // Dirty pages are still retained by the transaction. Charge the exact
     // leaf frontier separately as transient query workspace.
@@ -770,7 +770,7 @@ fn bulk_parents(s: gs_pager::Store&, b: gs_memory::Broker&, t: Tree, page: u8[:]
             }
             // Never leave a zero-cell nonroot internal page at the level tail.
             if h.item_count == 0 { return TreeResult { status: LIMIT }; }
-            gs_page::encode_common_header(page, h); let status = gs_pager::write(s,b,db, allocated.page_id, page); if status != OK { return TreeResult { status: status }; }
+            gs_page::encode_common_header(page, h); let status = gs_pager::write_tree(s,b,db, allocated.page_id, page); if status != OK { return TreeResult { status: status }; }
             frontier[next_count] = allocated.page_id; next_count += 1;
         }
         frontier_count = next_count; level += 1;

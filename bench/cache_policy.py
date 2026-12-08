@@ -97,12 +97,16 @@ def instrument(source):
         raise ValueError(f"expected 1 generated native cache-acquire definition, found {len(matches)}")
     match = matches[0]
     result, name, parameters = match.groups()
+    arg_names = [param.strip().rsplit(None, 1)[-1].lstrip("*") for param in parameters.split(",")]
+    if not {"c_g", "page_id_g", "scan_g"}.issubset(arg_names):
+        raise ValueError(f"unexpected cache-acquire parameters: {arg_names}")
+    forward = ", ".join(arg_names)
     original = match[0].replace(f" {name}(", f" {name}_untraced(", 1)
     wrapper = f"""
 extern void cache_trace_access(uint64_t, uint64_t, uint64_t, unsigned, unsigned, int32_t);
 static {result} {name}({parameters}) {{
     uint64_t pins = c_g.control_g->pin_count_g;
-    {result} result = {name}_untraced(c_g, b_g, page_id_g, committed_sequence_g, scan_g, meter_g, context_g, gs_sp);
+    {result} result = {name}_untraced({forward});
     cache_trace_access(c_g.control_g->identity_g, pins, page_id_g, scan_g, result.hit_g, result.status_g);
     return result;
 }}

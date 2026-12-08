@@ -20,7 +20,7 @@ Initialize with `gs_runtime_options_default` and `gs_init`. Initialization is on
 
 Connections, statements, backup jobs, scalar registrations and table-function registrations are distinct **by-value numeric types**. Each has two reserved `uint64_t` words, `runtime_id` and `object_id`; all-zero is null. They are not object pointers or packed pool indices. Public object IDs are monotonically issued, while private pool generations independently prevent stale-slot reuse. Do not construct nonzero handles, cast one kind into another, serialize them, or infer an address from an ID. Stale/wrong-kind/wrong-runtime handles produce `GS_MISUSE`.
 
-`gs_open` opens an existing native database, or a private database with `GS_OPEN_MEMORY` and `(NULL,0)` path. `gs_create` exclusively creates a native file and never replaces one. `GS_OPEN_READ_ONLY` is not immutable mode; `GS_OPEN_IMMUTABLE` additionally requires read-only and a host guarantee against writers, replacement and recovery artifacts. Native write/create/publication requires qualified capabilities; the current adapter has none. Paths and SQL are counted UTF-8 byte sequences, not implicitly NUL-terminated C strings.
+`gs_open` opens an existing native database, or a private database with `GS_OPEN_MEMORY` and `(NULL,0)` path. `gs_create` exclusively creates a native file and never replaces one. `GS_OPEN_READ_ONLY` is not immutable mode; `GS_OPEN_IMMUTABLE` additionally requires read-only and a host guarantee against writers, replacement and recovery artifacts. Native write/create/publication requires qualified capabilities: Linux admits local `ext4` and `btrfs` directories via `fstatfs` (`qualified_durable=1`), while other filesystems, macOS, and Windows remain gated (`qualified_durable=0`). Paths and SQL are counted UTF-8 byte sequences, not implicitly NUL-terminated C strings.
 
 Finalize statements, unregister functions and resolve administration jobs before `gs_close`. Successful pointer-taking destruction zeros the caller's handle. On failed cleanup a nonzero handle can remain owned and retryable: inspect it even when the call failed. Connection close is BUSY with live children. `gs_shutdown` is BUSY with any connection, registration, cancellation token, job or Arrow node still live.
 
@@ -128,14 +128,149 @@ A failing implicit write can report TRANSACTION_ROLLED_BACK; a failing statement
 
 `gs_administration_options_default` initializes integrity mode, page-step and bounded sort/bitmap/byte workspaces. `gs_backup_begin`/`gs_restore_begin` return a source-owned job. `gs_backup_step` takes a positive page budget; inspect `gs_backup_progress` until READY_TO_PUBLISH, then `gs_backup_finish`. Copy completion is not publication. While a job pins the source, writes/DDL/transaction control are BUSY; read queries can run between steps. Use `gs_backup_cancel` before publication or `gs_retry_job_cleanup` for retained cleanup ownership. Nonzero jobs must be resolved before source close.
 
-Blocking `gs_backup` and `gs_restore` drive that same state machine. Restore's connection is the opened **backup source**, not the destination; all administrative destination paths name closed databases. `gs_compact_to` rebuilds into another destination, not in-place vacuum. `gs_integrity_check` supports QUICK/FULL and never repairs. Blocking helpers return a cleanup handle separately: a failed call can still leave it nonzero. `gs_retry_cleanup` handles connection cleanup pending after transaction/file operations. Publication remains gated by real qualification. Manifest/state/unknown-publication handling is detailed in [operations](operations.md#backup-restore-and-compaction).
+Blocking `gs_backup` and `gs_restore` drive that same state machine. Restore's connection is the opened **backup source**, not the destination; all administrative destination paths name closed databases. `gs_compact_to` rebuilds into another destination, not in-place vacuum. `gs_integrity_check` supports QUICK/FULL and never repairs. Blocking helpers return a cleanup handle separately: a failed call can still leave it nonzero. `gs_retry_cleanup` handles connection cleanup pending after transaction/file operations. Publication requires qualified capabilities (admitted on Linux local `ext4`/`btrfs`; gated on unqualified filesystems, macOS, and Windows). Manifest/state/unknown-publication handling is detailed in [operations](operations.md#backup-restore-and-compaction).
 
 Real public-only entrypoints:
 
 - [`tests/abi/public_consumer.c`](../tests/abi/public_consumer.c): initialization, typed binding, exact-size copies, ROW/DONE/reset and stale-handle checks; `make check-public` also exercises callback/batch, cancellation, administration, many and trace consumers, static/shared.
+- [`tests/abi/api_examples.c`](../tests/abi/api_examples.c): compiled and executed Section 32 reference program (`make check-api-examples`) covering all eleven reference workflows below.
 - [`examples/inventory/inventory.c`](../examples/inventory/inventory.c): `inventory memory`, plus qualified-native `create`, UUID-aware `place`, `reconcile`, and integrated `native` workflow.
 - [`examples/inventory/report.c`](../examples/inventory/report.c): standalone `inventory-report`; set `INVENTORY_DATABASE` to an existing database.
 - [`examples/inventory/report.goose`](../examples/inventory/report.goose): `inventory-goose-report`, an independent Goose application consuming the source package. Build with `make examples`; use `--memory` to report on a private demonstration database, or `INVENTORY_DATABASE` to report on an existing file.
+
+## Verified API reference examples
+
+All C examples below are compiled with `-std=c11 -Wall -Wextra -Werror` and executed by `make check-api-examples` ([`tests/abi/api_examples.c`](../tests/abi/api_examples.c)). All Goose declarations below are compiled by the pinned Goose v2026.5 compiler and executed by `make check-inventory-memory` ([`tests/integration/goose_facade.goose`](../tests/integration/goose_facade.goose)).
+
+### Two databases, statement reuse, typed NULL, and copied text surviving reset (C)
+
+```c
+#define HDR(T) .struct_size = sizeof(T), .abi_revision = GS_ABI_REVISION
+#define STR(s) (const uint8_t *)(s), sizeof(s) - 1
+#define BYTES(s) ((gs_bytes){(const uint8_t *)(s), sizeof(s) - 1})
+
+gs_open_options mem_opt = { HDR(gs_open_options) };
+gs_open_options_default(&mem_opt);
+mem_opt.flags = GS_OPEN_MEMORY;
+gs_connection db1 = {0}, db2 = {0};
+gs_open(NULL, 0, &mem_opt, &db1);
+gs_open(NULL, 0, &mem_opt, &db2);
+
+/* Reuse one prepared statement with a text value, then a typed NULL */
+gs_statement ins = {0};
+gs_prepare(db1, STR("INSERT INTO t VALUES (?, ?)"), &ins);
+gs_value id1 = { .descriptor = { .tag = GS_TYPE_BIGINT }, .integer = 1 };
+gs_value txt1 = { .descriptor = { .tag = GS_TYPE_TEXT, .collation = GS_COLLATION_BINARY },
+                  .bytes = BYTES("hello-goossql") };
+gs_bind(ins, 1, &id1); gs_bind(ins, 2, &txt1);
+gs_step(ins); gs_reset(ins);
+
+gs_value id2 = { .descriptor = { .tag = GS_TYPE_BIGINT }, .integer = 2 };
+gs_value null_txt = { .descriptor = { .tag = GS_TYPE_TEXT, .collation = GS_COLLATION_BINARY },
+                      .is_null = 1 };
+gs_bind(ins, 1, &id2); gs_bind(ins, 2, &null_txt);
+gs_step(ins); gs_finalize(&ins);
+
+/* Exact-size copy survives gs_reset and gs_finalize */
+gs_statement sel = {0};
+gs_prepare(db1, STR("SELECT note FROM t WHERE id = 1"), &sel);
+gs_step(sel);
+uint64_t need = 0;
+gs_column_copy(sel, 0, NULL, 0, &need);
+uint8_t copied[13];
+gs_column_copy(sel, 0, copied, need, &need);
+gs_reset(sel); gs_finalize(&sel);
+```
+
+### Repairable deferred constraint error, generated/partial covering index, and RETURNING cleanup (C)
+
+```c
+/* Deferred foreign-key failure at COMMIT leaves TRANSACTION_OPEN for repair */
+gs_statement com = {0};
+gs_prepare(db1, STR("COMMIT"), &com);
+if (gs_step(com) == GS_CONSTRAINT) {
+    gs_error_details err = { HDR(gs_error_details) };
+    gs_error_info(com, &err); /* err.effect == GS_EFFECT_TRANSACTION_OPEN */
+    gs_finalize(&com);
+    /* Insert missing parent row, then re-issue COMMIT */
+}
+
+/* Generated STORED column + partial covering (INCLUDE) index + autocommit RETURNING cleanup */
+/* CREATE TABLE orders(id BIGINT PRIMARY KEY, qty BIGINT, price BIGINT, active BOOLEAN,
+ *                     total BIGINT GENERATED ALWAYS AS (qty * price) STORED)
+ * CREATE INDEX orders_active_cover ON orders(qty) INCLUDE (total) WHERE active */
+gs_statement ret = {0};
+gs_prepare(db1, STR("INSERT INTO orders(id,qty,price,active) "
+                    "VALUES (1,3,10,TRUE),(2,4,20,FALSE) RETURNING id, total"), &ret);
+gs_step(ret); /* GS_ROW: all rows are already committed before row 1 is exposed */
+gs_reset(ret); /* Discards remaining output cursor; preserves both committed rows */
+gs_finalize(&ret);
+```
+
+### Provider snapshot, retained Arrow buffers, incremental backup, and COMMIT_UNKNOWN reconciliation (C)
+
+```c
+/* Register read-only table-function provider (callbacks publish batches via gs_host_batch_publish) */
+gs_type arg_i64 = { .tag = GS_TYPE_BIGINT };
+gs_field out_col = { .name = BYTES("n"), .descriptor = arg_i64 };
+gs_host_definition pdef = {
+    HDR(gs_host_definition),
+    .metadata = { HDR(gs_host_metadata), .kind = GS_HOST_PROVIDER,
+                  .volatility = GS_VOLATILE, .name = BYTES("seq_gen"),
+                  .argument_count = 1, .arguments = &arg_i64,
+                  .column_count = 1, .columns = &out_col,
+                  .estimated_rows = 4, .estimated_bytes = 64 },
+    .context = &pctx, .begin = prov_begin, .next_batch = prov_next, .end = prov_end,
+};
+gs_table_function pfn = {0};
+gs_register_table_function(db1, &pdef, &pfn);
+
+/* Retained Arrow batch survives statement/connection close and releases on a foreign thread */
+struct ArrowSchema schema = {0};
+struct ArrowArray array = {0};
+gs_step_batch(sel, 8, 65536, &schema, &array);
+gs_finalize(&sel);
+gs_close(&db1);
+/* On worker thread (without entering Goose): */
+array.release(&array);
+schema.release(&schema);
+
+/* Incremental backup job (on a qualified native database) */
+gs_administration_options aopt = { HDR(gs_administration_options) };
+gs_administration_options_default(&aopt);
+gs_backup_job job = {0};
+gs_backup_begin(nat, bk_path, bk_len, &aopt, &job);
+gs_backup_progress_info prog = { HDR(gs_backup_progress_info), .manifest = { HDR(gs_backup_manifest) } };
+while (gs_backup_progress(job, &prog) == GS_OK && prog.state != GS_BACKUP_READY_TO_PUBLISH)
+    gs_backup_step(job, 1);
+gs_backup_finish(&job);
+
+/* After GS_COMMIT_UNKNOWN: close retired handle, reopen, and check the operation UUID before retrying */
+gs_open(db_path, db_len, &nat_opt, &reopened);
+/* Query SELECT COUNT(*) FROM ops WHERE op_uuid = CAST(? AS TEXT) */
+```
+
+### Compiled Goose source-package declarations
+
+```goose
+import goossql from "../../src";
+import goossql.api;
+
+assert(goossql::init().status == goossql::OK);
+let opened = goossql::open_memory(); assert(opened.status == goossql::OK);
+var connection = opened.connection;
+let prepared = goossql::prepare(connection, "SELECT CAST(:text AS TEXT) AS payload", goossql::PrepareOptions {});
+var statement = prepared.statement;
+let descriptor = goossql::Type { tag: goossql::TEXT, collation: 1 };
+assert(goossql::bind(statement, "text", goossql::Value { descriptor: descriptor, is_null: false, bytes: "Aé" }) == goossql::OK);
+assert(goossql::step(statement) == goossql::ROW);
+var bytes: u8[3] = [0; 3];
+assert(goossql::column(statement, 0, bytes).status == goossql::OK && bytes == "Aé");
+assert(goossql::reset(statement) == goossql::OK);
+assert(goossql::finalize(statement).status == goossql::OK);
+assert(goossql::close(connection).status == goossql::OK);
+assert(goossql::shutdown().status == goossql::OK);
+```
 
 ## Goose source package
 

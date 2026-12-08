@@ -195,6 +195,27 @@ static int hex(unsigned char c)
     if (c >= 'A' && c <= 'F') return c-'A'+10;
     return -1;
 }
+/* Exact fast path for canonical ASCII BIGINT literals; any non-canonical syntax
+ * or overflow falls back to Goose's prepared SQL CAST statement so error codes
+ * and diagnostics remain identical. */
+static int parse_canonical_bigint(const unsigned char *p, size_t n, int64_t *out)
+{
+    if (!n) return 0;
+    size_t i=0;
+    int neg=0;
+    if (p[0] == '-') { neg=1; i=1; if (i == n) return 0; }
+    uint64_t limit=neg ? (uint64_t)INT64_MAX+1u : (uint64_t)INT64_MAX;
+    uint64_t acc=0;
+    for (; i<n; i++) {
+        unsigned char c=p[i];
+        if (c < '0' || c > '9') return 0;
+        uint64_t digit=(uint64_t)(c-'0');
+        if (acc > (limit-digit)/10u) return 0;
+        acc=acc*10u+digit;
+    }
+    *out=neg ? (acc == (uint64_t)INT64_MAX+1u ? INT64_MIN : -(int64_t)acc) : (int64_t)acc;
+    return 1;
+}
 int sh_import(sh_shell *s, const char *path, const char *table, const sh_csv_options *o)
 {
     int result=0, eof=0, began=0;
@@ -337,6 +358,8 @@ int sh_import(sh_shell *s, const char *path, const char *table, const sh_csv_opt
                     if (result) break;
                     out->bytes.size=(v.size-2)/2;
                 } else { memcpy(batch+used,p,v.size); used+=v.size; out->bytes.size=v.size; }
+            } else if (out->descriptor.tag == GS_TYPE_BIGINT && parse_canonical_bigint(p,v.size,&out->integer)) {
+                out->is_null=0;
             } else {
                 gs_value input={.descriptor={.tag=GS_TYPE_TEXT,.collation=GS_COLLATION_BINARY},.bytes={p,v.size}};
                 gs_statement cast=conversion[convert_map[i]];

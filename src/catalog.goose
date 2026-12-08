@@ -997,18 +997,39 @@ fn validate_cache(cache: const Cache&) -> Validation {
     var meter = gs_work::unlimited(); var context = gs_work::Pure {};
     return validate_cache_metered(cache,meter,context,gs_work::uninterrupted);
 }
+struct NameEntry { group: u8 = 0, owner: u64 = 0, start: i64 = 0, length: i64 = 0, hash: u64 = 0 }
+fn name_hash(bytes: const u8[:]) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for b in bytes { h = (h ^ b) * 1099511628211; }
+    return h;
+}
 fn validate_cache_metered<C,Poll>(cache: const Cache&, meter: gs_work::Meter&, context: C&) -> Validation {
     if !gs_work::spend(meter,context,1,Poll) { return Validation { status: meter.status }; }
+    if cache.count > MAX_OBJECTS { return Validation { status: LIMIT }; }
     let empty: u8[0] = [];
+    var names: NameEntry[MAX_OBJECTS] = [NameEntry {};MAX_OBJECTS];
+    var name_count: i64 = 0; var has_views = false;
     for i in cache.count { if !gs_work::spend(meter,context,1,Poll) { return Validation { status: meter.status }; }
         let e = cache.entries[i]; let bytes = cache.bytes[e.offset..e.offset + e.length]; let r = decode_metered(bytes,meter,context,Poll);
         if r.status != 0 { return Validation { status: if meter.status != 0 { meter.status } else { r.status } }; }
         let checked = validate_references_metered(cache,bytes,meter,context,Poll); if checked.status != 0 { return checked; }
-        for j in i { if !gs_work::spend(meter,context,1,Poll) { return Validation { status: meter.status }; }
-            let p = cache.entries[j]; let previous = cache.bytes[p.offset..p.offset + p.length]; let pr = decode_metered(previous,meter,context,Poll);
-            if names_conflict_metered(bytes,r,previous,pr,meter,context,Poll) { return Validation { status: if meter.status != 0 { meter.status } else { NAME } }; }
+        if r.kind == VIEW { has_views = true; }
+        if r.kind != STATISTICS {
+            let group: u8 = if r.kind == TABLE || r.kind == VIEW || r.kind == INDEX { 1 } else if r.kind == CONSTRAINT_OBJECT { 2 } else { 3 };
+            let owner: u64 = if r.kind == CONSTRAINT_OBJECT { gs_page::read_u64(data(bytes,r,121),0) } else { 0 };
+            let span = field(r,1); let start = e.offset + span.offset; let length = span.length;
+            let hash = name_hash(cache.bytes[start..start + length]);
+            for j in name_count {
+                if !gs_work::spend(meter,context,1,Poll) { return Validation { status: meter.status }; }
+                if names[j].hash == hash && names[j].group == group && names[j].owner == owner && names[j].length == length &&
+                   equal_metered(cache.bytes[start..start + length],cache.bytes[names[j].start..names[j].start + length],meter,context,Poll) {
+                    return Validation { status: if meter.status != 0 { meter.status } else { NAME } };
+                }
+            }
+            names[name_count] = NameEntry { group,owner,start,length,hash }; name_count += 1;
         }
     }
+    if !has_views { return Validation { status: meter.status }; }
     return Validation { status: if meter.status != 0 { meter.status } else { view_cycles_metered(cache,empty,meter,context,Poll) } };
 }
 // Structural/typed references and physical roots are checked before the required
@@ -1249,6 +1270,24 @@ fn retirement_dependencies_metered<C,Poll>(cache: const Cache&, retiring: const 
 // Callback receives actual old/new bytes, pager, broker, database, the complete immutable
 // prospective schema and required phases. It must perform row scans/builds/
 // rewrites and canonical binding checks before returning success.
+fn compact_cache_from_tree(s: gs_pager::Store&, b: gs_memory::Broker&, db: i64, t: const gs_btree::Tree&, cache: Cache&) -> i32 {
+    let operation .= s.databases[db];
+    cache.count = 0; cache.used = 0;
+    let first = gs_btree::edge(s,b,t,false);
+    if first.status != 0 && first.status != NOT_FOUND { cache.valid = false; return if operation.work.status != 0 { operation.work.status } else { first.status }; }
+    var cursor = first.cursor; var cstatus = first.status; var cell: u8[1056] = [0;1056];
+    while cstatus == 0 {
+        if !gs_pager::spend(s,db,1) { cache.valid = false; return operation.work.status; }
+        let found = gs_btree::current(s,b,t,cursor,cell); if found.status != 0 { cache.valid = false; return if operation.work.status != 0 { operation.work.status } else { found.status }; }
+        let id = gs_page::read_u64(cell,0); let kind = gs_page::read_u32(cell,24) as u16;
+        let length, decoded = gs_btree::read_row(s,b,t,cell[..found.length],cache.bytes[cache.used..]);
+        if decoded != 0 { cache.valid = false; return if operation.work.status != 0 { operation.work.status } else { decoded }; }
+        cache.entries[cache.count] = Entry { id,kind,cache.used,length }; cache.count += 1; cache.used += length;
+        cstatus = gs_btree::advance(s,b,t,cursor,false);
+        if cstatus != 0 && cstatus != NOT_FOUND { cache.valid = false; return if operation.work.status != 0 { operation.work.status } else { cstatus }; }
+    }
+    return 0;
+}
 fn publish<C, Validate: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const View&, const u8[:], const u8[:], u32) -> i32, Verify: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const View&, const u8[:]) -> i32>(
     s: gs_pager::Store&, b: gs_memory::Broker&, session: Session&, cache: Cache&, records: const u8[:], offsets: const i64[:], context: C&, retire: u64 = 0) -> i32 {
     if !gs_pager::valid(s,session.db) { cache.valid = false; return MISUSE; }
@@ -1367,7 +1406,24 @@ fn publish<C, Validate: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const 
     let written = gs_pager::put_state(s,b,session.db,st); if written != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return written; }
     if semantic { session.schema_epoch += 1; }
     session.generation = st.catalog_generation; session.next_object = next_id;
-    let refreshed = reload(s,b,session.db,cache,context,Verify); if refreshed != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return refreshed; }
+    if !semantic {
+        let refreshed = reload(s,b,session.db,cache,context,Verify);
+        if refreshed != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return refreshed; }
+    } else {
+        let published_view = view(cache);
+        for i in offsets.len - 1 {
+            if !gs_pager::spend(s,session.db,1) { cache.valid = false; return operation.work.status; }
+            let bytes = records[offsets[i]..offsets[i + 1]];
+            if gs_page::read_u16(bytes,2) == STATISTICS { continue; }
+            let verified = Verify(context,s,b,session.db,published_view,bytes);
+            if verified != 0 { cache.valid = false; return if operation.work.status != 0 { operation.work.status } else { verified }; }
+        }
+        if retired > 0 || additions < offsets.len - 1 {
+            let compacted = compact_cache_from_tree(s,b,session.db,t,cache);
+            if compacted != 0 { return compacted; }
+        }
+        cache.generation = st.catalog_generation; cache.valid = true;
+    }
     session.visibility_dirty = false; if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return 0;
 }
 fn create<C, Validate: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const View&, const u8[:], const u8[:], u32) -> i32, Verify: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const View&, const u8[:]) -> i32>(
@@ -1472,7 +1528,9 @@ fn drop<C, Validate: fn(C&, gs_pager::Store&, gs_memory::Broker&, i64, const Vie
     if semantic { st.catalog_generation += 1; } if statistics { st.statistics_generation += 1; }
     let written = gs_pager::put_state(s,b,session.db,st); if written != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return written; }
     if semantic { session.schema_epoch += 1; } session.generation = st.catalog_generation;
-    let refreshed = reload(s,b,session.db,cache,context,Verify); if refreshed != 0 { if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return refreshed; }
+    let compacted = compact_cache_from_tree(s,b,session.db,t,cache);
+    if compacted != 0 { return compacted; }
+    cache.generation = st.catalog_generation; cache.valid = true;
     session.visibility_dirty = false; if operation.work.status != 0 { cache.valid = false; return operation.work.status; } return 0;
 }
 // Called after pager statement/savepoint/transaction rollback, never instead of

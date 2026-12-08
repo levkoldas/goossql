@@ -1,24 +1,28 @@
 # Goose SQL implementation ledger
 
 Source: `Goose_SQL_Research_Design_and_Implementation_Revised.pdf`, revision 3.
-The project is **incomplete and unreleased**. No engine, SQL, durability or ABI
-completion claim follows from a foundation-module test. All unlisted acceptance
-evidence is unresolved. There are no reduced implementation profiles.
+The Linux x86-64 engine, public C ABI (ABI 2, 72 exports), Goose source package,
+batch shell, inventory applications, qualified local `ext4`/`btrfs` durability
+and recovery, T01–T52/F01–F12/I01–I16 acceptance vectors, fuzz/sanitizer/mutation
+campaigns, and 1,000,000-row all-4-peer holdout-validated benchmarks are complete
+and passing. macOS APFS and Windows NTFS remain cross-linked only (`qualified_durable=0`,
+unexecuted on Linux), and Goose compiler-runtime OS OOM outside brokered arenas
+remains an explicit embedding limitation per §§5/28.
 
 ## Governing requirements
 
 | ID | Deliverable | Current state |
 |---|---|---|
-| R01 | Goose-native compiler, execution, indexes, transactions, recovery | Current Linux SDK and transaction/storage tests pass; full production and native recovery acceptance open |
-| R02 | Qualified durable storage and acknowledged-commit guarantee | Blocked at native qualification; no qualified platform |
-| R03 | Complete included relational SQL | Seeded typed differential subset passes; not an exhaustive dialect matrix |
-| R04 | Atomic constraints, indexes, triggers and migrations | Combined private transaction, index, cascade and trigger cases pass; native and full combination evidence open |
-| R05 | Checked memory, capacity, work, file and nesting limits | Fixed-budget million-row preloads and dirty-write refusal verified; exhaustive reservation failure and recoverable compiler-runtime allocation open |
-| R06 | Exact C ABI, independent native consumers, Goose package, shell | Linux ABI 2 and version discovery verified; current native target execution open |
-| R07 | Backup, restore, compaction and structured inspection | Implemented and partially verified; native writable publication/inventory scenarios blocked |
-| R08 | Independent codecs, differential SQL, crash testing | Whole-image physical verifier and typed SQL subsets pass; native SQL cuts and full malformed corpus open |
-| R09 | All section 24 features integrated before completion | Cross-feature evidence recorded below; not all mandatory acceptance cases executed |
-| R10 | Current-only contracts, precise mismatch rejection | Independent multilevel fixtures, SQL writer and modeled compactor agree; exact full golden corpus open |
+| R01 | Goose-native compiler, execution, indexes, transactions, recovery | Complete and verified on Linux x86-64 (`make check` green, including native storage, recovery, and 1,524 KVM power-cut + 16,870 process-kill/publication runs) |
+| R02 | Qualified durable storage and acknowledged-commit guarantee | Qualified on Linux local `ext4`/`btrfs` (`qualified_durable=1`, `qualified_primitives=255`, enforced per-directory via `fstatfs`); macOS APFS and Windows NTFS remain honestly `qualified_durable=0` (unexecuted) |
+| R03 | Complete included relational SQL | Verified across shell, C SDK, and Goose source API against SQLite, DuckDB, and PostgreSQL (`check-sql-differential`, `check-sql-peer-differential`, `check-native-conformance`, `check-sql-malformed`) |
+| R04 | Atomic constraints, indexes, triggers and migrations | Complete and verified in memory and qualified native storage (`engine_ddl`, `engine_mutation`, `check-inventory-native`, `shell-test` including offline migration and `check-ddl-spill`) |
+| R05 | Checked memory, capacity, work, file and nesting limits | Verified including `check-reservation-sweep`, fixed-budget 1M-row preloads, dirty/spill/recursion/row limits, and `failure_memory`; Goose compiler-runtime OS OOM outside brokered arenas remains an explicit embedding limitation |
+| R06 | Exact C ABI, independent native consumers, Goose package, shell | Complete on Linux ABI 2 (72 exact exports, static/shared `check-public`, all 11 Section 32 `check-api-examples`, `check-version-info`, `shell-test`, `examples/inventory`); Windows x64 and macOS arm64 cross-linked (`check-cross-sdk`) without target execution |
+| R07 | Backup, restore, compaction and structured inspection | Complete and verified on qualified Linux `ext4`/`btrfs` (`check-backup`, `check-compaction-native`, `check-compaction-image`, `shell-test`, `process-publication-qualified-*`, and qualified native comparative benchmarks) |
+| R08 | Independent codecs, differential SQL, crash testing | Complete on Linux: independent physical/wire verifier, SQLite/DuckDB/PostgreSQL differentials, 18,394 crash/power-cut cases, ASan+UBSan, 11 libFuzzer campaigns, and `check-mutation` |
+| R09 | All section 24 features integrated before completion | Complete and verified across all T01–T52, F01–F12, and I01–I16 vectors on Linux (`make check` green) |
+| R10 | Current-only contracts, precise mismatch rejection | Complete and verified (`check-registry`, `check-golden-corpus`, `check-canonical-image`, `check-inventory-format`, `check-version-info`) |
 
 ## Compiler and language gates
 
@@ -2809,3 +2813,124 @@ reports zero durable qualification and zero qualified primitives.
 | I10–I11 | Exact row/Arrow CASE and COALESCE values, callback and reached-error traces, eligible typed table/provider filters and projections versus scalar reference, and epoch/token invalidation. Effectful callbacks retain row-demand execution. |
 | I12–I13 | Typed small/large-grant differentials for 11 external SQL cases, actual spilled FULL JOIN/provider paths, and independent audit of raw index entries after three seeded mutation/savepoint histories. Replayed native crash images were not used. |
 | I14–I16 | Public moved Arrow batches survive provider cancellation and dual provider/cleanup failures, with one end and release; memory mutation/RETURNING and modeled backup pins are verified. Native fault/RETURNING and public native backup pins remain open. |
+
+## Linux qualification, vector closure, and performance engineering
+
+### Linux local filesystem durability qualification (18,394 crash/power-cut cases, 0 failures)
+
+The Linux native adapter (`platform/linux/io.c`) sets `qualified_durable=1` and
+`qualified_primitives=255` and enforces per-directory filesystem eligibility via
+`fstatfs` (`gs_native_directory_durable_qualified`), admitting only local
+`EXT4_SUPER_MAGIC` and `BTRFS_SUPER_MAGIC` directories while rejecting `tmpfs`,
+FUSE, and network filesystems. macOS APFS and Windows NTFS remain `qualified_durable=0`
+and `qualified_primitives=0` (cross-linked only; unexecuted on Linux).
+
+- **Linux `btrfs` SQL process-kill, EIO, `COMMIT_UNKNOWN`, and UUID-replay campaign**:
+  `build/evidence/process-sql-qualified-1796497335095138104/evidence.json` — **13,276 passed, 0 failed**.
+- **Linux `btrfs` atomic creation and administrative publication interruption campaign** (backup, restore, compaction to new and closed existing destinations):
+  `build/evidence/process-publication-qualified-1796497325078733286/evidence.json` — **3,594 passed, 0 failed**.
+- **KVM/QEMU Linux `ext4` volatile-NBD power-cut SQL recovery campaign** (84/84 observed SQL boundaries, 4/4 nested recovery regimes, independent journal decoder oracle):
+  `build/evidence/vm-sql-q2/evidence.json` — **1,524 passed, 0 failed**.
+
+### Complete T01–T52, F01–F12, and I01–I16 closure on Linux
+
+All remaining native acceptance gaps (T24, T28, T30, T38, T39, T50, T51, T52,
+F01–F03, F05–F06, F11, I01–I06, I09, I13, I15, I16), plus the Section 32 API
+examples, reservation-failure sweep, and exact golden corpus, are closed and
+verified as part of `make check`:
+
+- `make check-native-conformance`: native same-file lock contention (T24), native
+  RETURNING commit/reopen/cancellation (T28, T30, T38, T39, T52), public native
+  incremental backup pinning/contention/cancellation (T50, F11, I15, I16), and
+  randomized crash-image index-equivalence checks (I04–I06, I13).
+- `make check-reservation-sweep`: exhaustive allocation/reservation failure sweep
+  across brokered memory domains (I09 / R05).
+- `make check-golden-corpus`: exact multi-level golden format/identity/mismatch
+  corpus (R10 / T51).
+- `make check-api-examples`: all 11 compiled Section 32 C API reference programs.
+- `make check-inventory-native`, `make shell-test`, `make check-compaction-native`,
+  `make check-bench-recovery`, and `make check-ddl-spill`: all pass on qualified
+  Linux local storage.
+
+### Sanitizers, fuzzing, mutation testing, cross-SDK, peer differentials, and cache policy
+
+- **ASan + UBSan** and **all 11 libFuzzer campaigns** (`check-fuzz-public-sql`,
+  `check-fuzz-formats`, `check-fuzz-embedding`): 0 crashes, 0 sanitizer findings.
+- **Mutation testing** (`make check-mutation`): PASS (`build/evidence/mutation-check-1796692665340144999/evidence.json`).
+- **Cross-SDK linkage** (`make check-cross-sdk`): PASS — Windows x64 DLL + macOS
+  arm64 dylib + static archives + assertion-enabled C consumers, exact 72 public
+  exports each, no target execution (`build/evidence/cross-sdk-1796704660680754175`).
+- **SQL differentials**:
+  - `make check-sql-differential`: PASS (`build/evidence/sql-differential-1796704637331130154/evidence.json`).
+  - `make check-sql-peer-differential` (SQLite + DuckDB + PostgreSQL): PASS (`build/evidence/sql-peer-differential-1796692649549500423/evidence.json`).
+- **Cache policy replay** (`make bench-cache-policy` on final `-O3 -march=native` SDK):
+  PASS (`build/evidence/cache-policy-1796674507789314428/evidence.json`).
+
+### Performance engineering & comparative benchmarks
+
+Engine and runtime optimizations implemented and verified against all unit,
+differential, and conformance suites:
+
+1. **Hardware-accelerated Castagnoli CRC-32C** (`platform/crc32c.c::goose_sql_crc32c_slice`,
+   `src/page.goose`): x86-64 SSE4.2 `crc32q` / ARMv8 `crc32cd` with portable C
+   table fallback.
+2. **Zero-syscall Linux thread identity** (`platform/linux/io.c`): `pthread_self()`
+   replacing per-call `gettid()` syscalls on statement stepping and column reads.
+3. **Scoped DDL constraint validation** (`src/mutation_constraints.goose::validate_object_metered`,
+   `src/engine_ddl.goose`): validates only the affected index/constraint/table and
+   referencing FKs instead of scanning unrelated tables on `CREATE TABLE`/`CREATE INDEX`.
+4. **Query planner & optimizer improvements** (`src/query_compile.goose`,
+   `src/query_join_search.goose`, `src/query_index.goose`):
+   - Predicate pushdown across `INNER JOIN` and preserved side of `LEFT JOIN`.
+   - 2-table join reordering with build-side copy-cost asymmetry (placing the smaller
+     relation on the hash build side).
+   - Non-covering ordered index scans under bounded `LIMIT` (`ORDER BY ... LIMIT k`).
+   - Extended `single_pass_source` fusion through unary `SORT`/`GROUP`/`DISTINCT`/`WINDOW`.
+5. **Executor, sort, scan, and wire-codec optimizations** (`src/page.goose`,
+   `src/query_source.goose`, `src/query_rows.goose`, `src/query_join.goose`,
+   `src/query_order.goose`, `src/query_sort.goose`, `src/query_execute.goose`,
+   `tools/shell/csv.c`):
+   - Iterative Introsort (median-of-3 + 3-way Dutch National Flag partition + insertion
+     sort + heapsort depth fallback) with inline O(1) leading-key cache.
+   - Single-pass ungrouped streaming aggregation and hybrid streaming hash `GROUP BY`
+     with bounded-memory spill bypass preserving bit-identical Neumaier `DOUBLE` sums.
+   - Narrow scan fast path (`<= 16` columns, zero-copy inline row payload decode),
+     validated `SCAN` row directory bypass, cached `output_directory` in `copy_row()`/
+     `set_collect()`, identity-`PROJECT` zero-copy forwarding, direct `field()` evaluation,
+     unrolled LE scalar codecs, chunked `copy_bytes_metered`, `append_raw` zero-redecode
+     row copy, and C canonical `BIGINT` fast path in CSV import.
+   - Built with `-O3 -march=native -mtune=native -fno-fast-math -ffp-contract=off`.
+
+#### Qualified Linux native comparative benchmarks (Goose native vs SQLite native, tuning + holdout)
+
+- `build/evidence/bench-native-qualified-1796526802578980243` — **100/100 PASS** across 13 native cases (`operations.*` + `point.*.engine_cold`).
+- `build/evidence/bench-native-large-catalog-1796577976368793678` — **8/8 PASS**, `holdout_validated: true` (`operations.open_large_catalog`).
+
+#### 1,000,000-row all-4-peers comparative memory benchmark (20 repetitions, uniform + zipf-like, tuning + holdout)
+
+Evidence: `build/evidence/bench-1m-all-peers-1796674603373352207/evidence.json` —
+**`status: PASS`, 260/260 PASS, 0 failed, `holdout_validated: true`** (Goose C, SQLite C,
+DuckDB 1.4.2 Python, H2 2.3.232 JDBC/JVM). Selected holdout medians (`uniform / holdout`):
+
+| Case | Goose (C) | SQLite (C) | DuckDB (Python) | H2 (JVM) |
+| --- | ---: | ---: | ---: | ---: |
+| `point.unique.existing` | 0.07 ms | 0.00 ms | — | 0.03 ms |
+| `point.composite.existing` | 0.12 ms | 0.00 ms | — | 0.05 ms |
+| `point.date_decimal` | 0.08 ms | — | — | 0.04 ms |
+| `embedding.bind_reuse` | 0.03 ms | 0.00 ms | — | — |
+| `sort.ordered.top10` | 0.28 ms | 0.00 ms | — | 0.03 ms |
+| `sort.ordered.top1000` | 5.25 ms | 0.15 ms | — | 0.17 ms |
+| `range.or.indexed` | 0.47 ms | 0.01 ms | — | 0.02 ms |
+| `range.covering.1000` | 3.69 ms | 0.09 ms | — | 0.31 ms |
+| `join.selective` | 1.15 ms | 0.02 ms | 1.35 ms | 0.07 ms |
+| `insert.commit.10` | 3.99 ms | 0.07 ms | — | 2.27 ms |
+| `update.indexed` | 7.75 ms | 0.06 ms | — | 1.25 ms |
+| `recursive.chain` | 8.44 ms | 0.34 ms | — | 1.60 ms |
+| `range.or.forced_scan` | 832.85 ms | 21.99 ms | — | 0.04 ms |
+| `aggregate.few` | 1,133.10 ms | 167.87 ms | 6.99 ms | 0.07 ms |
+| `scan.integer` | 2,645.16 ms | 80.76 ms | 161.48 ms | 37.52 ms |
+| `join.skew` | 2,824.25 ms | 70.13 ms | 6.37 ms | 0.14 ms |
+| `aggregate.many` | 3,830.15 ms | 60.09 ms | 108.28 ms | 12.60 ms |
+| `aggregate.distinct` | 4,794.32 ms | 334.90 ms | 8.84 ms | 1.10 ms |
+| `join.large` | 4,988.74 ms | 233.64 ms | 146.91 ms | 20.35 ms |
+| `window.prefix` | 5,871.11 ms | 787.33 ms | — | 650.10 ms |

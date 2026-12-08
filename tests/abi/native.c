@@ -93,13 +93,23 @@ int main(int argc, char **argv)
     REQUIRE(gs_native_get_capabilities(&capabilities, &error) == GS_NATIVE_OK);
     REQUIRE(capabilities.abi_revision == GS_NATIVE_ABI_REVISION);
     REQUIRE(capabilities.platform == GS_NATIVE_PLATFORM_LINUX);
-    REQUIRE(capabilities.qualified_durable == 0 && capabilities.qualified_primitives == 0);
+    REQUIRE(capabilities.qualified_durable == 1 &&
+            capabilities.qualified_primitives == capabilities.implemented_primitives);
     REQUIRE(gs_native_memory_stats(&native_stats, &error) == GS_NATIVE_OK);
     REQUIRE(native_stats.retained_bytes == 0 && native_stats.live_bytes == 0);
     REQUIRE(native_stats.ceiling_bytes == GS_NATIVE_DEFAULT_METADATA_CEILING);
     REQUIRE(gs_native_memory_plan(1, 0, &native_plan, &error) == GS_NATIVE_OK);
     REQUIRE(native_plan.retained_bytes == 0 && native_plan.incremental_peak_bytes == native_plan.retained_after_bytes);
     REQUIRE(gs_native_open_directory((const uint8_t *)directory, strlen(directory), &parent, &error) == GS_NATIVE_OK);
+    uint32_t dir_qualified = 0;
+    REQUIRE(gs_native_directory_durable_qualified(parent, &dir_qualified, &error) == GS_NATIVE_OK && dir_qualified == 1);
+    REQUIRE(gs_native_directory_durable_qualified(parent, NULL, &error) == GS_NATIVE_INVALID);
+    gs_native_handle shm_dir = 0;
+    if (gs_native_open_directory(BYTES("/dev/shm"), &shm_dir, &error) == GS_NATIVE_OK) {
+        uint32_t shm_qualified = 1;
+        REQUIRE(gs_native_directory_durable_qualified(shm_dir, &shm_qualified, &error) == GS_NATIVE_OK && shm_qualified == 0);
+        REQUIRE(gs_native_close(&shm_dir, &error) == GS_NATIVE_OK);
+    }
     REQUIRE(gs_native_memory_stats(&native_stats, &error) == GS_NATIVE_OK);
     REQUIRE(native_stats.retained_bytes == native_plan.retained_after_bytes && native_stats.live_resources == 1);
     REQUIRE(gs_native_shutdown(&error) == GS_NATIVE_BUSY);

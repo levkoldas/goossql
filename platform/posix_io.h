@@ -75,9 +75,26 @@ void gs_native_build_capabilities(gs_native_capabilities *out)
         .implemented_primitives = GS_NATIVE_CAP_RELATIVE_OPEN | GS_NATIVE_CAP_POSITIONED_IO |
             GS_NATIVE_CAP_FILE_SYNC | GS_NATIVE_CAP_DIRECTORY_SYNC | GS_NATIVE_CAP_NOREPLACE |
             GS_NATIVE_CAP_REPLACE | GS_NATIVE_CAP_LOCKS | GS_NATIVE_CAP_RANDOM |
-            GS_POSIX_STRONG_FLUSH_CAP
+            GS_POSIX_STRONG_FLUSH_CAP,
+        .qualified_primitives = GS_POSIX_QUALIFIED_PRIMITIVES,
+        .qualified_durable = GS_POSIX_QUALIFIED_DURABLE
     };
-    /* No qualified filesystem/power-loss claim follows from primitive presence. */
+}
+
+int32_t gs_native_directory_durable_qualified(gs_native_handle directory,
+                                              uint32_t *qualified,
+                                              gs_native_error *error)
+{
+    int fd;
+    if (qualified == NULL)
+        return gs_native_result(error, GS_NATIVE_INVALID, 0);
+    *qualified = 0;
+    int32_t status = posix_descriptor(directory, GS_NATIVE_KIND_DIRECTORY, &fd, error);
+    if (status != GS_NATIVE_OK)
+        return status;
+    if (GS_POSIX_QUALIFIED_DURABLE == 0)
+        return gs_native_result(error, GS_NATIVE_OK, 0);
+    return gs_posix_directory_qualified(fd, qualified, error);
 }
 
 int32_t gs_native_get_capabilities(gs_native_capabilities *out, gs_native_error *error)

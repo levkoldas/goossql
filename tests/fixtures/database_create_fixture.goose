@@ -14,6 +14,9 @@ struct Adapter {
 fn qualified(a: Adapter&, error: gs_native::Error&) -> bool, i32 {
     let supported, status = a.base.qualified(error); return supported && a.supported, status;
 }
+fn directory_qualified(a: Adapter&, directory: u64, error: gs_native::Error&) -> bool, i32 {
+    let supported, status = a.base.directory_qualified(directory,error); return supported && a.supported, status;
+}
 fn poll(a: Adapter&) -> i32 { return a.base.poll(); }
 fn read(a: Adapter&, file: u64, output: u8[:], offset: u64) -> gs_native::TransferResult { return a.base.read(file,output,offset); }
 fn write(a: Adapter&, file: u64, input: const u8[:], offset: u64) -> gs_native::TransferResult { return a.base.write(file,input,offset); }

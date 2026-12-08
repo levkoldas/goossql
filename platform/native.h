@@ -152,6 +152,13 @@ int32_t gs_native_set_metadata_ceiling(uint64_t bytes, gs_native_error *error);
  * Caller owns namespace/identity locking and hard-link rejection policy. */
 int32_t gs_native_open_directory(const uint8_t *path, uint64_t length,
                                  gs_native_handle *out, gs_native_error *error);
+/* Per-directory durability qualification check. Sets *qualified=1 only when
+ * both the platform adapter and the directory's backing filesystem have been
+ * qualified for durable writes and publication (e.g. local ext4/btrfs on
+ * Linux); network, FUSE, tmpfs, and unqualified targets return *qualified=0. */
+int32_t gs_native_directory_durable_qualified(gs_native_handle directory,
+                                              uint32_t *qualified,
+                                              gs_native_error *error);
 int32_t gs_native_open_existing(gs_native_handle directory, const uint8_t *name,
                                 uint64_t length, uint32_t access,
                                 gs_native_handle *out, gs_native_error *error);

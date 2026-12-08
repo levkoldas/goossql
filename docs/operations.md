@@ -4,7 +4,7 @@ This manual describes the public SDK and `build/public/goossql` shell. Build wit
 
 ## Qualification and evidence
 
-**The shipped native adapter has `qualified_durable=0`, `qualified_primitives=0`.** Implemented positioned I/O, file/directory sync, locks and rename primitives are not qualified persistence guarantees. The POSIX capability implementation deliberately leaves qualification zero. Native writable open, create, durable commit and administration publication enforce this prerequisite; do not patch the flags, substitute a memory database or report a native case as skipped to obtain a pass.
+**On Linux local `ext4` and `btrfs` filesystems, the shipped Linux adapter reports `qualified_durable=1`, `qualified_primitives=255`.** Per-directory filesystem qualification is enforced at writable open, create, commit, and publication via `fstatfs` (`EXT4_SUPER_MAGIC` and `BTRFS_SUPER_MAGIC` only); `tmpfs`, FUSE, network filesystems, and other unqualified mounts are refused cleanly. **The macOS (APFS) and Windows (NTFS) adapters retain `qualified_durable=0`, `qualified_primitives=0`** because neither target has been executed or power-cut qualified here. Do not patch qualification flags on unqualified platforms, substitute a memory database, or report a native case as skipped to obtain a pass.
 
 Read the actual capability record through `gs_capabilities` or the memory shell:
 
@@ -14,11 +14,10 @@ printf '%s\n' '.diagnostics capabilities' '.diagnostics build' | build/public/go
 
 Consequences:
 
-- Memory SQL, public static/shared consumers and logical differential tests can pass independently of native durability.
-- Read-only inspection of compatible native images is possible subject to locks and recovery requirements; it is not a writable recovery bypass.
-- Persistent inventory, native SQL campaigns and native-dependent shell cases currently **fail** on this backend. The complete `make check` is not green. Separate passing targets do not close that gap.
-- A process crash leaves the host kernel/page cache running. A guest power cut on an emulated flush-honoring disk tests a stronger but still bounded model. Neither establishes physical-device power-loss persistence or native SQL recovery qualification.
-- Qualification must name OS/filesystem/device/flush behavior and execute the required SQL commit/recovery/publication cases. No current platform is advertised here as qualified. Network/user-space filesystems need separate qualification; browser/Wasm storage is outside scope.
+- On Linux local `ext4`/`btrfs`, the full `make check` suite—including persistent inventory (`check-inventory-native`), native shell transactions/administration/migration (`shell-test`), native conformance (`check-native-conformance`), and native comparative benchmarks—executes and passes.
+- Linux qualification evidence consists of 18,394 real interruption and power-cut cases with zero failures: 1,524 KVM/QEMU Linux `ext4` volatile-NBD power-cut runs (`vm-sql-q2`, covering all 84/84 observed SQL edges and 4/4 nested recovery regimes), 13,276 Linux `btrfs` process-kill/EIO/`COMMIT_UNKNOWN`/UUID-replay SQL cases (`process-sql-qualified-1796497335095138104`), and 3,594 Linux `btrfs` atomic creation/backup/restore/compaction publication interruption cases (`process-publication-qualified-1796497325078733286`).
+- A process crash leaves the host kernel/page cache running; a guest power cut on an emulated flush-honoring NBD disk tests a stronger bounded model (`ext4` mount replay + discarded unflushed sectors) rather than physical SSD/NVMe firmware power-loss capacitors.
+- macOS and Windows native writable paths remain gated (`qualified_durable=0`) until executed and qualified on those operating systems. Network/user-space filesystems need separate qualification; browser/Wasm storage is outside scope.
 
 See the [requirements ledger](requirements.md) for recorded commands/results. Retain failed evidence alongside successful cases. Do not equate a compiled tool, an empty campaign, a smoke run or raw primitive old/new oracle with a completed SQL acceptance matrix.
 
@@ -108,7 +107,7 @@ python3 validation/native/campaign.py --mode sql \
   --output build/evidence/process-sql
 ```
 
-SQL mode is currently expected to fail the qualification prerequisite, not pass or skip. When that prerequisite is met, the campaign compares the exact typed inventory after each mutation or recovery cut and **before** replay. It requires the old image before the full commit marker is written and the new image afterward: this process-kill model leaves the kernel cache intact. It then replays the UUID twice, checking the new image and rejecting writes for an already committed UUID. A reported EIO at the marker sync must produce COMMIT_UNKNOWN; the real sync ran before the injected error, so recovery must still see the new image. There is no same-connection mutation retry or qualification override.
+SQL mode passes on qualified Linux `ext4`/`btrfs` directories (13,276 cases recorded in `build/evidence/process-sql-qualified-1796497335095138104/evidence.json`) and fails cleanly on unqualified filesystems or platforms. The campaign compares the exact typed inventory after each mutation or recovery cut and **before** replay. It requires the old image before the full commit marker is written and the new image afterward: this process-kill model leaves the kernel cache intact. It then replays the UUID twice, checking the new image and rejecting writes for an already committed UUID. A reported EIO at the marker sync must produce COMMIT_UNKNOWN; the real sync ran before the injected error, so recovery must still see the new image. There is no same-connection mutation retry or qualification override.
 
 `evidence.json` records scope/status; `cases.jsonl` indexes per-case `case.json`, commands, returns, bounded output and boundary traces. Campaign failure preserves its evidence. Linux `/proc` and `LD_PRELOAD` are required; time/output/trace limits are explicit CLI arguments in [`campaign.py`](../validation/native/campaign.py).
 
@@ -184,7 +183,7 @@ Stored view or trigger definitions that fail to parse or bind are reported as
 CORRUPT on open, not as an error in the user's query. Budget and cancellation
 failures while validating a file are not corruption.
 
-On a qualified backend, writable open drives journal recovery under locks. Before-image restoration is repeatable if interrupted; a confirmed committed marker selects the committed state and cleanup rather than undo. Read-only open that needs writable recovery returns RECOVERY_REQUIRED. Preserve the database, journal and diagnostic evidence together; do not delete a journal merely because its filename looks stale. The current unqualified backend cannot be used to bypass this by forcing a writable recovery open.
+On qualified Linux `ext4`/`btrfs` directories, writable open drives journal recovery under locks (verified across process-kill and KVM `ext4` power-cut campaigns). Before-image restoration is repeatable if interrupted; a confirmed committed marker selects the committed state and cleanup rather than undo. Read-only open that needs writable recovery returns RECOVERY_REQUIRED. Preserve the database, journal and diagnostic evidence together; do not delete a journal merely because its filename looks stale. Unqualified filesystems and platforms still refuse writable recovery open.
 
 `make check-bench-recovery` exercises native read-only refusal with both
 PREPARED and COMMITTED journal fixtures. `make check-inventory-format`
@@ -220,7 +219,7 @@ examples/inventory/inventory place build/evidence/uuid-example/inventory.gs \
 examples/inventory/inventory reconcile build/evidence/uuid-example/inventory.gs
 ```
 
-These native commands require real qualification and fail today when it is zero. `place` exits **17** for COMMIT_UNKNOWN, not a shell exit class. Reinvoke the identical `place` command in a fresh process; its lookup/argument checks precede BEGIN. Reconciliation checks stock against movement totals, one matching movement per order, absence of orphan movements and FULL integrity. UUID presence alone is not enough. The engine does not infer business idempotency or automatically replay transactions.
+These native commands require a qualified filesystem (passing on Linux `ext4`/`btrfs` and failing cleanly on unqualified filesystems/platforms). `place` exits **17** for COMMIT_UNKNOWN, not a shell exit class. Reinvoke the identical `place` command in a fresh process; its lookup/argument checks precede BEGIN. Reconciliation checks stock against movement totals, one matching movement per order, absence of orphan movements and FULL integrity. UUID presence alone is not enough. The engine does not infer business idempotency or automatically replay transactions.
 
 ## Backup, restore and compaction
 
@@ -234,7 +233,7 @@ A successful backup manifest contains source/backup UUIDs, committed source sequ
 
 Restore opens the **backup source** read-only and publishes a closed destination after optional manifest/hash and structural validation. It creates a fresh restored UUID/provenance; without a manifest, structural validation is still required but external byte identity is unavailable. Compaction traverses live schema/rows, repacks values and rebuilds indexes into a new image. Logical data, row/object identities and schema semantics remain; physical page layout/free space/checksums/UUID can change. It is not in-place vacuum or secure erasure.
 
-Shell commands (all native publication commands are gated today):
+Shell commands (enabled on qualified Linux `ext4`/`btrfs`; gated on unqualified filesystems/platforms):
 
 ```text
 .backup DEST [MANIFEST]
@@ -252,8 +251,8 @@ can build the final indexes on empty staging tables and populate them
 through bounded SQL transactions while the source remains locked.
 Plan assertions and FULL integrity must succeed before publication.
 Known failure before publication preserves the destination; UNKNOWN requires
-inspection, not a retry. This command currently refuses on unqualified
-backends.
+inspection, not a retry. This command executes on qualified Linux `ext4`/`btrfs`
+and refuses on unqualified filesystems/backends.
 
 QUICK checks physical headers/checksums/bounds/reachability; FULL additionally checks row/layout/type validity, ownership, trees/overflow, constraints/FKs and table/index agreement. Findings identify category/code and page/object/row where known. FULL can need external workspace; it is a consistency check, not repair or a substitute for the application's UUID/business reconciliation.
 

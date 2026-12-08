@@ -160,8 +160,21 @@ def duckdb_run(args):
         try:
             for table in manifest["load_order"]:
                 columns = manifest["tables"][table]["columns"]
-                for batch in batches(args.dataset, table, columns, native_types=True):
-                    connection.executemany(f"INSERT INTO {table} VALUES({','.join('?' for _ in columns)})", batch)
+                csv_path = str((args.dataset / f"{table}.csv").resolve()).replace("'", "''")
+                col_spec = ", ".join(
+                    f"'{col}': '{'VARCHAR' if kind == 'BLOB' else kind}'"
+                    for col, kind in columns
+                )
+                select_list = ", ".join(
+                    f"CASE WHEN \"{col}\" IS NULL THEN NULL ELSE from_hex(substr(\"{col}\", 3)) END"
+                    if kind == "BLOB" else f"\"{col}\""
+                    for col, kind in columns
+                )
+                connection.execute(
+                    f"INSERT INTO {table} SELECT {select_list} FROM read_csv("
+                    f"'{csv_path}', header=true, delim=',', quote='\"', escape='\"', "
+                    f"nullstr='\\N', columns={{{col_spec}}})"
+                )
             connection.execute("COMMIT")
         except BaseException:
             connection.execute("ROLLBACK")

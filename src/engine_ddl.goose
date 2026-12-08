@@ -289,7 +289,8 @@ fn validate(context: Context&, pager: gs_pager::Store&, broker: gs_memory::Broke
         context.verify.config.value_bytes,context,operation.work,poller,gs_pager::poll_loader);
     if result.status == 0 {
         var values: gs_value::Value[32] = [gs_value::Value {};32]; var terms: gs_key::Term[32] = [gs_key::Term { value: gs_value::Value {} };32]; var decoded: u8[32768] = [0;32768];
-        let constraints = gs_mutation_constraints::validate_metered(schema,db,gs_mutation_constraints::ALL,pager,broker,values,terms,decoded,operation.work,poller,gs_pager::poll_loader);
+        let target_id: u64 = if record.kind == gs_catalog::TABLE { 0 } else { record.id };
+        let constraints = gs_mutation_constraints::validate_object_metered(schema,db,gs_mutation_constraints::ALL,object,target_id,pager,broker,values,terms,decoded,operation.work,poller,gs_pager::poll_loader);
         result.status = constraints.status; result.subcode = constraints.subcode; result.object = constraints.object; result.constraint = constraints.constraint; result.row = constraints.row;
     }
     if result.status != 0 { context.diagnostic = result; } return result.status;
@@ -584,7 +585,7 @@ fn execute_blueprint(handle: gs_connection_pool::Handle, blueprint: gs_ddl_store
                 result.rows = scanned.rows; result.entries = scanned.entries;
                 meter = operation.work; io = operation.budget; polling = operation.polling;
             }
-            if result.status == 0 {
+            if result.status == 0 && input.action == gs_schema_ddl::REPLACE {
                 let old_schema = gs_catalog::view(c.cache);
                 let checked_stage = stage_metered(old_schema,records[..materialized.bytes],offsets[..materialized.records + 1],staged,materialized.drop,meter,polling,gs_polling::poll);
                 if checked_stage.status != 0 { result = checked_stage; }

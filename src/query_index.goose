@@ -77,7 +77,7 @@ fn interval<C,Poll>(terms: const u8[:], source: gs_relational::Source, arguments
     if cursor.status != 0 || source.bound_count < 0 || source.bound_count > 32 || arguments.len != source.bound_count {
         return Interval { status: gs_catalog::MISUSE };
     }
-    if source.bound_count == 0 { return Interval { status: if source.covering { 0 } else { gs_catalog::MISUSE } }; }
+    if source.bound_count == 0 { return Interval {}; }
     var prefix: u8[1024] = [0;1024]; var prefix_bytes: i64 = 0; var bound: i64 = 0;
     for term in cursor.count {
         if !gs_work::spend(meter,context,1,Poll) { return Interval { status: meter.status }; }

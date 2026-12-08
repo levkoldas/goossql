@@ -598,7 +598,8 @@ static void configure_goose(driver *d)
     /* Broker domains share its 1 GiB connection ceiling, not a summed grant. */
     d->options.limits.total_bytes=1024*MIB;
     d->options.memory_bytes=private_bytes; d->options.dirty_bytes=256*MIB;
-    d->options.clean_frames=16384; d->options.pin_capacity=1024;
+    /* 15360 4 KiB frames plus cache control/pin/directory metadata fit within clean_bytes (64 MiB). */
+    d->options.clean_frames=15360; d->options.pin_capacity=1024;
     d->options.catalog_bytes=128*MIB; d->options.temporary_bytes=2048*MIB; d->options.temporary_descriptors=128;
     d->options.execution=(gs_execution_options)SH_HEADER(gs_execution_options);
 }
@@ -754,6 +755,7 @@ static int administration(driver *d, kind operation, const char *path, gs_connec
     options.execution=d->options.execution; options.integrity=GS_INTEGRITY_FULL;
     gs_backup_job cleanup={0};
     state->progress=(gs_backup_progress_info)SH_HEADER(gs_backup_progress_info);
+    state->progress.manifest=(gs_backup_manifest)SH_HEADER(gs_backup_manifest);
     state->integrity=(gs_integrity_result)SH_HEADER(gs_integrity_result);
     if (operation == INTEGRITY)
         rc=gs_integrity_check(d->shell.connection,&options,&state->integrity,&cleanup);
@@ -836,6 +838,10 @@ static int operation_setup(driver *d, kind operation, operation_state *s)
             gs_open_options open=d->options; open.flags=GS_OPEN_READ_ONLY;
             int32_t rc=gs_open((const uint8_t *)s->source,strlen(s->source),&open,&s->goose_source);
             if (rc != GS_OK) result=goose_connection_error(d,s->goose_source,rc,"restore source open");
+            if (!result) {
+                rc=gs_set_temporary_directory(s->goose_source,(const uint8_t *)d->dataset,strlen(d->dataset));
+                if (rc != GS_OK) result=goose_connection_error(d,s->goose_source,rc,"restore source temporary directory");
+            }
         }
     } else {
         result=sqlite_backup_file(d,s->source,d->sqlite);

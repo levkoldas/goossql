@@ -50,6 +50,9 @@ fn main() {
     row[20] = 7;
     assert(gs_value::validate_directory(row).status == 1013);
     row[20] = 8;
+    var trailing: u8[34] = [0;34];
+    for i in 33 { trailing[i] = row[i]; }
+    assert(gs_value::validate_directory(trailing).status == 1013);
     let malformed: u8[2] = [0xc0,0x80];
     assert(gs_value::decode_scalar(text_type,false,malformed).status == 1013);
     let float_type = gs_value::Type { tag: gs_value::DOUBLE };

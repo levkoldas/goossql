@@ -30,11 +30,18 @@ fn main() {
         var source = gs_backup::Source { connection_id: 1, directory: directory, file: source_file.handle, name: input_name[..input_length],
             uuid: [61;16], sequence: state.sequence, bytes: state.page_count * 4096, contract: gs_format::production_contract(), locks_held: true,
             work: gs_work::Meter { remaining: 1000000000 } };
-        // Native namespace publication remains honestly unavailable. Building an
-        // explicitly unpublished fd is not a qualification override or commit.
         var pool = gs_backup::Pool {}; assert(gs_backup::init(pool,accounting,broker,owner,9002) == 0);
-        let denied = gs_compaction::begin(pool,accounting,broker,owner,adapter,source,gs_backup::Destination { directory: directory, name: "compacted" });
-        assert(denied.status == 1002 && denied.native_status == gs_native::UNSUPPORTED && source.active_job == 0);
+        var capabilities = gs_native::Capabilities {}; assert(gs_native::capabilities(capabilities,error) == 0);
+        var started = gs_compaction::begin(pool,accounting,broker,owner,adapter,source,gs_backup::Destination { directory: directory, name: "compacted" });
+        if capabilities.qualified_durable == 0 {
+            assert(started.status == 1002 && started.native_status == gs_native::UNSUPPORTED && source.active_job == 0);
+        } else {
+            assert(started.status == 0 && source.active_job != 0);
+            var h = started.handle;
+            let cancelled = gs_compaction::cancel(pool,broker,adapter,source,h);
+            assert(cancelled.status == 0 && source.active_job == 0);
+            assert(adapter.unlink(directory,"compacted.gslock",error) == 0);
+        }
         var catalog_page: u8[4096] = [0;4096]; var tree_page: u8[4096] = [0;4096]; var cell: u8[2048] = [0;2048]; var record: u8[16384] = [0;16384];
         var roots: gs_compaction::Root[8] = [gs_compaction::Root {};8]; var output_page: u8[4096] = [0;4096]; var io: u8[4096] = [0;4096];
         var previous: u8[2048] = [0;2048]; var separator: u8[1032] = [0;1032]; var entry: u8[1044] = [0;1044];

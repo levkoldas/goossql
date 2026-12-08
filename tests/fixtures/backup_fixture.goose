@@ -23,6 +23,9 @@ fn advance_poll(state: PollState&) -> i32 {
 }
 fn poll(a: Adapter&) -> i32 { var state = poll_state(a); return advance_poll(state); }
 fn qualified(a: Adapter&, error: gs_native::Error&) -> bool, i32 { return gs_testfs::qualified(a.fs,error); }
+fn directory_qualified(a: Adapter&, directory: u64, error: gs_native::Error&) -> bool, i32 {
+    return gs_testfs::directory_qualified(a.fs,directory,error);
+}
 fn transfer(a: Adapter&) -> i32 {
     if a.calls_left == 0 { return gs_native::EXHAUSTED; }
     a.calls_left -= 1;

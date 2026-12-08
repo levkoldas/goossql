@@ -323,7 +323,7 @@ failed() {
 emit_hex() {
     key=$1 file=$2
     bytes=$($B stat -c %s "$file")
-    [ "$bytes" -le 65536 ] || failed
+    [ "$bytes" -le 262144 ] || failed
     printf '{"%s_hex":"' "$key" >&3
     $B od -An -v -tx1 "$file" | $B tr -d ' \\n' >&3
     printf '"}\\n' >&3

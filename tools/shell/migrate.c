@@ -302,6 +302,7 @@ int sh_migrate(const char *source_path, const char *destination, const char *pla
     if (plan && fclose(plan) != 0) { perror("shell: migration plan close"); if (!result) result = SH_IO; }
     if (!result) {
         gs_backup_progress_info progress = SH_HEADER(gs_backup_progress_info);
+        progress.manifest = (gs_backup_manifest)SH_HEADER(gs_backup_manifest);
         gs_backup_job cleanup = {0};
         /* The source lock outlives FULL checking and publication. The backup
          * publisher validates its own unpublished copy before the rename. */

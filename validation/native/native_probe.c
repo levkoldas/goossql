@@ -50,7 +50,8 @@ int main(int argc, char **argv)
     initialized = 1;
     REQUIRE(gs_native_get_capabilities(&capabilities, &error) == GS_NATIVE_OK);
     REQUIRE(capabilities.platform == GS_NATIVE_PLATFORM_LINUX);
-    REQUIRE(capabilities.qualified_durable == 0 && capabilities.qualified_primitives == 0);
+    REQUIRE((capabilities.qualified_primitives & capabilities.implemented_primitives) ==
+            capabilities.qualified_primitives);
     REQUIRE(gs_native_open_directory((const uint8_t *)argv[2], strlen(argv[2]),
         &directory, &error) == GS_NATIVE_OK);
     if (verify) {

@@ -161,13 +161,13 @@ def read_only_case(case):
             all(sql.split(None, 1)[0].upper() == "SELECT" for sql in statements(case.measured)))
 
 def batches(jobs, expected):
-    """Group trusted SELECT-only corpus families; never share fixture mutations or native runs."""
+    """Group trusted SELECT-only memory cases; never share fixture mutations or native runs."""
     groups = {}
     ordered = []
     for case, backend, mode in jobs:
         if (backend in ("goose", "sqlite") and mode == "memory"
                 and expected[case.name] is not None and read_only_case(case)):
-            key = (backend, case.family)
+            key = (backend, "readonly")
             if key not in groups:
                 groups[key] = []
                 ordered.append((groups[key], backend, mode))
