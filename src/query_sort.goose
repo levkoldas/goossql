@@ -13,7 +13,7 @@ namespace gs_query_sort;
 // Each sequential run takes one descriptor. Preserve one for merge output
 // before admitting another independent run.
 const ENTRY_CHARGE: u64 = 8192;
-const ROW_CHARGE: u64 = 48;
+const ROW_CHARGE: u64 = 56;
 const TYPE_CHARGE: u64 = 8;
 const KEY_CHARGE: u64 = 24;
 const MERGE_DESCRIPTORS: u64 = 1;
@@ -92,13 +92,20 @@ fn top_sift<C,Poll>(c: Cursor&, e: const Entry&, root: i64, meter: gs_work::Mete
     return 0;
 }
 fn checked_row<C,Poll>(c: const Cursor&, e: const Entry&, bytes: const u8[:], external: bool,
-    meter: gs_work::Meter&, context: C&) -> gs_query_order::Next {
+    fallback_sequence: u64, meter: gs_work::Meter&, context: C&) -> gs_query_order::Next {
+    if e.sequence_column < 0 && !external {
+        return gs_query_order::Next { row: gs_query_order::Row { bytes: bytes, sequence: fallback_sequence } };
+    }
     let types = schema(c,e);
     let directory = gs_query_order::directory(bytes,types,meter,context,Poll);
     if directory.status != 0 { return gs_query_order::Next { status: directory.status }; }
-    let sequence = gs_value::decode_field_metered(bytes,directory,e.sequence_column,types[e.sequence_column],meter,context,Poll);
-    if sequence.status != 0 { return gs_query_order::Next { status: sequence.status }; }
-    if sequence.value.is_null || sequence.value.integer < 0 { return gs_query_order::Next { status: gs_temporary::CORRUPT }; }
+    var seq = fallback_sequence;
+    if e.sequence_column >= 0 {
+        let sequence = gs_value::decode_field_metered(bytes,directory,e.sequence_column,types[e.sequence_column],meter,context,Poll);
+        if sequence.status != 0 { return gs_query_order::Next { status: sequence.status }; }
+        if sequence.value.is_null || sequence.value.integer < 0 { return gs_query_order::Next { status: gs_temporary::CORRUPT }; }
+        seq = sequence.value.integer as u64;
+    }
     if external {
         for field in types.len {
             if field == e.sequence_column { continue; }
@@ -106,7 +113,7 @@ fn checked_row<C,Poll>(c: const Cursor&, e: const Entry&, bytes: const u8[:], ex
             if checked.status != 0 { return gs_query_order::Next { status: checked.status }; }
         }
     }
-    return gs_query_order::Next { row: gs_query_order::Row { bytes: bytes, sequence: sequence.value.integer as u64 } };
+    return gs_query_order::Next { row: gs_query_order::Row { bytes: bytes, sequence: seq } };
 }
 fn run_buffer(memory_bytes: i64) -> i64 { return max(gs_spool::MIN_BUFFER,min(gs_spool::DEFAULT_BUFFER,memory_bytes / 8)); }
 fn open_run<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&,
@@ -123,7 +130,7 @@ fn read_run<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, run: gs_tempora
         return gs_query_order::Next { status: row.status };
     }
     if row.end { return gs_query_order::Next { end: true }; }
-    return checked_row(c,e,row.bytes,true,meter,context,Poll);
+    return checked_row(c,e,row.bytes,true,0,meter,context,Poll);
 }
 // Include slab rounding, simultaneous old and new buffers during growth,
 // and the merge head. A very small grant may only stream one final run.
@@ -213,6 +220,38 @@ fn flush<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native
     }
     return 0;
 }
+struct InMemorySpan { status: i32 = 0, start: i64 = 0, count: i64 = 0, fields: i64 = 0, done: bool = false }
+fn is_in_memory(b: const gs_memory::Broker&, c: const Cursor&, h: Handle) -> bool {
+    let i = index(b,c,h);
+    return i >= 0 && c.entries[i].ready && c.entries[i].run_count == 0;
+}
+fn pop_in_memory<C,Poll>(b: const gs_memory::Broker&, c: Cursor&, h: Handle, max_rows: i64,
+    meter: gs_work::Meter&, context: C&) -> InMemorySpan {
+    let i = index(b,c,h);
+    if i < 0 || !c.entries[i].ready || c.entries[i].run_count != 0 { return InMemorySpan { status: gs_temporary::MISUSE }; }
+    let e .= c.entries[i];
+    while e.skipped < e.options.offset && e.cursor < e.count {
+        if !gs_work::spend(meter,context,1,Poll) { return InMemorySpan { status: meter.status }; }
+        e.cursor += 1; e.skipped += 1;
+    }
+    if e.emitted == e.options.limit || e.cursor >= e.count { return InMemorySpan { fields: e.fields, done: true }; }
+    let rem_rows = e.count - e.cursor;
+    let rem_lim = e.options.limit - e.emitted;
+    var take = min(max_rows, rem_rows);
+    if rem_lim < take as u64 { take = rem_lim as i64; }
+    if take <= 0 { return InMemorySpan { fields: e.fields, done: true }; }
+    var pw = take as u64;
+    while pw > 0 {
+        let ch = if pw > 1024 { 1024 as u64 } else { pw };
+        if !gs_work::spend(meter,context,ch,Poll) { return InMemorySpan { status: meter.status }; }
+        pw -= ch;
+    }
+    let start = e.start + e.cursor;
+    e.cursor += take;
+    e.emitted += take as u64;
+    let done = e.emitted == e.options.limit || e.cursor >= e.count;
+    return InMemorySpan { start: start, count: take, fields: e.fields, done: done };
+}
 fn close<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&,
                  run: gs_temporary::Run&, quota: gs_temporary::Quota&, pool: gs_query_rows::Pool&, c: Cursor&, h: Handle&,
                  meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> gs_temporary::Result {
@@ -255,7 +294,7 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
                 meter: gs_work::Meter&, context: C&, io: gs_native::IOBudget&) -> Result {
     if runtime == 0 || invocation == 0 || (c.runtime != 0 && (c.runtime != runtime || c.broker != b.identity)) ||
        gs_query_rows::checked(b,pool,input) < 0 || gs_memory::connection_index(b,owner) < 0 ||
-       sequence_column < 0 || sequence_column >= types.len || types[sequence_column].tag != gs_value::BIGINT ||
+       (sequence_column != -1 && (sequence_column < 0 || sequence_column >= types.len || types[sequence_column].tag != gs_value::BIGINT)) ||
        types.len > gs_value::MAX_ROW_FIELDS || keys.len > gs_value::MAX_ROW_FIELDS ||
        options.memory_bytes < 4096 || options.memory_bytes > gs_memory::MAX_LIMIT as i64 ||
        options.hard_row_bytes < 12 || options.hard_row_bytes > gs_value::MAX_ROW_BYTES ||
@@ -403,7 +442,7 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
             return failure(row.status);
         }
         if row.end || row.bytes.len > options.hard_row_bytes { return failure(gs_temporary::CORRUPT); }
-        let decoded = checked_row(c,e,row.bytes,external,meter,context,Poll); if decoded.status != 0 { return failure(decoded.status); }
+        let decoded = checked_row(c,e,row.bytes,external,number as u64,meter,context,Poll); if decoded.status != 0 { return failure(decoded.status); }
         if top && k == 0 { continue; }
         var slot = e.count;
         if top && e.count == k {
@@ -441,7 +480,12 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
         let status = flush(b,slab,tracker,run,quota,pool,c,e,meter,context,io,Poll); if status != 0 { return failure(status); }
     }
     if e.run_count == 0 {
-        let status = gs_query_order::sort(c.rows[start..start + e.count],types,keys,meter,context,Poll); if status != 0 { return failure(status); }
+        let status = if !external && e.sequence_column < 0 {
+            gs_query_order::sort_trusted(c.rows[start..start + e.count],types,keys,meter,context,Poll)
+        } else {
+            gs_query_order::sort(c.rows[start..start + e.count],types,keys,meter,context,Poll)
+        };
+        if status != 0 { return failure(status); }
         if e.count > 0 { gs_work::count(meter.physical.sort_runs); }
     } else {
         for number in e.capacity { c.rows[start + number] = gs_query_order::Row {}; }

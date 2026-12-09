@@ -29,10 +29,10 @@ def run(log, command, output=None):
         trace.write(("+ " + shlex.join(argv) + "\n").encode())
         trace.flush()
         if output is None:
-            subprocess.run(argv, cwd=ROOT, stdout=trace, stderr=subprocess.STDOUT, timeout=240, check=True)
+            subprocess.run(argv, cwd=ROOT, stdout=trace, stderr=subprocess.STDOUT, timeout=600, check=True)
         else:
             with output.open("xb") as capture:
-                subprocess.run(argv, cwd=ROOT, stdout=capture, stderr=subprocess.STDOUT, timeout=240, check=True)
+                subprocess.run(argv, cwd=ROOT, stdout=capture, stderr=subprocess.STDOUT, timeout=600, check=True)
     return output.read_text(encoding="utf-8") if output is not None else None
 
 

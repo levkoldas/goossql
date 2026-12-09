@@ -72,6 +72,7 @@ fn retain(primary: gs_error::Info, secondary: gs_error::Info) -> gs_error::Info 
     return result;
 }
 fn trace(h: gs_statement_pool::Handle, event: u32, status: i32) -> i32 {
+    if !gs_c_trace::registered() { return 0; }
     let i = gs_statement_pool::index(gs_engine_runtime::statements,gs_engine_runtime::broker,h);
     if i < 0 { return gs_memory::MISUSE; }
     let s .= gs_engine_runtime::statements.contexts[i];

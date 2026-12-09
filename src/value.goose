@@ -141,6 +141,20 @@ fn decode_scalar(descriptor: Type, is_null: bool, bytes: const u8[:]) -> ValueRe
     return decode_scalar_metered(descriptor,is_null,bytes,meter,context,gs_work::uninterrupted);
 }
 fn decode_scalar_metered<C,Poll>(descriptor: Type, is_null: bool, bytes: const u8[:], meter: gs_work::Meter&, context: C&) -> ValueResult {
+    if descriptor.tag == BIGINT && descriptor.precision == 0 && descriptor.scale == 0 && descriptor.collation == 0 {
+        if is_null {
+            if !gs_work::spend(meter,context,1,Poll) { return ValueResult { status: meter.status }; }
+            if bytes.len != 0 { return ValueResult { status: CORRUPT }; }
+            return ValueResult { value: Value { descriptor: descriptor, is_null: true } };
+        }
+        if bytes.len != 8 {
+            if !gs_work::spend(meter,context,1,Poll) { return ValueResult { status: meter.status }; }
+            return ValueResult { status: CORRUPT };
+        }
+        if !gs_work::spend(meter,context,9,Poll) { return ValueResult { status: meter.status }; }
+        gs_work::count(meter.physical.decoded_bytes,8);
+        return ValueResult { value: Value { descriptor: descriptor, is_null: false, integer: gs_page::read_u64(bytes,0) as! i64 } };
+    }
     if !gs_work::spend(meter,context,1,Poll) { return ValueResult { status: meter.status }; }
     if !valid_type(descriptor) { return ValueResult { status: 1014 }; }
     var value = Value { descriptor: descriptor, is_null: is_null };

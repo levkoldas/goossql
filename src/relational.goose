@@ -117,7 +117,10 @@ struct Join {
     left_keys: Span = Span {}, right_keys: Span = Span {}, null_safe: bool = false,
     // Physical extraction from ON: the unchanged predicate is authoritative
     // for scan/reference execution. USING has no such residual expression.
-    predicate_keys: bool = false
+    predicate_keys: bool = false,
+    // True when every conjunct of predicate was extracted into left_keys/right_keys
+    // with no residual filter, so hash-join probe matches need not re-evaluate predicate.
+    keys_exact: bool = false
 }
 struct Aggregate {
     kind: u8 = 0, argument: i64 = -1, filter: i64 = -1, distinct: bool = false,

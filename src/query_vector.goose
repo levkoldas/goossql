@@ -104,6 +104,15 @@ fn physical(lanes: Lanes, lane: i64) -> i64 {
 // The interpreter owns no result storage. The sink receives each lane's
 // cell or a reached SQL value error; statement failures never go
 // through the sink. The caller retains row order when publishing results.
+fn spend_chunks<C,Poll>(meter: gs_work::Meter&, context: C&, total: u64) -> bool {
+    var rem = total;
+    while rem > 0 {
+        let chunk = if rem > 1024 { 1024 as u64 } else { rem };
+        if !gs_work::spend(meter,context,chunk,Poll) { return false; }
+        rem -= chunk;
+    }
+    return true;
+}
 fn execute_metered<C,Emit,Poll>(plan: const gs_relational::View&, spec: gs_relational::Expression,
     columns: const gs_batch::Vector[:], mapping: const i64[:], active: Lanes,
     scratch: i64[:], bitmaps: u8[:], meter: gs_work::Meter&, context: C&) -> i32 {
@@ -123,27 +132,181 @@ fn execute_metered<C,Emit,Poll>(plan: const gs_relational::View&, spec: gs_relat
     let types = plan.register_types[spec.registers.start..spec.registers.start + spec.registers.count];
     let input = Inputs { columns: columns, constants: plan.constants, bytes: plan.bytes };
     var empty: u8[0] = [];
-    for i in n {
-        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-        heads[i] = -1;
-    }
-    for i in size.bitmap_bytes {
-        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-        defined[i] = 0; valid[i] = 0;
-    }
-    for lane in lanes {
-        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-        links[lane] = lane - 1;
-    }
+    if !spend_chunks(meter,context,(n + size.bitmap_bytes + lanes) as u64,Poll) { return meter.status; }
+    for i in n { heads[i] = -1; }
+    for i in size.bitmap_bytes { defined[i] = 0; valid[i] = 0; }
+    for lane in lanes { links[lane] = lane - 1; }
     heads[0] = lanes - 1;
     for pc in n {
-        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
         if heads[pc] < 0 { continue; }
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
         let op = plan.instructions[spec.instructions.start + pc];
         let args = gs_expression::arguments(op);
         if (args >= 1 && (op.a < 0 || op.a >= types.len)) || (args >= 2 && (op.b < 0 || op.b >= types.len)) ||
             (op.opcode < gs_expression::JUMP && (op.destination < 0 || op.destination >= types.len)) {
             return gs_expression::MISUSE;
+        }
+        if op.opcode == gs_expression::LOAD_CONSTANT {
+            let ordinal = spec.constants.start + op.index;
+            let constant = plan.constants[ordinal];
+            let descriptor = constant.descriptor;
+            if !gs_expression::same(descriptor,types[op.destination]) { return gs_expression::TYPE; }
+            if pc + 1 >= n { return gs_expression::MISUSE; }
+            let c_pres = !constant.is_null;
+            let c_bits = if gs_expression::bytes_type(descriptor.tag) { ~ordinal }
+                else if descriptor.tag == gs_value::DOUBLE { binary::bits_of_f64(constant.real) as! i64 } else { constant.integer };
+            let dest_base = op.destination * lanes; let tgt = pc + 1;
+            var lane = heads[pc]; var cnt: u64 = 0;
+            while lane >= 0 {
+                let next = links[lane]; let at = dest_base + lane;
+                values[at] = c_bits; mark(defined,at,true); mark(valid,at,c_pres);
+                links[lane] = heads[tgt]; heads[tgt] = lane;
+                lane = next; cnt += 1;
+            }
+            if !spend_chunks(meter,context,cnt,Poll) { return meter.status; }
+            continue;
+        }
+        if op.opcode == gs_expression::LOAD_COLUMN {
+            let column = mapping[op.index];
+            if column < 0 || column >= columns.len { return gs_expression::MISUSE; }
+            let col .= columns[column];
+            let ctag = col.descriptor.tag;
+            if (ctag == gs_value::BIGINT || ctag == gs_value::BOOLEAN || ctag == gs_value::DATE ||
+                ctag == gs_value::TIMESTAMP || ctag == gs_value::DECIMAL) &&
+               gs_expression::same(col.descriptor,types[op.destination]) {
+                if pc + 1 >= n { return gs_expression::MISUSE; }
+                let dest_base = op.destination * lanes; let tgt = pc + 1;
+                let has_sel = active.selection.active;
+                var lane = heads[pc]; var cnt: u64 = 0;
+                while lane >= 0 {
+                    let next = links[lane];
+                    let phys = if has_sel { active.selection.indices[lane] } else { active.first + lane };
+                    if phys < 0 || phys >= col.rows { return gs_expression::MISUSE; }
+                    let at = dest_base + lane;
+                    let pres = gs_batch::present(col.validity,phys);
+                    values[at] = if pres { col.integers[phys] } else { 0 };
+                    mark(defined,at,true); mark(valid,at,pres);
+                    links[lane] = heads[tgt]; heads[tgt] = lane;
+                    lane = next; cnt += 1;
+                }
+                if !spend_chunks(meter,context,cnt,Poll) { return meter.status; }
+                continue;
+            }
+        }
+        if op.opcode >= gs_expression::EQUAL && op.opcode <= gs_expression::GREATER_EQUAL &&
+           types[op.a].tag == gs_value::BIGINT && types[op.b].tag == gs_value::BIGINT &&
+           types[op.destination].tag == gs_value::BOOLEAN {
+            if pc + 1 >= n { return gs_expression::MISUSE; }
+            let a_base = op.a * lanes; let b_base = op.b * lanes; let d_base = op.destination * lanes;
+            let tgt = pc + 1; let code = op.opcode;
+            var lane = heads[pc]; var cnt: u64 = 0;
+            while lane >= 0 {
+                let next = links[lane];
+                let ia = a_base + lane; let ib = b_base + lane;
+                if !gs_batch::present(defined,ia) || !gs_batch::present(defined,ib) { return gs_expression::MISUSE; }
+                let at = d_base + lane;
+                let pa = gs_batch::present(valid,ia); let pb = gs_batch::present(valid,ib);
+                if pa && pb {
+                    let va = values[ia]; let vb = values[ib];
+                    let res = if code == gs_expression::EQUAL { va == vb }
+                        else if code == gs_expression::NOT_EQUAL { va != vb }
+                        else if code == gs_expression::LESS { va < vb }
+                        else if code == gs_expression::LESS_EQUAL { va <= vb }
+                        else if code == gs_expression::GREATER { va > vb }
+                        else { va >= vb };
+                    values[at] = if res { 1 } else { 0 };
+                    mark(valid,at,true);
+                } else { mark(valid,at,false); }
+                mark(defined,at,true);
+                links[lane] = heads[tgt]; heads[tgt] = lane;
+                lane = next; cnt += 1;
+            }
+            if !spend_chunks(meter,context,cnt,Poll) { return meter.status; }
+            continue;
+        }
+        if (op.opcode == gs_expression::BOOLEAN_AND || op.opcode == gs_expression::BOOLEAN_OR) &&
+           types[op.a].tag == gs_value::BOOLEAN && types[op.b].tag == gs_value::BOOLEAN &&
+           types[op.destination].tag == gs_value::BOOLEAN {
+            if pc + 1 >= n { return gs_expression::MISUSE; }
+            let a_base = op.a * lanes; let b_base = op.b * lanes; let d_base = op.destination * lanes;
+            let tgt = pc + 1; let is_and = op.opcode == gs_expression::BOOLEAN_AND;
+            var lane = heads[pc]; var cnt: u64 = 0;
+            while lane >= 0 {
+                let next = links[lane];
+                let ia = a_base + lane; let ib = b_base + lane;
+                if !gs_batch::present(defined,ia) || !gs_batch::present(defined,ib) { return gs_expression::MISUSE; }
+                let at = d_base + lane;
+                let pa = gs_batch::present(valid,ia); let pb = gs_batch::present(valid,ib);
+                let va = if pa { values[ia] } else { -1 }; let vb = if pb { values[ib] } else { -1 };
+                if is_and {
+                    if va == 0 || vb == 0 { values[at] = 0; mark(valid,at,true); }
+                    else if va == 1 && vb == 1 { values[at] = 1; mark(valid,at,true); }
+                    else { mark(valid,at,false); }
+                } else {
+                    if va == 1 || vb == 1 { values[at] = 1; mark(valid,at,true); }
+                    else if va == 0 && vb == 0 { values[at] = 0; mark(valid,at,true); }
+                    else { mark(valid,at,false); }
+                }
+                mark(defined,at,true);
+                links[lane] = heads[tgt]; heads[tgt] = lane;
+                lane = next; cnt += 1;
+            }
+            if !spend_chunks(meter,context,cnt,Poll) { return meter.status; }
+            continue;
+        }
+        if op.opcode >= gs_expression::JUMP && op.opcode <= gs_expression::BRANCH_NOT_NULL {
+            let code = op.opcode; let a_base = op.a * lanes;
+            let fall = pc + 1; let jmp = op.target;
+            var lane = heads[pc]; var cnt: u64 = 0;
+            while lane >= 0 {
+                let next = links[lane];
+                var take = code == gs_expression::JUMP;
+                if !take {
+                    let ia = a_base + lane;
+                    if !gs_batch::present(defined,ia) { return gs_expression::MISUSE; }
+                    let pa = gs_batch::present(valid,ia);
+                    take = (code == gs_expression::BRANCH_TRUE && pa && values[ia] == 1) ||
+                        (code == gs_expression::BRANCH_FALSE && pa && values[ia] == 0) ||
+                        (code == gs_expression::BRANCH_NULL && !pa) ||
+                        (code == gs_expression::BRANCH_NOT_NULL && pa);
+                }
+                let tgt = if take { jmp } else { fall };
+                if tgt <= pc || tgt >= n { return gs_expression::MISUSE; }
+                links[lane] = heads[tgt]; heads[tgt] = lane;
+                lane = next; cnt += 1;
+            }
+            if !spend_chunks(meter,context,cnt,Poll) { return meter.status; }
+            continue;
+        }
+        if op.opcode == gs_expression::COPY {
+            if !gs_expression::same(types[op.a],types[op.destination]) { return gs_expression::TYPE; }
+            if pc + 1 >= n { return gs_expression::MISUSE; }
+            let a_base = op.a * lanes; let d_base = op.destination * lanes; let tgt = pc + 1;
+            var lane = heads[pc]; var cnt: u64 = 0;
+            while lane >= 0 {
+                let next = links[lane]; let ia = a_base + lane;
+                if !gs_batch::present(defined,ia) { return gs_expression::MISUSE; }
+                let at = d_base + lane; let pa = gs_batch::present(valid,ia);
+                values[at] = if pa { values[ia] } else { 0 };
+                mark(defined,at,true); mark(valid,at,pa);
+                links[lane] = heads[tgt]; heads[tgt] = lane;
+                lane = next; cnt += 1;
+            }
+            if !spend_chunks(meter,context,cnt,Poll) { return meter.status; }
+            continue;
+        }
+        if op.opcode == gs_expression::RETURN {
+            let a_base = op.a * lanes;
+            var lane = heads[pc]; var cnt: u64 = 0;
+            while lane >= 0 {
+                let next = links[lane]; let ia = a_base + lane;
+                if !gs_batch::present(defined,ia) { return gs_expression::MISUSE; }
+                let pa = gs_batch::present(valid,ia);
+                Emit(lane,gs_error::Code {},Cell { bits: if pa { values[ia] } else { 0 }, present: pa });
+                lane = next; cnt += 1;
+            }
+            if !spend_chunks(meter,context,cnt,Poll) { return meter.status; }
+            continue;
         }
         var lane = heads[pc];
         while lane >= 0 {

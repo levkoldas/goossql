@@ -66,6 +66,7 @@ struct Context {
     metrics: gs_statement_metrics::Carrier = gs_statement_metrics::Carrier {}, affected_rows: u64 = 0,
     schema_epoch: u64 = 0, function_epoch: u64 = 0, diagnostic: Diagnostic = Diagnostic {},
     output_fields: i64 = 0, output_admitted: bool = false,
+    buffered_row: i64 = 0, buffered_count: i64 = 0, buffered_cols: i64 = 0, buffered_done: bool = false,
     values: gs_vector_pool::Vector<gs_value::Value>, bytes: gs_vector_pool::Vector<u8>,
     message: gs_vector_pool::Vector<u8>, staged: gs_vector_pool::Vector<u8>
 }
@@ -143,7 +144,9 @@ fn clear_output(p: Pool&, b: gs_memory::Broker&, h: Handle) -> i32 {
     let i = index(p,b,h); if i < 0 { return gs_memory::MISUSE; } let c .= p.contexts[i];
     gs_vector_pool::clear(c.values,b); gs_vector_pool::clear(c.bytes,b);
     c.source_batch = gs_query_execute::SourceBatch {};
-    c.output_admitted = false; c.output_fields = 0; if c.state == ROW { c.state = READY; } return 0;
+    c.output_admitted = false; c.output_fields = 0;
+    c.buffered_row = 0; c.buffered_count = 0; c.buffered_cols = 0; c.buffered_done = false;
+    if c.state == ROW { c.state = READY; } return 0;
 }
 fn output_failure(p: Pool&, b: gs_memory::Broker&, h: Handle, status: i32) -> i32 {
     let i = index(p,b,h); if i < 0 { return gs_memory::MISUSE; }
@@ -220,7 +223,13 @@ fn empty(p: const Pool&) -> View { assert(p.ready && !p.closed); return View { v
 // allocate, grow, or release freely: chunk payloads never relocate each other.
 fn row(p: Pool&, b: const gs_memory::Broker&, h: Handle, output: View&) -> i32 {
     let i = index(p,b,h); if i < 0 || p.contexts[i].retiring || p.contexts[i].state != ROW { return gs_memory::MISUSE; }
-    output = View { values: gs_vector_pool::items(p.contexts[i].values) }; return 0;
+    let c .= p.contexts[i];
+    let all = gs_vector_pool::items(c.values);
+    if c.buffered_row > 0 {
+        let base = (c.buffered_row - 1) * c.buffered_cols;
+        output = View { values: all[base..base + c.buffered_cols] };
+    } else { output = View { values: all }; }
+    return 0;
 }
 // Zero capacity queries exact size. Any nonzero wrong size is rejected BEFORE
 // writing; no terminator is included and neither row nor message is truncated.

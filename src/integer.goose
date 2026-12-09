@@ -24,6 +24,9 @@ fn bigint_sub(a: i64, b: i64) -> IntegerResult {
 }
 
 fn bigint_mul(a: i64, b: i64) -> IntegerResult {
+    if a >= -3037000499 && a <= 3037000499 && b >= -3037000499 && b <= 3037000499 {
+        return IntegerResult { 0, a * b };
+    }
     if a > 0 {
         if b > 0 {
             if a > BIGINT_MAX / b { return IntegerResult { 1005, 0 }; }

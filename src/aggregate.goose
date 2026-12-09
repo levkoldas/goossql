@@ -105,8 +105,35 @@ fn inspect_metered<C,Poll>(state: const State&, value: gs_value::Value, filter: 
 // O(1) fixed-limb time/storage; caller supplies the true removed contribution.
 fn exact_change(sum: goossql::DecimalSum&, coefficient: i64, removing: bool) -> i32 {
     if (removing && sum.count == 0) || (!removing && sum.count >= MAX_COUNT) { return RANGE; }
-    let magnitude = goossql::wide_from_u64(goossql::decimal_magnitude(coefficient));
+    let mag = goossql::decimal_magnitude(coefficient);
     let negative = (coefficient < 0) != removing;
+    if sum.magnitude.limbs[2] == 0 && sum.magnitude.limbs[3] == 0 &&
+       sum.magnitude.limbs[4] == 0 && sum.magnitude.limbs[5] == 0 &&
+       sum.magnitude.limbs[6] == 0 && sum.magnitude.limbs[7] == 0 {
+        let cur = sum.magnitude.limbs[0] | (sum.magnitude.limbs[1] as u64 << 32);
+        let count = if removing { sum.count - 1 } else { sum.count + 1 };
+        if negative == sum.negative {
+            if cur <= 18446744073709551615 - mag {
+                let next = cur + mag;
+                if count == 0 && next != 0 { return MISUSE; }
+                sum.magnitude.limbs[0] = next as! u32;
+                sum.magnitude.limbs[1] = (next >> 32) as u32;
+                sum.negative = negative && next != 0;
+                sum.count = count;
+                return 0;
+            }
+        } else {
+            let next = if cur >= mag { cur - mag } else { mag - cur };
+            let next_neg = if cur >= mag { sum.negative } else { negative };
+            if count == 0 && next != 0 { return MISUSE; }
+            sum.magnitude.limbs[0] = next as! u32;
+            sum.magnitude.limbs[1] = (next >> 32) as u32;
+            sum.negative = next_neg && next != 0;
+            sum.count = count;
+            return 0;
+        }
+    }
+    let magnitude = goossql::wide_from_u64(mag);
     var next = goossql::WideResult {};
     var sign = sum.negative;
     if negative == sign { next = goossql::wide_add(sum.magnitude,magnitude); }
@@ -117,6 +144,26 @@ fn exact_change(sum: goossql::DecimalSum&, coefficient: i64, removing: bool) -> 
     if count == 0 && !goossql::wide_is_zero(next.value) { return MISUSE; }
     sum.magnitude = next.value; sum.negative = sign && !goossql::wide_is_zero(next.value); sum.count = count;
     return 0;
+}
+fn add_count_batch(state: State&, count: u64) -> i32 {
+    if !state.active || (state.kind != COUNT_STAR && state.kind != COUNT) { return MISUSE; }
+    if count > MAX_COUNT - state.exact.count { return RANGE; }
+    state.exact.count += count;
+    return 0;
+}
+fn add_bigint_fast(state: State&, value: i64) -> i32 {
+    if state.exact.count >= MAX_COUNT { return RANGE; }
+    if state.kind == COUNT_STAR || state.kind == COUNT { state.exact.count += 1; return 0; }
+    if state.kind == SUM || state.kind == AVG { return exact_change(state.exact,value,false); }
+    if state.kind == MIN {
+        if state.exact.count == 0 || value < state.best_integer { state.best_integer = value; }
+        state.exact.count += 1; return 0;
+    }
+    if state.kind == MAX {
+        if state.exact.count == 0 || value > state.best_integer { state.best_integer = value; }
+        state.exact.count += 1; return 0;
+    }
+    return MISUSE;
 }
 fn finite(value: f64) -> bool { return (binary::bits_of_f64(value) >> 52) & 2047 != 2047; }
 fn magnitude(value: f64) -> f64 { return if value < 0.0 { -value } else { value }; }
@@ -252,7 +299,39 @@ fn finish_metered<C,Poll>(state: const State&, storage: Storage, meter: gs_work:
     } else {
         let total = state.total + state.correction;
         if !finite(total) { return gs_value::ValueResult { status: RANGE }; }
-        value.real = if state.kind == AVG { total / state.exact.count as f64 } else { total };
+        value.real = if state.kind == AVG { total / state.exact.count } else { total };
+        if !finite(value.real) { return gs_value::ValueResult { status: RANGE }; }
+        if value.real == 0.0 { value.real = 0.0; }
+    }
+    return gs_value::ValueResult { value: value };
+}
+fn finish_fast(state: const State&) -> gs_value::ValueResult {
+    if !state.active || state.kind < COUNT_STAR || state.kind > MAX { return gs_value::ValueResult { status: MISUSE }; }
+    if state.exact.count > MAX_COUNT { return gs_value::ValueResult { status: RANGE }; }
+    var value = gs_value::Value { descriptor: result_type(state) };
+    if state.kind == COUNT_STAR || state.kind == COUNT {
+        value.is_null = false; value.integer = state.exact.count as i64;
+        return gs_value::ValueResult { value: value };
+    }
+    if state.exact.count == 0 { return gs_value::ValueResult { value: value }; }
+    if state.kind == MIN || state.kind == MAX {
+        value.is_null = false; value.integer = state.best_integer; value.real = state.best_real;
+        return gs_value::ValueResult { value: value };
+    }
+    value.is_null = false;
+    if state.input.tag == gs_value::DECIMAL {
+        let result = if state.kind == SUM { goossql::decimal_sum_finish(state.exact) } else { goossql::decimal_avg_finish(state.exact) };
+        if result.status != 0 { return gs_value::ValueResult { status: result.status }; }
+        value.integer = result.value.coefficient;
+    } else if state.input.tag == gs_value::BIGINT {
+        if state.kind == AVG { return bigint_average(state.exact); }
+        let integer, status = goossql::wide_to_u64(state.exact.magnitude);
+        if status != 0 || integer > (if state.exact.negative { 9223372036854775808 as u64 } else { MAX_COUNT }) { return gs_value::ValueResult { status: RANGE }; }
+        value.integer = if state.exact.negative { -((integer - (integer >> 63)) as i64) - (integer >> 63) as i64 } else { integer as i64 };
+    } else {
+        let total = state.total + state.correction;
+        if !finite(total) { return gs_value::ValueResult { status: RANGE }; }
+        value.real = if state.kind == AVG { total / state.exact.count } else { total };
         if !finite(value.real) { return gs_value::ValueResult { status: RANGE }; }
         if value.real == 0.0 { value.real = 0.0; }
     }

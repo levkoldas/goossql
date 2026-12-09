@@ -58,7 +58,7 @@ fn valid_length(kind: i32, length: i64) -> bool {
 }
 fn index(p: const Pool&, b: const gs_memory::Broker&, h: Handle) -> i64 {
     if p.identity == 0 || p.broker != b.identity || h.pool != p.identity || h.index < 0 || h.index >= p.slots.len { return -1; }
-    let s = p.slots[h.index];
+    let s .= p.slots[h.index];
     let owner_valid = gs_memory::connection_index(b,h.owner) >= 0 || gs_memory::is_export(b,h.owner);
     if !owner_valid || !s.active || h.generation != s.generation || !gs_memory::same(h.owner,s.owner) { return -1; }
     return h.index;
@@ -66,7 +66,7 @@ fn index(p: const Pool&, b: const gs_memory::Broker&, h: Handle) -> i64 {
 fn view(p: Pool&, b: gs_memory::Broker&, h: Handle) -> View {
     let i = index(p,b,h);
     if i < 0 { return View { gs_memory::MISUSE, p.bytes[0..0] }; }
-    let s = p.slots[i];
+    let s .= p.slots[i];
     return View { 0, p.bytes[s.offset..s.offset + s.length] };
 }
 fn credit_eligible(b: const gs_memory::Broker&, s: const Slot&, owner: gs_memory::Handle) -> bool {

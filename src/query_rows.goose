@@ -43,12 +43,14 @@ struct Store {
     first_spool: i64 = -1, last_spool: i64 = -1, loaded_spool: i64 = -1,
     borrow_buffer: gs_slab::Handle = gs_slab::Handle {}, pending_row: gs_slab::Handle = gs_slab::Handle {},
     schema_set: bool = false, fields: i64 = 0,
-    read_cursors: BlockCursor[2] = [BlockCursor {}, BlockCursor {}], read_slot: i64 = 0
+    read_cursors: BlockCursor[2] = [BlockCursor {}, BlockCursor {}], read_slot: i64 = 0,
+    block_count: i64 = 0, skip_anchor: i64 = -1, skip_acc: u64 = 0
 }
 struct Block {
     active: bool = false, charge_owner: gs_memory::RetainedOwner = gs_memory::RetainedOwner {},
     data: gs_slab::Handle = gs_slab::Handle {}, next: i64 = -1, free_next: i64 = -1,
-    used: i64 = 0, rows: u64 = 0
+    used: i64 = 0, rows: u64 = 0, indexed: bool = false,
+    skip_next: i64 = -1, skip_rows: u64 = 0
 }
 struct Segment {
     active: bool = false, charge_owner: gs_memory::RetainedOwner = gs_memory::RetainedOwner {},
@@ -257,21 +259,41 @@ fn new_block(b: gs_memory::Broker&, slab: gs_slab::Pool&, p: Pool&, store: i64, 
         i = p.blocks.len; p.blocks.push(Block {});
     }
     p.blocks[i] = Block { active: true, charge_owner: gs_memory::retained_owner(b,owner) };
-    if p.stores[store].last_block >= 0 { p.blocks[p.stores[store].last_block].next = i; }
-    else { p.stores[store].first_block = i; }
+    let prev = p.stores[store].last_block;
+    if prev >= 0 {
+        p.blocks[prev].next = i;
+        p.stores[store].skip_acc += p.blocks[prev].rows;
+        if p.stores[store].block_count % 16 == 0 {
+            if p.stores[store].skip_anchor >= 0 {
+                p.blocks[p.stores[store].skip_anchor].skip_next = i;
+                p.blocks[p.stores[store].skip_anchor].skip_rows = p.stores[store].skip_acc;
+            }
+            p.stores[store].skip_anchor = i;
+            p.stores[store].skip_acc = 0;
+        }
+    } else {
+        p.stores[store].first_block = i;
+        p.stores[store].skip_anchor = i;
+        p.stores[store].skip_acc = 0;
+    }
     p.stores[store].last_block = i;
+    p.stores[store].block_count += 1;
     var bytes = p.stores[store].memory_bytes;
     if bytes > BLOCK_BYTES { bytes = BLOCK_BYTES; }
     if bytes < framed { bytes = framed; }
     let data = gs_slab::allocate_checked(slab,b,owner,gs_memory::QUERY,gs_slab::BYTES,bytes,gs_memory::Handle {},false);
     if data.status != 0 { return Index { status: data.status, subcode: data.subcode }; }
     p.blocks[i].data = data.handle;
+    p.blocks[i].indexed = bytes >= framed + 4;
     return Index { index: i };
 }
 fn release_blocks<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, p: Pool&, store: i64,
                           meter: gs_work::Meter&, context: C&) -> i32 {
     p.stores[store].read_cursors = [BlockCursor {}, BlockCursor {}];
     p.stores[store].read_slot = 0;
+    p.stores[store].block_count = 0;
+    p.stores[store].skip_anchor = -1;
+    p.stores[store].skip_acc = 0;
     while p.stores[store].first_block >= 0 {
         if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
         let i = p.stores[store].first_block;
@@ -626,7 +648,9 @@ fn append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budg
     if block_index >= 0 {
         let view = gs_slab::view(slab,b,p.blocks[block_index].data);
         if view.status != 0 { return fail(p,store,gs_temporary::Result { status: view.status }); }
-        if p.blocks[block_index].rows == BLOCK_ROWS || framed > view.bytes.len - p.blocks[block_index].used { block_index = -1; }
+        let slot_bytes: i64 = if p.blocks[block_index].indexed { (p.blocks[block_index].rows as i64 + 1) * 4 } else { 0 };
+        if !p.blocks[block_index].indexed || p.blocks[block_index].rows == BLOCK_ROWS ||
+           framed + slot_bytes > view.bytes.len - p.blocks[block_index].used { block_index = -1; }
     }
     if block_index < 0 {
         let allocated = new_block(b,slab,p,store,framed);
@@ -650,6 +674,9 @@ fn append<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_budg
     let encoded = gs_value::encode_validated_row_metered(values,view.bytes[start + 4..start + framed],meter,context,Poll);
     if encoded != 0 { return fail(p,store,gs_temporary::Result { status: encoded }); }
     p.blocks[block_index].used += framed; p.blocks[block_index].rows += 1;
+    if p.blocks[block_index].indexed {
+        gs_page::write_u32(view.bytes,view.bytes.len - p.blocks[block_index].rows as i64 * 4,start as u32);
+    }
     p.stores[store].memory_used += framed; record_row(p.stores[store],size.bytes);
     let invalidated = invalidate(b,slab,p,store);
     if invalidated != 0 { return fail(p,store,gs_temporary::Result { status: invalidated }); }
@@ -750,7 +777,9 @@ fn append_raw<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_
     if block_index >= 0 {
         let view = gs_slab::view(slab,b,p.blocks[block_index].data);
         if view.status != 0 { return fail(p,store,gs_temporary::Result { status: view.status }); }
-        if p.blocks[block_index].rows == BLOCK_ROWS || framed > view.bytes.len - p.blocks[block_index].used { block_index = -1; }
+        let slot_bytes: i64 = if p.blocks[block_index].indexed { (p.blocks[block_index].rows as i64 + 1) * 4 } else { 0 };
+        if !p.blocks[block_index].indexed || p.blocks[block_index].rows == BLOCK_ROWS ||
+           framed + slot_bytes > view.bytes.len - p.blocks[block_index].used { block_index = -1; }
     }
     if block_index < 0 {
         let allocated = new_block(b,slab,p,store,framed);
@@ -771,6 +800,9 @@ fn append_raw<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, t: gs_native_
     let copied = gs_page::copy_bytes_metered(view.bytes[start + 4..start + framed],row,meter,context,Poll);
     if copied != 0 { return fail(p,store,gs_temporary::Result { status: copied }); }
     p.blocks[block_index].used += framed; p.blocks[block_index].rows += 1;
+    if p.blocks[block_index].indexed {
+        gs_page::write_u32(view.bytes,view.bytes.len - p.blocks[block_index].rows as i64 * 4,start as u32);
+    }
     p.stores[store].memory_used += framed; record_row(p.stores[store],row.len);
     let invalidated = invalidate(b,slab,p,store);
     if invalidated != 0 { return fail(p,store,gs_temporary::Result { status: invalidated }); }
@@ -840,8 +872,12 @@ fn read<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, r: gs_temporary::Ru
         }
         while block_index >= 0 {
             if !gs_work::spend(meter,context,1,Poll) { return gs_spool::Row { status: meter.status }; }
-            if target < block_first + p.blocks[block_index].rows { break; }
-            block_first += p.blocks[block_index].rows; block_index = p.blocks[block_index].next;
+            let blk = p.blocks[block_index];
+            if blk.skip_next >= 0 && target >= block_first + blk.skip_rows {
+                block_first += blk.skip_rows; block_index = blk.skip_next; continue;
+            }
+            if target < block_first + blk.rows { break; }
+            block_first += blk.rows; block_index = blk.next;
         }
         if block_index < 0 { return gs_spool::Row { status: gs_temporary::CORRUPT }; }
         start_row = 0; offset = 0;
@@ -849,11 +885,15 @@ fn read<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, r: gs_temporary::Ru
     let view = gs_slab::view(slab,b,p.blocks[block_index].data);
     if view.status != 0 { return gs_spool::Row { status: view.status }; }
     let want_in_block = target - block_first;
-    for step in want_in_block - start_row {
-        if !gs_work::spend(meter,context,1,Poll) { return gs_spool::Row { status: meter.status }; }
-        let row = gs_spill_format::row_at(view.bytes[..p.blocks[block_index].used],offset);
-        if row.status != 0 { return gs_spool::Row { status: row.status }; }
-        offset = row.offset + row.length;
+    if p.blocks[block_index].indexed {
+        offset = gs_page::read_u32(view.bytes,view.bytes.len - (want_in_block as i64 + 1) * 4) as i64;
+    } else {
+        for step in want_in_block - start_row {
+            if !gs_work::spend(meter,context,1,Poll) { return gs_spool::Row { status: meter.status }; }
+            let row = gs_spill_format::row_at(view.bytes[..p.blocks[block_index].used],offset);
+            if row.status != 0 { return gs_spool::Row { status: row.status }; }
+            offset = row.offset + row.length;
+        }
     }
     let row = gs_spill_format::row_at(view.bytes[..p.blocks[block_index].used],offset);
     if row.status != 0 { return gs_spool::Row { status: row.status }; }

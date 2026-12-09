@@ -21,7 +21,7 @@ const SORT: u8 = 2;
 const MAX_DEPTH: i64 = 4;
 struct Handle { runtime: u64 = 0, invocation: u64 = 0, index: i64 = -1, generation: u64 = 0 }
 struct Result { status: i32 = 0, handle: Handle = Handle {}, subcode: u32 = 0, cleanup_status: i32 = 0 }
-struct Entry { hash: u64 = 0, ordinal: u64 = 0, next: i64 = -1 }
+struct Entry { hash: u64 = 0, ordinal: u64 = 0, next: i64 = -1, key1: i64 = 0, key2: i64 = 0, key_flags: u8 = 0 }
 struct Index {
     active: bool = false, generation: u64 = 0, invocation: u64 = 0,
     owner: gs_memory::Handle = gs_memory::Handle {}, retained: gs_memory::RetainedOwner = gs_memory::RetainedOwner {},
@@ -33,7 +33,7 @@ root struct HashIndex {
     runtime: u64 = 0, broker: u64 = 0,
     indexes: Index[>..] = [], heads: i64[>..] = [], entries: Entry[>..] = []
 }
-struct Cursor { status: i32 = 0, handle: Handle = Handle {}, hash: u64 = 0, next: i64 = -1 }
+struct Cursor { status: i32 = 0, handle: Handle = Handle {}, hash: u64 = 0, next: i64 = -1, key1: i64 = 0, key2: i64 = 0, key_flags: u8 = 0 }
 struct Candidate {
     status: i32 = 0, end: bool = false, ordinal: u64 = 0,
     native_status: i32 = 0, error: gs_native::Error = gs_native::Error {}
@@ -45,7 +45,7 @@ fn index(p: const HashIndex&, h: Handle) -> i64 {
 }
 const DIRECTORY_CHARGE: u64 = 256;
 const HEAD_CHARGE: u64 = 8;
-const JOIN_ENTRY_CHARGE: u64 = 24;
+const JOIN_ENTRY_CHARGE: u64 = 48;
 
 fn admit(b: gs_memory::Broker&, owner: gs_memory::Handle, bytes: u64) -> gs_error::Code {
     let reservation = gs_memory::reserve(b,owner,gs_memory::QUERY,bytes,bytes);
@@ -149,11 +149,113 @@ fn close(b: gs_memory::Broker&, p: HashIndex&, h: Handle&) -> i32 {
     if status != 0 { return status; }
     p.indexes[i].active = false; h = Handle {}; return 0;
 }
-fn link(p: HashIndex&, i: i64, hash: u64, ordinal: u64) {
+fn link_entry(p: HashIndex&, i: i64, entry: Entry) {
     let s = p.indexes[i];
-    let bucket = s.heads + (hash & (s.buckets - 1) as u64) as i64;
-    p.entries[s.entries + s.used] = Entry { hash: hash, ordinal: ordinal, next: p.heads[bucket] };
+    let bucket = s.heads + (entry.hash & (s.buckets - 1) as u64) as i64;
+    p.entries[s.entries + s.used] = Entry { hash: entry.hash, ordinal: entry.ordinal, next: p.heads[bucket],
+        key1: entry.key1, key2: entry.key2, key_flags: entry.key_flags };
     p.heads[bucket] = s.used; p.indexes[i].used += 1;
+}
+fn link(p: HashIndex&, i: i64, hash: u64, ordinal: u64) {
+    link_entry(p,i,Entry { hash: hash, ordinal: ordinal });
+}
+fn mix64(var x: u64) -> u64 {
+    x = (x ^ (x >> 30)) * 13787848793156543929;
+    x = (x ^ (x >> 27)) * 10723151780598845931;
+    return x ^ (x >> 31);
+}
+fn hash_int1(key: i64, is_null: bool, key0: u64, key1: u64) -> u64 {
+    let raw: u64 = if is_null { 0 } else { key as! u64 };
+    let tag: u64 = if is_null { 1 } else { 2 };
+    return mix64(raw ^ key0) ^ mix64(tag ^ key1);
+}
+fn hash_int2(k1: i64, n1: bool, k2: i64, n2: bool, key0: u64, key1: u64) -> u64 {
+    let r1: u64 = if n1 { 0 } else { k1 as! u64 };
+    let r2: u64 = if n2 { 0 } else { k2 as! u64 };
+    let tag: u64 = (if n1 { 1 } else { 2 }) | ((if n2 { 1 } else { 2 }) << 2);
+    return mix64(r1 ^ key0) ^ mix64((r2 ^ key1) + tag * 11400714819323198485);
+}
+fn insert_int1<C,Poll>(p: HashIndex&, h: Handle, key: i64, is_null: bool, ordinal: u64,
+                       meter: gs_work::Meter&, context: C&) -> i32 {
+    let i = index(p,h); if i < 0 { return MISUSE; }
+    let s = p.indexes[i];
+    if is_null && s.mode != gs_equivalence::GROUPING { return 0; }
+    if s.used == s.capacity { return LIMIT; }
+    if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+    let hv = hash_int1(key,is_null,s.key0,s.key1);
+    let flags: u8 = if is_null { 3 } else { 1 };
+    link_entry(p,i,Entry { hash: hv, ordinal: ordinal, key1: if is_null { 0 } else { key }, key_flags: flags });
+    return 0;
+}
+fn begin_int1<C,Poll>(p: const HashIndex&, h: Handle, key: i64, is_null: bool,
+                      meter: gs_work::Meter&, context: C&) -> Cursor {
+    let i = index(p,h); if i < 0 { return Cursor { status: MISUSE }; }
+    let s = p.indexes[i];
+    if !gs_work::spend(meter,context,1,Poll) { return Cursor { status: meter.status }; }
+    if is_null && s.mode != gs_equivalence::GROUPING { return Cursor { handle: h, next: -1 }; }
+    let hv = hash_int1(key,is_null,s.key0,s.key1);
+    let flags: u8 = if is_null { 3 } else { 1 };
+    return Cursor { handle: h, hash: hv, next: p.heads[s.heads + (hv & (s.buckets - 1) as u64) as i64],
+        key1: if is_null { 0 } else { key }, key_flags: flags };
+}
+fn next_int1<C,Poll>(p: const HashIndex&, h: Handle, cursor: Cursor&,
+                     meter: gs_work::Meter&, context: C&) -> Candidate {
+    let i = index(p,h);
+    if i < 0 || cursor.handle.runtime != h.runtime || cursor.handle.invocation != h.invocation ||
+       cursor.handle.index != h.index || cursor.handle.generation != h.generation { return Candidate { status: MISUSE }; }
+    if cursor.status != 0 { return Candidate { status: cursor.status }; }
+    let s = p.indexes[i];
+    while cursor.next >= 0 {
+        if cursor.next >= s.used { return Candidate { status: MISUSE }; }
+        if !gs_work::spend(meter,context,1,Poll) { return Candidate { status: meter.status }; }
+        let entry = p.entries[s.entries + cursor.next]; cursor.next = entry.next;
+        if entry.hash != cursor.hash { continue; }
+        gs_work::count(meter.physical.key_comparisons);
+        if entry.key_flags == cursor.key_flags && entry.key1 == cursor.key1 {
+            return Candidate { ordinal: entry.ordinal };
+        }
+    }
+    return Candidate { end: true };
+}
+fn find_int1<C,Poll>(p: const HashIndex&, h: Handle, key: i64, is_null: bool,
+                     meter: gs_work::Meter&, context: C&) -> Candidate {
+    var cursor = begin_int1(p,h,key,is_null,meter,context,Poll);
+    if cursor.status != 0 { return Candidate { status: cursor.status }; }
+    return next_int1(p,h,cursor,meter,context,Poll);
+}
+fn insert_int2<C,Poll>(p: HashIndex&, h: Handle, k1: i64, n1: bool, k2: i64, n2: bool, ordinal: u64,
+                       meter: gs_work::Meter&, context: C&) -> i32 {
+    let i = index(p,h); if i < 0 { return MISUSE; }
+    let s = p.indexes[i];
+    if (n1 || n2) && s.mode != gs_equivalence::GROUPING { return 0; }
+    if s.used == s.capacity { return LIMIT; }
+    if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+    let hv = hash_int2(k1,n1,k2,n2,s.key0,s.key1);
+    let flags: u8 = (if n1 { 3 } else { 1 }) | (if n2 { 12 } else { 4 });
+    link_entry(p,i,Entry { hash: hv, ordinal: ordinal, key1: if n1 { 0 } else { k1 }, key2: if n2 { 0 } else { k2 }, key_flags: flags });
+    return 0;
+}
+fn find_int2<C,Poll>(p: const HashIndex&, h: Handle, k1: i64, n1: bool, k2: i64, n2: bool,
+                     meter: gs_work::Meter&, context: C&) -> Candidate {
+    let i = index(p,h); if i < 0 { return Candidate { status: MISUSE }; }
+    let s = p.indexes[i];
+    if !gs_work::spend(meter,context,1,Poll) { return Candidate { status: meter.status }; }
+    if (n1 || n2) && s.mode != gs_equivalence::GROUPING { return Candidate { end: true }; }
+    let hv = hash_int2(k1,n1,k2,n2,s.key0,s.key1);
+    let flags: u8 = (if n1 { 3 } else { 1 }) | (if n2 { 12 } else { 4 });
+    let v1 = if n1 { 0 } else { k1 }; let v2 = if n2 { 0 } else { k2 };
+    var cur = p.heads[s.heads + (hv & (s.buckets - 1) as u64) as i64];
+    while cur >= 0 {
+        if cur >= s.used { return Candidate { status: MISUSE }; }
+        if !gs_work::spend(meter,context,1,Poll) { return Candidate { status: meter.status }; }
+        let entry = p.entries[s.entries + cur]; cur = entry.next;
+        if entry.hash != hv { continue; }
+        gs_work::count(meter.physical.key_comparisons);
+        if entry.key_flags == flags && entry.key1 == v1 && entry.key2 == v2 {
+            return Candidate { ordinal: entry.ordinal };
+        }
+    }
+    return Candidate { end: true };
 }
 
 // Resize only the directory. Row values stay in the owning spool and we
@@ -169,7 +271,7 @@ fn rehash<C,Poll>(p: HashIndex&, previous: Handle, replacement: Handle, meter: g
     for i in old.used {
         if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
         let entry = p.entries[old.entries + i];
-        link(p,destination,entry.hash,entry.ordinal);
+        link_entry(p,destination,entry);
     }
     return 0;
 }

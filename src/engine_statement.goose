@@ -250,12 +250,15 @@ fn column_metadata(handle: gs_runtime::Handle, index: i64) -> Metadata {
 }
 fn column(handle: gs_runtime::Handle, index: i64) -> gs_value::ValueResult {
     let i = context_index(handle); if i < 0 || index < 0 { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
-    if gs_engine_runtime::statements.contexts[i].iteration == 2 { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
-    var row = gs_statement_pool::empty(gs_engine_runtime::statements);
-    let status = gs_statement_pool::row(gs_engine_runtime::statements,gs_engine_runtime::broker,pool_handle(i),row);
-    if status != 0 { return gs_value::ValueResult { status: status }; }
-    if index >= row.values.len { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
-    return gs_value::ValueResult { value: row.values[index] };
+    let s .= gs_engine_runtime::statements.contexts[i];
+    if s.iteration == 2 || s.state != gs_statement_pool::ROW { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+    let values = gs_vector_pool::items(s.values);
+    if s.buffered_row > 0 {
+        if index >= s.buffered_cols { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+        return gs_value::ValueResult { value: values[(s.buffered_row - 1) * s.buffered_cols + index] };
+    }
+    if index >= values.len { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+    return gs_value::ValueResult { value: values[index] };
 }
 fn affected_rows(handle: gs_runtime::Handle) -> Count {
     let i = context_index(handle); if i < 0 { return Count { status: gs_memory::MISUSE }; }
@@ -335,6 +338,14 @@ fn advance(handle: gs_runtime::Handle, mode: u8, batch_rows: u64 = 0) -> i32 {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return guarded; }
     let i = context_index(handle,true); if i < 0 { return gs_memory::MISUSE; }
     let s .= gs_engine_runtime::statements.contexts[i]; let c .= gs_engine_runtime::connections.contexts[s.connection.index];
+    if mode == 1 && s.iteration == 1 && s.state == gs_statement_pool::ROW &&
+       s.buffered_row > 0 && s.buffered_row < s.buffered_count &&
+       !gs_c_trace::registered() && s.polling.token == 0 && s.polling.deadline_ns == 0 &&
+       !s.retiring && !c.retiring && !gs_engine_runtime::pager.databases[c.database].retired && !c.native.recovery.retired {
+        s.buffered_row += 1;
+        gs_statement_metrics::record(s.metrics,gs_statement_metrics::Counters { rows_emitted: 1 });
+        return 1;
+    }
     let before = gs_engine_observation::trace(pool_handle(i),gs_c_trace::BEFORE_STEP,0);
     if before != 0 { return diagnostic_status(handle,before,gs_error::EXECUTE); }
     var info = gs_error::Info { phase: gs_error::EXECUTE, effect: s.write_effect };

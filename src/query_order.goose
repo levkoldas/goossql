@@ -28,8 +28,8 @@ const MISUSE: i32 = 1016;
 const MAX_FAN_IN: i64 = 64;
 struct Key { column: i64 = 0, descending: bool = false, nulls_first: bool = false }
 struct Compared { status: i32 = 0, order: i32 = 0 }
-// fast_state: 0 = not cached, 1 = keys[0] is NULL, 2 = keys[0] is non-null scalar in fast_key.
-struct Row { bytes: const u8[:] = "", sequence: u64 = 0, fast_key: i64 = 0, fast_state: u8 = 0 }
+// fast_state/fast_state2: 0 = not cached, 1 = NULL, 2 = non-null scalar in fast_key/fast_key2.
+struct Row { bytes: const u8[:] = "", sequence: u64 = 0, fast_key: i64 = 0, fast_key2: i64 = 0, fast_state: u8 = 0, fast_state2: u8 = 0 }
 struct Head { run: i64 = 0, row: Row = Row {} }
 struct Next { status: i32 = 0, end: bool = false, row: Row = Row {} }
 
@@ -177,6 +177,19 @@ fn compare_validated<C,Poll>(left: Row, right: Row, types: const gs_value::Type[
             return Compared { order: if k0.descending { -raw } else { raw } };
         }
         start = 1;
+        if keys.len > 1 && left.fast_state2 != 0 && right.fast_state2 != 0 {
+            let k1 = keys[1];
+            if left.fast_state2 != right.fast_state2 {
+                let order: i32 = if left.fast_state2 == 1 { if k1.nulls_first { -1 } else { 1 } }
+                    else { if k1.nulls_first { 1 } else { -1 } };
+                return Compared { order: order };
+            }
+            if left.fast_state2 == 2 && left.fast_key2 != right.fast_key2 {
+                let raw: i32 = if left.fast_key2 < right.fast_key2 { -1 } else { 1 };
+                return Compared { order: if k1.descending { -raw } else { raw } };
+            }
+            start = 2;
+        }
     }
     for i in start..keys.len {
         let key = keys[i];
@@ -244,28 +257,396 @@ fn insertion_sort_range<C,Poll>(rows: Row[:], types: const gs_value::Type[:], ke
     }
     return 0;
 }
+fn sort3<C,Poll>(rows: Row[:], a: i64, b: i64, c: i64, types: const gs_value::Type[:], keys: const Key[:],
+                 dir: gs_value::RowDirectory, meter: gs_work::Meter&, context: C&) -> i32 {
+    let c1 = compare_validated(rows[a],rows[b],types,keys,dir,meter,context,Poll);
+    if c1.status != 0 { return c1.status; }
+    if c1.order > 0 { let t = rows[a]; rows[a] = rows[b]; rows[b] = t; }
+    let c2 = compare_validated(rows[b],rows[c],types,keys,dir,meter,context,Poll);
+    if c2.status != 0 { return c2.status; }
+    if c2.order > 0 {
+        let t = rows[b]; rows[b] = rows[c]; rows[c] = t;
+        let c3 = compare_validated(rows[a],rows[b],types,keys,dir,meter,context,Poll);
+        if c3.status != 0 { return c3.status; }
+        if c3.order > 0 { let t2 = rows[a]; rows[a] = rows[b]; rows[b] = t2; }
+    }
+    return 0;
+}
+fn compare_fast_inline(a: const Row&, b: const Row&, k0: Key, k1: Key, k2: Key, nkeys: i64, dir: gs_value::RowDirectory) -> i32 {
+    if a.fast_state != b.fast_state {
+        return if a.fast_state == 1 { if k0.nulls_first { -1 } else { 1 } }
+            else { if k0.nulls_first { 1 } else { -1 } };
+    }
+    if a.fast_state == 2 && a.fast_key != b.fast_key {
+        let raw: i32 = if a.fast_key < b.fast_key { -1 } else { 1 };
+        return if k0.descending { -raw } else { raw };
+    }
+    if nkeys >= 2 {
+        if a.fast_state2 != b.fast_state2 {
+            return if a.fast_state2 == 1 { if k1.nulls_first { -1 } else { 1 } }
+                else { if k1.nulls_first { 1 } else { -1 } };
+        }
+        if a.fast_state2 == 2 && a.fast_key2 != b.fast_key2 {
+            let raw: i32 = if a.fast_key2 < b.fast_key2 { -1 } else { 1 };
+            return if k1.descending { -raw } else { raw };
+        }
+        if nkeys == 3 {
+            let col = k2.column;
+            let an = a.bytes[dir.bitmap + col / 8] & (1 as u8 << (col % 8)) != 0;
+            let bn = b.bytes[dir.bitmap + col / 8] & (1 as u8 << (col % 8)) != 0;
+            if an != bn {
+                return if an { if k2.nulls_first { -1 } else { 1 } } else { if k2.nulls_first { 1 } else { -1 } };
+            }
+            if !an {
+                let av = gs_page::read_u64(a.bytes,dir.values + gs_page::read_u32(a.bytes,8 + col * 4)) as! i64;
+                let bv = gs_page::read_u64(b.bytes,dir.values + gs_page::read_u32(b.bytes,8 + col * 4)) as! i64;
+                if av != bv {
+                    let raw: i32 = if av < bv { -1 } else { 1 };
+                    return if k2.descending { -raw } else { raw };
+                }
+            }
+        }
+    }
+    return if a.sequence < b.sequence { -1 } else if a.sequence > b.sequence { 1 } else { 0 };
+}
+fn sort3_fast(rows: Row[:], a: i64, b: i64, c: i64, k0: Key, k1: Key, k2: Key, nkeys: i64, dir: gs_value::RowDirectory) {
+    if compare_fast_inline(rows[a],rows[b],k0,k1,k2,nkeys,dir) > 0 { let t = rows[a]; rows[a] = rows[b]; rows[b] = t; }
+    if compare_fast_inline(rows[b],rows[c],k0,k1,k2,nkeys,dir) > 0 {
+        let t = rows[b]; rows[b] = rows[c]; rows[c] = t;
+        if compare_fast_inline(rows[a],rows[b],k0,k1,k2,nkeys,dir) > 0 { let t2 = rows[a]; rows[a] = rows[b]; rows[b] = t2; }
+    }
+}
+fn spend_many<C,Poll>(meter: gs_work::Meter&, context: C&, total: u64) -> bool {
+    var rem = total;
+    while rem > 0 {
+        let chunk = if rem > 1024 { 1024 as u64 } else { rem };
+        if !gs_work::spend(meter,context,chunk,Poll) { return false; }
+        rem -= chunk;
+    }
+    return true;
+}
+fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, dir: gs_value::RowDirectory,
+    all_nonnull: bool, meter: gs_work::Meter&, context: C&) -> i32 {
+    let asc_fast = all_nonnull && !k0.descending && (nkeys < 2 || !k1.descending);
+    var sorted = true;
+    var cmps: u64 = 0;
+    var pending_work: u64 = 0;
+    if asc_fast && nkeys == 1 {
+        for i in 1..rows.len {
+            cmps += 1; pending_work += 1;
+            if pending_work == 1024 {
+                if !gs_work::spend(meter,context,1024,Poll) { gs_work::count(meter.physical.key_comparisons,cmps); return meter.status; }
+                pending_work = 0;
+            }
+            let a = rows[i - 1].fast_key; let b = rows[i].fast_key;
+            if a > b || (a == b && rows[i - 1].sequence > rows[i].sequence) { sorted = false; break; }
+        }
+    } else if asc_fast && nkeys == 2 {
+        for i in 1..rows.len {
+            cmps += 1; pending_work += 1;
+            if pending_work == 1024 {
+                if !gs_work::spend(meter,context,1024,Poll) { gs_work::count(meter.physical.key_comparisons,cmps); return meter.status; }
+                pending_work = 0;
+            }
+            let a0 = rows[i - 1].fast_key; let b0 = rows[i].fast_key;
+            if a0 > b0 || (a0 == b0 && (rows[i - 1].fast_key2 > rows[i].fast_key2 ||
+               (rows[i - 1].fast_key2 == rows[i].fast_key2 && rows[i - 1].sequence > rows[i].sequence))) { sorted = false; break; }
+        }
+    } else {
+        for i in 1..rows.len {
+            cmps += 1; pending_work += 1;
+            if pending_work == 1024 {
+                if !gs_work::spend(meter,context,1024,Poll) { gs_work::count(meter.physical.key_comparisons,cmps); return meter.status; }
+                pending_work = 0;
+            }
+            if compare_fast_inline(rows[i - 1],rows[i],k0,k1,k2,nkeys,dir) > 0 { sorted = false; break; }
+        }
+    }
+    gs_work::count(meter.physical.key_comparisons,cmps);
+    if pending_work > 0 && !gs_work::spend(meter,context,pending_work,Poll) { return meter.status; }
+    if sorted { return 0; }
+    var max_depth: i64 = 0; var n = rows.len;
+    while n > 1 { n /= 2; max_depth += 2; }
+    var lo_stack: i64[64] = [0;64]; var hi_stack: i64[64] = [0;64]; var depth_stack: i64[64] = [0;64];
+    var sp: i64 = 1; lo_stack[0] = 0; hi_stack[0] = rows.len; depth_stack[0] = max_depth;
+    while sp > 0 {
+        sp -= 1;
+        let lo = lo_stack[sp]; let hi = hi_stack[sp]; let depth = depth_stack[sp];
+        let len = hi - lo;
+        if len <= 24 {
+            if !gs_work::spend(meter,context,len as u64,Poll) { return meter.status; }
+            var ic: u64 = 0;
+            if asc_fast && nkeys == 1 {
+                for i in lo + 1..hi {
+                    let item = rows[i]; let ik0 = item.fast_key; let iseq = item.sequence; var j = i;
+                    while j > lo {
+                        ic += 1;
+                        let pk = rows[j - 1].fast_key;
+                        if pk < ik0 || (pk == ik0 && rows[j - 1].sequence <= iseq) { break; }
+                        rows[j] = rows[j - 1]; j -= 1;
+                    }
+                    rows[j] = item;
+                }
+            } else if asc_fast && nkeys == 2 {
+                for i in lo + 1..hi {
+                    let item = rows[i]; let ik0 = item.fast_key; let ik1 = item.fast_key2; let iseq = item.sequence; var j = i;
+                    while j > lo {
+                        ic += 1;
+                        let pk0 = rows[j - 1].fast_key;
+                        if pk0 < ik0 || (pk0 == ik0 && (rows[j - 1].fast_key2 < ik1 ||
+                           (rows[j - 1].fast_key2 == ik1 && rows[j - 1].sequence <= iseq))) { break; }
+                        rows[j] = rows[j - 1]; j -= 1;
+                    }
+                    rows[j] = item;
+                }
+            } else if asc_fast && nkeys == 3 {
+                for i in lo + 1..hi {
+                    let item = rows[i]; let ik0 = item.fast_key; let ik1 = item.fast_key2; var j = i;
+                    while j > lo {
+                        ic += 1;
+                        let pk0 = rows[j - 1].fast_key;
+                        if pk0 < ik0 || (pk0 == ik0 && (rows[j - 1].fast_key2 < ik1 ||
+                           (rows[j - 1].fast_key2 == ik1 && compare_fast_inline(rows[j - 1],item,k0,k1,k2,3,dir) <= 0))) { break; }
+                        rows[j] = rows[j - 1]; j -= 1;
+                    }
+                    rows[j] = item;
+                }
+            } else {
+                for i in lo + 1..hi {
+                    let item = rows[i]; var j = i;
+                    while j > lo {
+                        ic += 1;
+                        if compare_fast_inline(rows[j - 1],item,k0,k1,k2,nkeys,dir) <= 0 { break; }
+                        rows[j] = rows[j - 1]; j -= 1;
+                    }
+                    rows[j] = item;
+                }
+            }
+            gs_work::count(meter.physical.key_comparisons,ic);
+            continue;
+        }
+        if depth <= 0 {
+            var hc: u64 = 0;
+            var p = len / 2;
+            while p > 0 {
+                p -= 1;
+                var par = p;
+                while par < len / 2 {
+                    var ch = par * 2 + 1;
+                    if ch + 1 < len {
+                        hc += 1;
+                        if compare_fast_inline(rows[lo + ch],rows[lo + ch + 1],k0,k1,k2,nkeys,dir) < 0 { ch += 1; }
+                    }
+                    hc += 1;
+                    if compare_fast_inline(rows[lo + par],rows[lo + ch],k0,k1,k2,nkeys,dir) >= 0 { break; }
+                    let sv = rows[lo + par]; rows[lo + par] = rows[lo + ch]; rows[lo + ch] = sv;
+                    par = ch;
+                }
+            }
+            var end = len;
+            while end > 1 {
+                end -= 1;
+                let sv = rows[lo]; rows[lo] = rows[lo + end]; rows[lo + end] = sv;
+                var par: i64 = 0;
+                while par < end / 2 {
+                    var ch = par * 2 + 1;
+                    if ch + 1 < end {
+                        hc += 1;
+                        if compare_fast_inline(rows[lo + ch],rows[lo + ch + 1],k0,k1,k2,nkeys,dir) < 0 { ch += 1; }
+                    }
+                    hc += 1;
+                    if compare_fast_inline(rows[lo + par],rows[lo + ch],k0,k1,k2,nkeys,dir) >= 0 { break; }
+                    let sv2 = rows[lo + par]; rows[lo + par] = rows[lo + ch]; rows[lo + ch] = sv2;
+                    par = ch;
+                }
+            }
+            gs_work::count(meter.physical.key_comparisons,hc);
+            if !spend_many(meter,context,hc,Poll) { return meter.status; }
+            continue;
+        }
+        let mid = lo + len / 2; let last = hi - 1;
+        if len >= 128 {
+            sort3_fast(rows,lo,lo + 1,lo + 2,k0,k1,k2,nkeys,dir);
+            sort3_fast(rows,mid - 1,mid,mid + 1,k0,k1,k2,nkeys,dir);
+            sort3_fast(rows,last - 2,last - 1,last,k0,k1,k2,nkeys,dir);
+            sort3_fast(rows,lo + 1,mid,last - 1,k0,k1,k2,nkeys,dir);
+        } else {
+            sort3_fast(rows,lo,mid,last,k0,k1,k2,nkeys,dir);
+        }
+        let pivot = rows[mid];
+        var i = lo; var j = last; var pc: u64 = 0; var pw: u64 = 0;
+        if asc_fast && nkeys == 1 {
+            let pk0 = pivot.fast_key; let pseq = pivot.sequence;
+            while i <= j {
+                while rows[i].fast_key < pk0 || (rows[i].fast_key == pk0 && rows[i].sequence < pseq) { i += 1; pc += 1; pw += 1; }
+                pc += 1; pw += 1;
+                while rows[j].fast_key > pk0 || (rows[j].fast_key == pk0 && rows[j].sequence > pseq) { j -= 1; pc += 1; pw += 1; }
+                pc += 1; pw += 1;
+                if pw >= 1024 {
+                    if !spend_many(meter,context,pw,Poll) { gs_work::count(meter.physical.key_comparisons,pc); return meter.status; }
+                    pw = 0;
+                }
+                if i <= j {
+                    if i < j { let t = rows[i]; rows[i] = rows[j]; rows[j] = t; }
+                    i += 1; j -= 1;
+                }
+            }
+        } else if asc_fast && nkeys == 2 {
+            let pk0 = pivot.fast_key; let pk1 = pivot.fast_key2; let pseq = pivot.sequence;
+            while i <= j {
+                while rows[i].fast_key < pk0 || (rows[i].fast_key == pk0 && (rows[i].fast_key2 < pk1 ||
+                      (rows[i].fast_key2 == pk1 && rows[i].sequence < pseq))) { i += 1; pc += 1; pw += 1; }
+                pc += 1; pw += 1;
+                while rows[j].fast_key > pk0 || (rows[j].fast_key == pk0 && (rows[j].fast_key2 > pk1 ||
+                      (rows[j].fast_key2 == pk1 && rows[j].sequence > pseq))) { j -= 1; pc += 1; pw += 1; }
+                pc += 1; pw += 1;
+                if pw >= 1024 {
+                    if !spend_many(meter,context,pw,Poll) { gs_work::count(meter.physical.key_comparisons,pc); return meter.status; }
+                    pw = 0;
+                }
+                if i <= j {
+                    if i < j { let t = rows[i]; rows[i] = rows[j]; rows[j] = t; }
+                    i += 1; j -= 1;
+                }
+            }
+        } else if asc_fast && nkeys == 3 {
+            let pk0 = pivot.fast_key; let pk1 = pivot.fast_key2;
+            while i <= j {
+                while rows[i].fast_key < pk0 || (rows[i].fast_key == pk0 && (rows[i].fast_key2 < pk1 ||
+                      (rows[i].fast_key2 == pk1 && compare_fast_inline(rows[i],pivot,k0,k1,k2,3,dir) < 0))) { i += 1; pc += 1; pw += 1; }
+                pc += 1; pw += 1;
+                while rows[j].fast_key > pk0 || (rows[j].fast_key == pk0 && (rows[j].fast_key2 > pk1 ||
+                      (rows[j].fast_key2 == pk1 && compare_fast_inline(rows[j],pivot,k0,k1,k2,3,dir) > 0))) { j -= 1; pc += 1; pw += 1; }
+                pc += 1; pw += 1;
+                if pw >= 1024 {
+                    if !spend_many(meter,context,pw,Poll) { gs_work::count(meter.physical.key_comparisons,pc); return meter.status; }
+                    pw = 0;
+                }
+                if i <= j {
+                    if i < j { let t = rows[i]; rows[i] = rows[j]; rows[j] = t; }
+                    i += 1; j -= 1;
+                }
+            }
+        } else {
+            while i <= j {
+                while compare_fast_inline(rows[i],pivot,k0,k1,k2,nkeys,dir) < 0 { i += 1; pc += 1; pw += 1; }
+                pc += 1; pw += 1;
+                while compare_fast_inline(rows[j],pivot,k0,k1,k2,nkeys,dir) > 0 { j -= 1; pc += 1; pw += 1; }
+                pc += 1; pw += 1;
+                if pw >= 1024 {
+                    if !spend_many(meter,context,pw,Poll) { gs_work::count(meter.physical.key_comparisons,pc); return meter.status; }
+                    pw = 0;
+                }
+                if i <= j {
+                    if i < j { let t = rows[i]; rows[i] = rows[j]; rows[j] = t; }
+                    i += 1; j -= 1;
+                }
+            }
+        }
+        gs_work::count(meter.physical.key_comparisons,pc);
+        if pw > 0 && !spend_many(meter,context,pw,Poll) { return meter.status; }
+        let left_end = j + 1; let left_len = left_end - lo; let right_len = hi - i;
+        if left_len > right_len {
+            if left_len > 1 { lo_stack[sp] = lo; hi_stack[sp] = left_end; depth_stack[sp] = depth - 1; sp += 1; }
+            if right_len > 1 { lo_stack[sp] = i; hi_stack[sp] = hi; depth_stack[sp] = depth - 1; sp += 1; }
+        } else {
+            if right_len > 1 { lo_stack[sp] = i; hi_stack[sp] = hi; depth_stack[sp] = depth - 1; sp += 1; }
+            if left_len > 1 { lo_stack[sp] = lo; hi_stack[sp] = left_end; depth_stack[sp] = depth - 1; sp += 1; }
+        }
+    }
+    return 0;
+}
 // Sort admitted row views in place. Payloads never move or copy. On nonzero
 // status metadata may be partially permuted and must not be emitted as sorted.
 fn sort<C,Poll>(rows: Row[:], types: const gs_value::Type[:], keys: const Key[:],
                 meter: gs_work::Meter&, context: C&) -> i32 {
+    return sort_impl(rows,types,keys,false,meter,context,Poll);
+}
+fn sort_trusted<C,Poll>(rows: Row[:], types: const gs_value::Type[:], keys: const Key[:],
+                        meter: gs_work::Meter&, context: C&) -> i32 {
+    return sort_impl(rows,types,keys,true,meter,context,Poll);
+}
+fn sort_impl<C,Poll>(rows: Row[:], types: const gs_value::Type[:], keys: const Key[:], trusted: bool,
+                     meter: gs_work::Meter&, context: C&) -> i32 {
     let valid = validate_keys(types,keys,meter,context,Poll);
     if valid != 0 { return valid; }
     let use_fast = keys.len > 0 && fast_key_tag(types[keys[0].column].tag);
-    for i in rows.len {
-        let checked = directory(rows[i].bytes,types,meter,context,Poll);
-        if checked.status != 0 { return checked.status; }
-        if use_fast {
-            let col = keys[0].column;
-            let decoded = gs_value::decode_field_metered(rows[i].bytes,checked,col,types[col],meter,context,Poll);
-            if decoded.status != 0 { return decoded.status; }
-            rows[i].fast_state = if decoded.value.is_null { 1 } else { 2 };
-            rows[i].fast_key = decoded.value.integer;
-        } else {
-            rows[i].fast_state = 0;
+    let use_fast2 = use_fast && keys.len > 1 && fast_key_tag(types[keys[1].column].tag);
+    let use_fast3 = use_fast2 && keys.len == 3 && types[keys[2].column].tag == gs_value::BIGINT;
+    let dir = fast_directory(types.len);
+    var all_nonnull = use_fast;
+    if trusted && use_fast && types[keys[0].column].tag == gs_value::BIGINT &&
+       (!use_fast2 || types[keys[1].column].tag == gs_value::BIGINT) {
+        let col0 = keys[0].column;
+        let b0 = dir.bitmap + col0 / 8; let m0 = 1 as u8 << (col0 % 8); let o0 = 8 + col0 * 4;
+        let col1 = if use_fast2 { keys[1].column } else { 0 };
+        let b1 = dir.bitmap + col1 / 8; let m1 = 1 as u8 << (col1 % 8); let o1 = 8 + col1 * 4;
+        var pw: u64 = 0;
+        for i in rows.len {
+            pw += 1;
+            if pw == 1024 {
+                if !gs_work::spend(meter,context,1024,Poll) { return meter.status; }
+                pw = 0;
+            }
+            let rb = rows[i].bytes;
+            if rb[b0] & m0 != 0 {
+                rows[i].fast_state = 1; rows[i].fast_key = 0; all_nonnull = false;
+            } else {
+                rows[i].fast_state = 2;
+                rows[i].fast_key = gs_page::read_u64(rb,dir.values + gs_page::read_u32(rb,o0)) as! i64;
+            }
+            if use_fast2 {
+                if rb[b1] & m1 != 0 {
+                    rows[i].fast_state2 = 1; rows[i].fast_key2 = 0; all_nonnull = false;
+                } else {
+                    rows[i].fast_state2 = 2;
+                    rows[i].fast_key2 = gs_page::read_u64(rb,dir.values + gs_page::read_u32(rb,o1)) as! i64;
+                }
+            } else { rows[i].fast_state2 = 0; }
+        }
+        if pw > 0 && !gs_work::spend(meter,context,pw,Poll) { return meter.status; }
+    } else {
+        for i in rows.len {
+            let checked = directory(rows[i].bytes,types,meter,context,Poll);
+            if checked.status != 0 { return checked.status; }
+            if use_fast {
+                let col = keys[0].column;
+                let decoded = gs_value::decode_field_metered(rows[i].bytes,checked,col,types[col],meter,context,Poll);
+                if decoded.status != 0 { return decoded.status; }
+                rows[i].fast_state = if decoded.value.is_null { 1 } else { 2 };
+                rows[i].fast_key = decoded.value.integer;
+                if decoded.value.is_null { all_nonnull = false; }
+                if use_fast2 {
+                    let col2 = keys[1].column;
+                    let d2 = gs_value::decode_field_metered(rows[i].bytes,checked,col2,types[col2],meter,context,Poll);
+                    if d2.status != 0 { return d2.status; }
+                    rows[i].fast_state2 = if d2.value.is_null { 1 } else { 2 };
+                    rows[i].fast_key2 = d2.value.integer;
+                    if d2.value.is_null { all_nonnull = false; }
+                } else {
+                    rows[i].fast_state2 = 0;
+                }
+            } else {
+                rows[i].fast_state = 0;
+                rows[i].fast_state2 = 0;
+            }
         }
     }
     if rows.len <= 1 { return 0; }
-    let dir = fast_directory(types.len);
+    if (keys.len == 1 && use_fast) || (keys.len == 2 && use_fast2) || use_fast3 {
+        let k1 = if keys.len >= 2 { keys[1] } else { Key {} };
+        let k2 = if keys.len == 3 { keys[2] } else { Key {} };
+        return sort_fast_rows(rows,keys[0],k1,k2,keys.len,dir,all_nonnull,meter,context,Poll);
+    }
+    // O(N) natural-run check: already-sorted input completes in N-1 comparisons.
+    var sorted = true;
+    for i in 1..rows.len {
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+        let cmp = compare_validated(rows[i - 1],rows[i],types,keys,dir,meter,context,Poll);
+        if cmp.status != 0 { return cmp.status; }
+        if cmp.order > 0 { sorted = false; break; }
+    }
+    if sorted { return 0; }
     var max_depth: i64 = 0;
     var n = rows.len;
     while n > 1 { n /= 2; max_depth += 2; }
@@ -290,44 +671,48 @@ fn sort<C,Poll>(rows: Row[:], types: const gs_value::Type[:], keys: const Key[:]
         }
         let mid = lo + len / 2;
         let last = hi - 1;
-        let c1 = compare_validated(rows[lo],rows[mid],types,keys,dir,meter,context,Poll);
-        if c1.status != 0 { return c1.status; }
-        if c1.order > 0 { let t = rows[lo]; rows[lo] = rows[mid]; rows[mid] = t; }
-        let c2 = compare_validated(rows[mid],rows[last],types,keys,dir,meter,context,Poll);
-        if c2.status != 0 { return c2.status; }
-        if c2.order > 0 {
-            let t = rows[mid]; rows[mid] = rows[last]; rows[last] = t;
-            let c3 = compare_validated(rows[lo],rows[mid],types,keys,dir,meter,context,Poll);
-            if c3.status != 0 { return c3.status; }
-            if c3.order > 0 { let t2 = rows[lo]; rows[lo] = rows[mid]; rows[mid] = t2; }
+        // Tukey's Ninther for len >= 128, median-of-3 otherwise.
+        if len >= 128 {
+            let s1 = sort3(rows,lo,lo + 1,lo + 2,types,keys,dir,meter,context,Poll); if s1 != 0 { return s1; }
+            let s2 = sort3(rows,mid - 1,mid,mid + 1,types,keys,dir,meter,context,Poll); if s2 != 0 { return s2; }
+            let s3 = sort3(rows,last - 2,last - 1,last,types,keys,dir,meter,context,Poll); if s3 != 0 { return s3; }
+            let s4 = sort3(rows,lo + 1,mid,last - 1,types,keys,dir,meter,context,Poll); if s4 != 0 { return s4; }
+        } else {
+            let s0 = sort3(rows,lo,mid,last,types,keys,dir,meter,context,Poll); if s0 != 0 { return s0; }
         }
         let pivot = rows[mid];
-        // 3-way Dutch National Flag partition handles equal-key bursts cleanly.
-        var lt = lo; var i = lo; var gt = last;
-        while i <= gt {
-            if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
-            let cmp = compare_validated(rows[i],pivot,types,keys,dir,meter,context,Poll);
-            if cmp.status != 0 { return cmp.status; }
-            if cmp.order < 0 {
-                let t = rows[lt]; rows[lt] = rows[i]; rows[i] = t;
-                lt += 1; i += 1;
-            } else if cmp.order > 0 {
-                let t = rows[i]; rows[i] = rows[gt]; rows[gt] = t;
-                gt -= 1;
-            } else {
+        // Hoare 2-way partition balances equal-key runs and never rotates sorted tails.
+        var i = lo; var j = last;
+        while i <= j {
+            loop {
+                if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+                let cmp = compare_validated(rows[i],pivot,types,keys,dir,meter,context,Poll);
+                if cmp.status != 0 { return cmp.status; }
+                if cmp.order >= 0 { break; }
                 i += 1;
             }
+            loop {
+                if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+                let cmp = compare_validated(rows[j],pivot,types,keys,dir,meter,context,Poll);
+                if cmp.status != 0 { return cmp.status; }
+                if cmp.order <= 0 { break; }
+                j -= 1;
+            }
+            if i <= j {
+                if i < j { let t = rows[i]; rows[i] = rows[j]; rows[j] = t; }
+                i += 1; j -= 1;
+            }
         }
-        let left_len = lt - lo;
-        let right_start = gt + 1;
-        let right_len = hi - right_start;
+        let left_end = j + 1;
+        let left_len = left_end - lo;
+        let right_len = hi - i;
         // Push larger partition first so stack depth stays <= log2(N) < 64.
         if left_len > right_len {
-            if left_len > 1 { lo_stack[sp] = lo; hi_stack[sp] = lt; depth_stack[sp] = depth - 1; sp += 1; }
-            if right_len > 1 { lo_stack[sp] = right_start; hi_stack[sp] = hi; depth_stack[sp] = depth - 1; sp += 1; }
+            if left_len > 1 { lo_stack[sp] = lo; hi_stack[sp] = left_end; depth_stack[sp] = depth - 1; sp += 1; }
+            if right_len > 1 { lo_stack[sp] = i; hi_stack[sp] = hi; depth_stack[sp] = depth - 1; sp += 1; }
         } else {
-            if right_len > 1 { lo_stack[sp] = right_start; hi_stack[sp] = hi; depth_stack[sp] = depth - 1; sp += 1; }
-            if left_len > 1 { lo_stack[sp] = lo; hi_stack[sp] = lt; depth_stack[sp] = depth - 1; sp += 1; }
+            if right_len > 1 { lo_stack[sp] = i; hi_stack[sp] = hi; depth_stack[sp] = depth - 1; sp += 1; }
+            if left_len > 1 { lo_stack[sp] = lo; hi_stack[sp] = left_end; depth_stack[sp] = depth - 1; sp += 1; }
         }
     }
     return 0;

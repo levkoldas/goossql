@@ -46,7 +46,7 @@ struct IndexChoice {
 const MAX_OR_BRANCHES: i64 = 8;
 const MAX_HASH_KEYS: i64 = 32;
 struct JoinKeys {
-    left: i64[MAX_HASH_KEYS] = [-1;MAX_HASH_KEYS], right: i64[MAX_HASH_KEYS] = [-1;MAX_HASH_KEYS], count: i64 = 0
+    left: i64[MAX_HASH_KEYS] = [-1;MAX_HASH_KEYS], right: i64[MAX_HASH_KEYS] = [-1;MAX_HASH_KEYS], count: i64 = 0, exact: bool = true
 }
 const JOIN_RELATIONS: i64 = gs_query_join_search::MAX_RELATIONS;
 const JOIN_SHAPES: i64 = JOIN_RELATIONS * 2 - 1;
@@ -2917,22 +2917,24 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
     recursive fn equality_keys<C,Poll>(ast: i64, left: gs_relational::Span, right: gs_relational::Span,
         keys: JoinKeys&, meter: gs_work::Meter&, context: C&) {
         let id = unwrapped(ast);
-        if id < 0 || keys.count == MAX_HASH_KEYS || !charge(meter,context,Poll) { return; }
+        if id < 0 || keys.count == MAX_HASH_KEYS || !charge(meter,context,Poll) { keys.exact = false; return; }
         let op = index_operator(id,meter,context,Poll);
         if op == gs_expression::BOOLEAN_AND {
             equality_keys(child(id,0),left,right,keys,meter,context,Poll);
             equality_keys(child(id,1),left,right,keys,meter,context,Poll);
         } else if op == gs_expression::EQUAL {
             let a = bound_column(child(id,0)); let b = bound_column(child(id,1));
-            if a < 0 || b < 0 || !gs_equivalence::compatible(plan.fields[a].descriptor,plan.fields[b].descriptor) { return; }
+            if a < 0 || b < 0 || !gs_equivalence::compatible(plan.fields[a].descriptor,plan.fields[b].descriptor) { keys.exact = false; return; }
             var l = a; var r = b;
             if !join_field(left,l,meter,context,Poll) {
                 l = b; r = a;
-                if !join_field(left,l,meter,context,Poll) { return; }
+                if !join_field(left,l,meter,context,Poll) { keys.exact = false; return; }
             }
-            if !join_field(right,r,meter,context,Poll) { return; }
+            if !join_field(right,r,meter,context,Poll) { keys.exact = false; return; }
             for i in keys.count { if keys.left[i] == l && keys.right[i] == r { return; } }
             keys.left[keys.count] = l; keys.right[keys.count] = r; keys.count += 1;
+        } else {
+            keys.exact = false;
         }
     }
 
@@ -2986,6 +2988,9 @@ fn prepare_owned_metered<C,Poll>(sql: const u8[:], manifest: const u8[:], schema
                 for key in keys.right[..keys.count] { append(plan.ids,17,key); }
                 join.right_keys = ids(first_right);
                 join.predicate_keys = true;
+                join.keys_exact = keys.exact;
+            } else {
+                join.keys_exact = true;
             }
             join.access_path = gs_relational::HASH;
             plan.joins[item.spec] = join;

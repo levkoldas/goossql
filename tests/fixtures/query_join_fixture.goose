@@ -234,7 +234,7 @@ fn interrupted_directory() {
     assert(limited.status == gs_work::LIMIT && meter.status == gs_work::LIMIT && limited.handle.runtime == 0 && counters.live == 0);
     meter = gs_work::unlimited();
     var h = gs_query_join::open(b,pool,owner,2492,3,2,512,19,23,gs_equivalence::GROUPING,meter,context,poll).handle;
-    assert(h.runtime != 0 && counters.retained == retained + 48);
+    assert(h.runtime != 0 && counters.retained == retained + 2 * gs_query_join::JOIN_ENTRY_CHARGE);
     var bytes: u8[64] = [0;64]; var scratch: gs_value::Value[1] = [gs_value::Value {}];
     let key = encode(13,false,bytes);
     let empty = gs_query_join::begin(pool,h,key,TYPES,COLUMN,scratch,meter,context,poll);

@@ -142,9 +142,31 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
     let s .= gs_engine_runtime::statements.contexts[i];
     if (s.state != gs_statement_pool::READY && s.state != gs_statement_pool::ROW) || !s.read_counted || s.cursor.pool == 0 || s.spill.pool == 0 {
         return Result { diagnostic: gs_query_execute::Diagnostic { status: gs_memory::MISUSE } }; }
+    if batch_rows == 0 && s.state == gs_statement_pool::ROW && s.buffered_row > 0 && s.buffered_row < s.buffered_count {
+        s.buffered_row += 1;
+        return Result {};
+    }
+    if s.buffered_done {
+        gs_vector_pool::clear(s.values,gs_engine_runtime::broker);
+        s.buffered_row = 0; s.buffered_count = 0; s.buffered_cols = 0; s.buffered_done = false;
+        s.state = gs_statement_pool::DONE;
+        return close(h);
+    }
     s.source_options = options; s.host_policy = policy;
-    var status = gs_statement_pool::clear_output(gs_engine_runtime::statements,gs_engine_runtime::broker,h);
-    if status == 0 { status = generations(i); }
+    if s.buffered_done {
+        gs_vector_pool::clear(s.values,gs_engine_runtime::broker);
+        if s.bytes.len != 0 { gs_vector_pool::clear(s.bytes,gs_engine_runtime::broker); }
+        s.buffered_row = 0; s.buffered_count = 0; s.buffered_cols = 0; s.buffered_done = false;
+        s.state = gs_statement_pool::DONE;
+        return close(h);
+    }
+    gs_vector_pool::clear(s.values,gs_engine_runtime::broker);
+    if s.bytes.len != 0 { gs_vector_pool::clear(s.bytes,gs_engine_runtime::broker); }
+    s.source_batch = gs_query_execute::SourceBatch {};
+    s.output_admitted = false; s.output_fields = 0;
+    s.buffered_row = 0; s.buffered_count = 0; s.buffered_cols = 0; s.buffered_done = false;
+    if s.state == gs_statement_pool::ROW { s.state = gs_statement_pool::READY; }
+    var status = generations(i);
     if status == 0 { status = gs_plan_store::view(gs_engine_runtime::plans,gs_engine_runtime::broker,s.plan,gs_engine_runtime::current_plan); }
     let plan .= gs_engine_runtime::current_plan;
     var tables = gs_table_schema_pool::empty(gs_engine_runtime::table_schemas);
@@ -172,7 +194,7 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
     // closes. Slab growth by another statement does not move an active block.
     // Retain only the decoded value directory; Arrow still owns exported data.
     if !gs_work::poll(s.work,s.polling,gs_polling::poll) { status = s.work.status; }
-    if status == 0 {
+    if status == 0 && gs_vector_pool::capacity(s.values) < fields.count {
         let admitted = gs_vector_pool::reserve_checked_metered(s.values,gs_engine_runtime::statement_accounting.values,
             gs_engine_runtime::broker,fields.count,s.work,s.polling,gs_polling::poll);
         status = admitted.status;
@@ -185,14 +207,90 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
     if status == 0 { status = borrowed.status; }
     if status == 0 {
         let bytes = borrowed.bytes[..row.bytes.len];
-        let directory = gs_value::validate_directory_metered(bytes,s.work,s.polling,gs_polling::poll);
+        let directory = if !s.execution_options.reference {
+            gs_query_order::fast_directory(fields.count)
+        } else { gs_value::validate_directory_metered(bytes,s.work,s.polling,gs_polling::poll) };
         status = directory.status;
         if status == 0 && directory.fields != fields.count { status = gs_value::TYPE; }
+        var all_bigint = !s.execution_options.reference && fields.count >= 1 && fields.count <= 8;
         for j in fields.count {
             if status != 0 { break; }
             let descriptor = plan.fields[plan.ids[fields.start + j]].descriptor;
-            let decoded = gs_value::decode_field_metered(bytes,directory,j,descriptor,s.work,s.polling,gs_polling::poll);
-            status = decoded.status; if status == 0 { gs_vector_pool::push_reserved(s.values,decoded.value); }
+            if !s.execution_options.reference && descriptor.tag == gs_value::BIGINT &&
+               descriptor.precision == 0 && descriptor.scale == 0 && descriptor.collation == 0 {
+                let is_null = bytes[directory.bitmap + j / 8] & (1 as u8 << (j % 8)) != 0;
+                let integer = if is_null { 0 } else {
+                    gs_page::read_u64(bytes,directory.values + gs_page::read_u32(bytes,8 + j * 4)) as! i64
+                };
+                gs_vector_pool::push_reserved(s.values,gs_value::Value { descriptor: descriptor, is_null: is_null, integer: integer });
+            } else {
+                all_bigint = false;
+                let decoded = gs_value::decode_field_metered(bytes,directory,j,descriptor,s.work,s.polling,gs_polling::poll);
+                status = decoded.status; if status == 0 { gs_vector_pool::push_reserved(s.values,decoded.value); }
+            }
+        }
+        if status == 0 && all_bigint && batch_rows == 0 && s.iteration == 1 && !gs_c_trace::registered() &&
+           s.polling.token == 0 && s.polling.deadline_ns == 0 && s.work.remaining > 131072 {
+            let x .= gs_engine_runtime::executions.contexts[xi];
+            var r_id = plan.root;
+            var use_proj_map = false;
+            if plan.nodes[r_id].kind == gs_relational::PROJECT &&
+               (x.states[r_id].forward_row || x.states[r_id].fast_proj) {
+                use_proj_map = x.states[r_id].fast_proj;
+                r_id = plan.nodes[r_id].left;
+            }
+            if r_id >= 0 && plan.nodes[r_id].kind == gs_relational::SORT && x.states[r_id].phase == 1 &&
+               x.states[r_id].sort_direct && x.states[r_id].sort_identity &&
+               gs_query_sort::is_in_memory(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort) {
+                let target_vals = 256 * fields.count;
+                var can_buf = gs_vector_pool::capacity(s.values) >= target_vals;
+                if !can_buf && gs_memory::available(gs_engine_runtime::broker,h.owner,gs_memory::QUERY) >= target_vals as u64 * 96 + 8192 {
+                    let grew = gs_vector_pool::reserve_checked_metered(s.values,gs_engine_runtime::statement_accounting.values,
+                        gs_engine_runtime::broker,target_vals,s.work,s.polling,gs_polling::poll);
+                    can_buf = grew.status == 0;
+                }
+                if can_buf {
+                    let span = gs_query_sort::pop_in_memory(gs_engine_runtime::broker,gs_engine_runtime::sorts,
+                        x.states[r_id].sort,255,s.work,s.polling,gs_polling::poll);
+                    if span.status != 0 { status = span.status; }
+                    else {
+                        let fdir = gs_query_order::fast_directory(span.fields);
+                        let bigint_desc = gs_value::Type {};
+                        let srows = gs_engine_runtime::sorts.rows[span.start..span.start + span.count];
+                        if use_proj_map {
+                            let fmap = x.states[plan.root].fast_cols;
+                            for r in span.count {
+                                let nb = srows[r].bytes;
+                                for j in fields.count {
+                                    let c = fmap[j];
+                                    let is_null = nb[fdir.bitmap + c / 8] & (1 as u8 << (c % 8)) != 0;
+                                    let integer = if is_null { 0 } else {
+                                        gs_page::read_u64(nb,fdir.values + gs_page::read_u32(nb,8 + c * 4)) as! i64
+                                    };
+                                    gs_vector_pool::push_reserved(s.values,gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer });
+                                }
+                            }
+                        } else {
+                            for r in span.count {
+                                let nb = srows[r].bytes;
+                                for j in fields.count {
+                                    let is_null = nb[fdir.bitmap + j / 8] & (1 as u8 << (j % 8)) != 0;
+                                    let integer = if is_null { 0 } else {
+                                        gs_page::read_u64(nb,fdir.values + gs_page::read_u32(nb,8 + j * 4)) as! i64
+                                    };
+                                    gs_vector_pool::push_reserved(s.values,gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer });
+                                }
+                            }
+                        }
+                        x.states[r_id].row += span.count as u64;
+                        if span.done {
+                            x.states[r_id].done = true;
+                            s.buffered_done = true;
+                        }
+                        s.buffered_row = 1; s.buffered_count = 1 + span.count; s.buffered_cols = fields.count;
+                    }
+                }
+            }
         }
     }
     if status != 0 {
