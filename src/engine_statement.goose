@@ -15,8 +15,39 @@ fn pool_handle(index: i64) -> gs_statement_pool::Handle {
     let slot .= gs_engine_runtime::statements.slots[index];
     return gs_statement_pool::Handle { gs_engine_runtime::statements.identity,index,slot.generation,slot.owner };
 }
+var cached_stmt_token: i64 = -1;
+var cached_stmt_index: i64 = -1;
 fn context_index(handle: gs_runtime::Handle, cleanup: bool = false) -> i64 {
     if gs_engine_connection::check_access() != 0 { return -1; }
+    let ct = cached_stmt_token; let ci0 = cached_stmt_index;
+    if handle.runtime_id != 0 && handle.object_id != 0 &&
+       gs_engine_runtime::runtime.identity == handle.runtime_id && !gs_engine_runtime::runtime.closed &&
+       gs_engine_runtime::statements.ready && !gs_engine_runtime::statements.closed &&
+       gs_engine_runtime::connections.ready && !gs_engine_runtime::connections.closed &&
+       ct >= 0 && ct < gs_engine_runtime::runtime.slots.len &&
+       ci0 >= 0 && ci0 < gs_engine_runtime::statements.slots.len {
+        let rslot .= gs_engine_runtime::runtime.slots[ct];
+        if rslot.token == handle.object_id && rslot.kind == gs_runtime::STATEMENT && rslot.context == ci0 {
+            let pslot .= gs_engine_runtime::statements.slots[ci0];
+            if pslot.active && pslot.generation == rslot.pool_generation &&
+               gs_memory::same(pslot.owner,rslot.owner) {
+                let s .= gs_engine_runtime::statements.contexts[ci0];
+                if gs_engine_connection::same_public(s.public_handle,handle) &&
+                   (cleanup || !s.retiring) && s.connection.index >= 0 &&
+                   s.connection.index < gs_engine_runtime::connections.slots.len {
+                    let cslot .= gs_engine_runtime::connections.slots[s.connection.index];
+                    if cslot.active && cslot.generation == s.connection.generation &&
+                       gs_memory::same(cslot.owner,s.connection.owner) {
+                        let cc .= gs_engine_runtime::connections.contexts[s.connection.index];
+                        if (cleanup || !cc.retiring) && rslot.connection_token == cc.public_handle.object_id &&
+                           cc.public_handle.runtime_id == handle.runtime_id {
+                            return ci0;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let token = gs_runtime::statement_index(gs_engine_runtime::runtime,handle); if token < 0 { return -1; }
     let slot .= gs_engine_runtime::runtime.slots[token]; let index = slot.context;
     if index < 0 || index >= gs_engine_runtime::statements.contexts.len { return -1; }
@@ -29,6 +60,7 @@ fn context_index(handle: gs_runtime::Handle, cleanup: bool = false) -> i64 {
     if ci < 0 || (!cleanup && gs_engine_runtime::connections.contexts[ci].retiring) { return -1; }
     let parent = gs_engine_runtime::connections.contexts[ci].public_handle;
     if slot.connection_token != parent.object_id || parent.runtime_id != handle.runtime_id { return -1; }
+    cached_stmt_token = token; cached_stmt_index = index;
     return index;
 }
 fn begin_budget(index: i64) -> i32 {

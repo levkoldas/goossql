@@ -407,6 +407,7 @@ fn committed_read(s: Store&, b: gs_memory::Broker&, db: i64, id: u64, output: u8
 }
 fn state(s: Store&, b: gs_memory::Broker&, db: i64) -> gs_format::StateResult {
     if !valid(s,db) || gs_memory::connection_index(b,s.databases[db].owner) < 0 { return gs_format::StateResult { status: MISUSE }; }
+    if s.databases[db].dirty_head < 0 { return gs_format::StateResult { state: s.databases[db].committed_state }; }
     let slot = lookup(s,db,1);
     if s.databases[db].work.status != OK { return gs_format::StateResult { status: s.databases[db].work.status }; }
     if slot < 0 || s.pages[slot].overlay < 0 { return gs_format::StateResult { state: s.databases[db].committed_state }; }
@@ -454,6 +455,10 @@ fn with_tree_page_view<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u
         if !spend(s,db,1) { return d.work.status; }
         return Visit(context,s.frames[leaf.frame].bytes[..],leaf.header);
     }
+    if d.dirty_head < 0 && d.native {
+        if id >= d.committed_count { return CORRUPT; }
+        return with_committed_tree(s,b,db,id,scan,context,tree_kind,tree_owner,Visit);
+    }
     let st = state(s,b,db); if st.status != OK { return st.status; }
     if id >= st.state.page_count { return CORRUPT; }
     let slot = lookup(s,db,id);
@@ -462,7 +467,7 @@ fn with_tree_page_view<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u
     var sequence = st.state.sequence;
     if frame < 0 {
         if id >= d.committed_count { return CORRUPT; }
-        if !reuse { return with_committed_tree(s,b,db,id,scan,context,tree_kind,tree_owner,Visit); }
+        if d.native { return with_committed_tree(s,b,db,id,scan,context,tree_kind,tree_owner,Visit); }
         if slot < 0 || s.pages[slot].committed < 0 { return CORRUPT; }
         frame = s.pages[slot].committed; sequence = d.committed_sequence;
     }

@@ -36,6 +36,7 @@ root struct HashIndex {
 struct Cursor { status: i32 = 0, handle: Handle = Handle {}, hash: u64 = 0, next: i64 = -1, key1: i64 = 0, key2: i64 = 0, key_flags: u8 = 0 }
 struct Candidate {
     status: i32 = 0, end: bool = false, ordinal: u64 = 0,
+    val: i64 = 0, val_null: bool = false,
     native_status: i32 = 0, error: gs_native::Error = gs_native::Error {}
 }
 fn index(p: const HashIndex&, h: Handle) -> i64 {
@@ -187,6 +188,18 @@ fn insert_int1<C,Poll>(p: HashIndex&, h: Handle, key: i64, is_null: bool, ordina
     link_entry(p,i,Entry { hash: hv, ordinal: ordinal, key1: if is_null { 0 } else { key }, key_flags: flags });
     return 0;
 }
+fn insert_int1_val<C,Poll>(p: HashIndex&, h: Handle, key: i64, is_null: bool, val: i64, val_null: bool, ordinal: u64,
+                           meter: gs_work::Meter&, context: C&) -> i32 {
+    let i = index(p,h); if i < 0 { return MISUSE; }
+    let s = p.indexes[i];
+    if is_null && s.mode != gs_equivalence::GROUPING { return 0; }
+    if s.used == s.capacity { return LIMIT; }
+    if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+    let hv = hash_int1(key,is_null,s.key0,s.key1);
+    let flags: u8 = (if is_null { 3 } else { 1 }) | (if val_null { 12 } else { 4 });
+    link_entry(p,i,Entry { hash: hv, ordinal: ordinal, key1: if is_null { 0 } else { key }, key2: if val_null { 0 } else { val }, key_flags: flags });
+    return 0;
+}
 fn begin_int1<C,Poll>(p: const HashIndex&, h: Handle, key: i64, is_null: bool,
                       meter: gs_work::Meter&, context: C&) -> Cursor {
     let i = index(p,h); if i < 0 { return Cursor { status: MISUSE }; }
@@ -211,8 +224,8 @@ fn next_int1<C,Poll>(p: const HashIndex&, h: Handle, cursor: Cursor&,
         let entry = p.entries[s.entries + cursor.next]; cursor.next = entry.next;
         if entry.hash != cursor.hash { continue; }
         gs_work::count(meter.physical.key_comparisons);
-        if entry.key_flags == cursor.key_flags && entry.key1 == cursor.key1 {
-            return Candidate { ordinal: entry.ordinal };
+        if (entry.key_flags & 3) == (cursor.key_flags & 3) && entry.key1 == cursor.key1 {
+            return Candidate { ordinal: entry.ordinal, val: entry.key2, val_null: (entry.key_flags & 8) != 0 };
         }
     }
     return Candidate { end: true };

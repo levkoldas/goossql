@@ -134,7 +134,8 @@ struct State {
     agg_base: i64 = 0, agg_groups: i64 = 0, agg_capacity: i64 = 0,
     agg_overflow: bool = false, agg_streaming: bool = false,
     sort_direct: bool = false, sort_identity: bool = false,
-    agg_int1: bool = false, join_int1: bool = false,
+    flat_active: bool = false, flat_count: i64 = 0, flat_cap: i64 = 0,
+    agg_int1: bool = false, join_int1: bool = false, join_inline_col: i8 = -1,
     distinct_int: u8 = 0, window_stream: bool = false,
     fast_proj: bool = false, fast_join_map: bool = false, fast_cols: i8[8] = [0;8],
     batch_pos: i64 = 0, batch_rows: i64 = 0, batch_cols: i64 = 0, batch_stride: i64 = 0, batch_scan: i64 = -1
@@ -2877,162 +2878,401 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 }
                 x.states[state].sort_direct = true;
                 x.states[state].sort_identity = ident;
+                var top_k_init = false;
+                for parent in plan.nodes.len {
+                    let consumer = plan.nodes[parent];
+                    if consumer.kind == gs_relational::LIMIT && consumer.left == node_id && x.states[base + parent].phase != 0 {
+                        top_k_init = true;
+                    }
+                }
+                let fs_init = (child_fields.count + 1) * 8;
+                let fm_init = if !top_k_init && is_bigint_only(child_fields) &&
+                    specification.terms.count >= 1 && specification.terms.count <= 2 && x.states[state].scratch.pool == 0 {
+                    let per_row = fs_init as u64 + gs_query_sort::ROW_CHARGE;
+                    let by_opt = x.options.memory_bytes as u64 / per_row;
+                    let max_slab = (x.options.memory_bytes as u64 / 2) / fs_init as u64;
+                    let m = min(by_opt, max_slab);
+                    if m >= 64 { m as i64 } else { 0 }
+                } else { 0 };
+                x.states[state].flat_active = fm_init >= 64;
+                x.states[state].flat_count = 0; x.states[state].flat_cap = 0;
             }
             x.states[state].phase = 10;
         }
         if x.states[state].phase == 10 {
             if x.states[state].sort_direct {
+                let cols = child_fields.count;
+                var top_k_parent = false;
+                var top_k_limit: u64 = gs_query_rows::MAX_ROWS;
+                for parent in plan.nodes.len {
+                    let consumer = plan.nodes[parent];
+                    if consumer.kind == gs_relational::LIMIT && consumer.left == node_id && x.states[base + parent].phase != 0 {
+                        top_k_parent = true;
+                        top_k_limit = x.states[base + parent].limit + x.states[base + parent].offset;
+                    }
+                }
+                let flat_stride = (cols + 1) * 8;
+                let flat_max_rows = if x.states[state].flat_active {
+                    let per_row = flat_stride as u64 + gs_query_sort::ROW_CHARGE;
+                    let by_opt = x.options.memory_bytes as u64 / per_row;
+                    let max_slab = (x.options.memory_bytes as u64 / 2) / flat_stride as u64;
+                    let m = min(by_opt, max_slab);
+                    if m >= 64 { m as i64 } else { 0 }
+                } else { 0 };
+                fn drain_flat() -> i32 {
+                    if x.states[state].scratch.pool != 0 && x.states[state].flat_count > 0 {
+                        var dv: i64[8] = [0;8]; var dp: u8[8] = [0;8]; var drb: u8[128] = [0;128];
+                        for r in x.states[state].flat_count {
+                            let fv = gs_slab::view(p,b,x.states[state].scratch);
+                            if fv.status != 0 { return fail(fv.status); }
+                            let rbase = r * flat_stride;
+                            let pm = gs_page::read_u64(fv.bytes,rbase + cols * 8);
+                            for c in cols {
+                                let pr = (pm & (1 as u64 << c)) != 0;
+                                dp[c] = if pr { 1 } else { 0 };
+                                dv[c] = if pr { gs_page::read_u64(fv.bytes,rbase + c * 8) as! i64 } else { 0 };
+                            }
+                            let len = encode_bigint_row(drb,dv,dp,cols);
+                            let sv = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                                drb[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                            if sv != 0 { return sv; }
+                        }
+                    }
+                    if x.states[state].scratch.pool != 0 {
+                        let rel = gs_slab::release(p,b,x.states[state].scratch);
+                        if rel != 0 { return fail(rel); }
+                    }
+                    x.states[state].flat_active = false; x.states[state].flat_count = 0; x.states[state].flat_cap = 0;
+                    return 0;
+                }
+                fn ensure_flat_room(need: i64) -> i32 {
+                    if !x.states[state].flat_active || x.states[state].flat_count + need <= x.states[state].flat_cap { return 0; }
+                    if x.states[state].flat_count + need > flat_max_rows { return drain_flat(); }
+                    var next_cap = if x.states[state].flat_cap == 0 { 256 as i64 } else { x.states[state].flat_cap * 2 };
+                    while next_cap < x.states[state].flat_count + need { next_cap *= 2; }
+                    if next_cap > flat_max_rows { next_cap = flat_max_rows; }
+                    let alloc = gs_slab::allocate_checked(p,b,x.owner,gs_memory::QUERY,gs_slab::BYTES,next_cap * flat_stride,gs_memory::Handle {},false);
+                    if alloc.status != 0 {
+                        if alloc.status == LIMIT { return drain_flat(); }
+                        return fail(alloc.status);
+                    }
+                    if x.states[state].scratch.pool == 0 {
+                        x.states[state].scratch = alloc.handle;
+                    } else {
+                        x.growth = alloc.handle;
+                        if x.states[state].flat_count > 0 {
+                            let old_v = gs_slab::view(p,b,x.states[state].scratch);
+                            if old_v.status != 0 { return fail(old_v.status); }
+                            let dst_v = gs_slab::view(p,b,x.growth);
+                            if dst_v.status != 0 { return fail(dst_v.status); }
+                            let words = x.states[state].flat_count * (cols + 1);
+                            var wrem = x.states[state].flat_count as u64;
+                            while wrem > 0 {
+                                let wc = if wrem > 1024 { 1024 as u64 } else { wrem };
+                                if !gs_work::spend(meter,context,wc,Poll) { return fail(meter.status); }
+                                wrem -= wc;
+                            }
+                            for w in words {
+                                gs_page::write_u64(dst_v.bytes,w * 8,gs_page::read_u64(old_v.bytes,w * 8));
+                            }
+                        }
+                        let rel = gs_slab::release(p,b,x.states[state].scratch);
+                        if rel != 0 { return fail(rel); }
+                        x.states[state].scratch = x.growth; x.growth = gs_slab::Handle {};
+                    }
+                    x.states[state].flat_cap = next_cap;
+                    return 0;
+                }
+                fn append_flat(vals: const i64[:], pres: const u8[:], row_buf: u8[:]) -> i32 {
+                    if x.states[state].flat_active {
+                        if x.states[state].flat_count == x.states[state].flat_cap {
+                            let gr = ensure_flat_room(1);
+                            if gr != 0 { return gr; }
+                        }
+                        if x.states[state].flat_active {
+                            if !gs_work::spend(meter,context,1,Poll) { return fail(meter.status); }
+                            let fv = gs_slab::view(p,b,x.states[state].scratch);
+                            if fv.status != 0 { return fail(fv.status); }
+                            let rbase = x.states[state].flat_count * flat_stride;
+                            var pm: u64 = 0;
+                            for c in cols {
+                                if pres[c] != 0 {
+                                    pm |= 1 as u64 << c;
+                                    gs_page::write_u64(fv.bytes,rbase + c * 8,vals[c] as! u64);
+                                } else {
+                                    gs_page::write_u64(fv.bytes,rbase + c * 8,0);
+                                }
+                            }
+                            gs_page::write_u64(fv.bytes,rbase + cols * 8,pm);
+                            x.states[state].flat_count += 1;
+                            return 0;
+                        }
+                    }
+                    let len = encode_bigint_row(row_buf,vals,pres,cols);
+                    return disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                        row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                }
                 let scan_id = unwrap_direct_scan(inv,node.left);
-                if scan_id >= 0 && is_bigint_only(child_fields) && plan.nodes[scan_id].required.count == child_fields.count {
-                    let scan_st = base + scan_id; let cols = child_fields.count;
+                if scan_id >= 0 && is_bigint_only(child_fields) && plan.nodes[scan_id].required.count == cols {
+                    let scan_st = base + scan_id;
                     var vals: i64[8] = [0;8]; var pres: u8[8] = [0;8]; var row_buf: u8[128] = [0;128];
                     loop {
                         let pulled = pull_scan_batch(inv,scan_id,Demand { rows: 128, columnar: true });
                         if pulled.diagnostic.status != 0 { return pulled.diagnostic.status; }
                         if pulled.done { break; }
                         if pulled.batch_rows > 0 {
-                            let view = gs_slab::view(p,b,x.states[scan_st].output);
-                            if view.status != 0 { return fail(view.status); }
-                            let buf = view.bytes; let stride = pulled.batch_stride; let nbase = cols * stride * 8;
-                            for r in pulled.batch_rows {
-                                for c in cols {
-                                    pres[c] = buf[nbase + c * stride + r];
-                                    vals[c] = gs_page::read_u64(buf,(c * stride + r) * 8) as! i64;
+                            if x.states[state].flat_active {
+                                let gr = ensure_flat_room(pulled.batch_rows);
+                                if gr != 0 { return gr; }
+                            }
+                            if x.states[state].flat_active {
+                                if !gs_work::spend(meter,context,pulled.batch_rows as u64,Poll) { return fail(meter.status); }
+                                let view = gs_slab::view(p,b,x.states[scan_st].output);
+                                if view.status != 0 { return fail(view.status); }
+                                let fv = gs_slab::view(p,b,x.states[state].scratch);
+                                if fv.status != 0 { return fail(fv.status); }
+                                let buf = view.bytes; let fbuf = fv.bytes;
+                                let stride = pulled.batch_stride; let nbase = cols * stride * 8;
+                                let fc0 = x.states[state].flat_count;
+                                for r in pulled.batch_rows {
+                                    let rbase = (fc0 + r) * flat_stride;
+                                    var pm: u64 = 0;
+                                    for c in cols {
+                                        if buf[nbase + c * stride + r] != 0 {
+                                            pm |= 1 as u64 << c;
+                                            gs_page::write_u64(fbuf,rbase + c * 8,gs_page::read_u64(buf,(c * stride + r) * 8));
+                                        } else {
+                                            gs_page::write_u64(fbuf,rbase + c * 8,0);
+                                        }
+                                    }
+                                    gs_page::write_u64(fbuf,rbase + cols * 8,pm);
                                 }
-                                let len = encode_bigint_row(row_buf,vals,pres,cols);
-                                let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                                    row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
-                                if saved != 0 { return saved; }
+                                x.states[state].flat_count = fc0 + pulled.batch_rows;
+                            } else {
+                                let view = gs_slab::view(p,b,x.states[scan_st].output);
+                                if view.status != 0 { return fail(view.status); }
+                                let buf = view.bytes; let stride = pulled.batch_stride; let nbase = cols * stride * 8;
+                                for r in pulled.batch_rows {
+                                    for c in cols {
+                                        pres[c] = buf[nbase + c * stride + r];
+                                        vals[c] = gs_page::read_u64(buf,(c * stride + r) * 8) as! i64;
+                                    }
+                                    let len = encode_bigint_row(row_buf,vals,pres,cols);
+                                    let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                                        row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                                    if saved != 0 { return saved; }
+                                }
                             }
                         } else {
                             let child_row = bytes(b,p,x,scan_st); if child_row.status != 0 { return fail(child_row.status); }
-                            let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                                child_row.bytes,x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
-                            if saved != 0 { return saved; }
+                            if x.states[state].flat_active {
+                                let cdir = gs_query_order::fast_directory(cols);
+                                for c in cols {
+                                    let cv, cok = decode_bigint_fast(child_row.bytes,cdir,c);
+                                    vals[c] = cv; pres[c] = if cok { 1 } else { 0 };
+                                }
+                                let sv = append_flat(vals,pres,row_buf);
+                                if sv != 0 { return sv; }
+                            } else {
+                                let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                                    child_row.bytes,x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                                if saved != 0 { return saved; }
+                            }
                         }
                     }
                 } else {
                     var j_map: i64[8] = [0;8];
-                    let j_id = if is_bigint_only(child_fields) && child_fields.count <= 8 {
+                    let j_id = if is_bigint_only(child_fields) && cols <= 8 {
                         unwrap_direct_join(inv,node.left,j_map)
                     } else { -1 };
                     var w_map: i64[8] = [0;8];
-                    let w_id = if j_id < 0 && is_bigint_only(child_fields) && child_fields.count <= 8 {
+                    let w_id = if j_id < 0 && is_bigint_only(child_fields) && cols <= 8 {
                         unwrap_direct_window(inv,node.left,w_map)
                     } else { -1 };
+                    var g_vals: i64[8] = [0;8]; var g_pres: u8[8] = [0;8]; var g_rbuf: u8[128] = [0;128];
+                    let cdir = gs_query_order::fast_directory(cols);
                     loop {
                         let produced = advance(inv,node.left,depth + 1);
                         if produced > 1 { return produced; }
                         if produced == 1 { break; }
                         let child_row = bytes(b,p,x,base + node.left); if child_row.status != 0 { return fail(child_row.status); }
-                        let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                            child_row.bytes,x.types[ts..ts + child_fields.count],x.options.temp_parent,meter,context,io,Poll));
-                        if saved != 0 { return saved; }
+                        if x.states[state].flat_active {
+                            for c in cols {
+                                let cv, cok = decode_bigint_fast(child_row.bytes,cdir,c);
+                                g_vals[c] = cv; g_pres[c] = if cok { 1 } else { 0 };
+                            }
+                            let sv = append_flat(g_vals,g_pres,g_rbuf);
+                            if sv != 0 { return sv; }
+                        } else {
+                            let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                                child_row.bytes,x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                            if saved != 0 { return saved; }
+                        }
                         if j_id >= 0 {
                             let j_st = base + j_id;
                             if x.states[j_st].phase == 2 && x.states[j_st].hash.runtime != 0 &&
                                x.states[j_st].join_int1 && x.states[j_st].batch_scan >= 0 && x.states[j_st].batch_rows > 0 {
                                 let ps = x.states[j_st].batch_scan; let p_st = base + ps;
                                 let j_is = x.states[j_st].indices.start; let lcol = x.indices[j_is];
+                                let rcol = x.indices[j_is + x.states[j_st].indices.count];
+                                let icol = x.states[j_st].join_inline_col as i64;
                                 let rdir = gs_query_order::fast_directory(physical_fields(plan,plan.nodes[j_id].right,false).count);
-                                let cols = child_fields.count;
+                                var need_read = false;
+                                for c in cols {
+                                    let m = j_map[c];
+                                    if m < 0 { let rc = -1 - m; if rc != rcol && rc != icol { need_read = true; } }
+                                }
                                 var vals: i64[8] = [0;8]; var pres: u8[8] = [0;8]; var row_buf: u8[128] = [0;128];
+                                var lvals: i64[8] = [0;8]; var lpres: u8[8] = [0;8];
                                 // 1) Drain remaining matches for current probe row + rest of current probe batch in previous.
                                 {
-                                    let pview = gs_slab::view(p,b,x.states[j_st].previous);
-                                    if pview.status != 0 { return fail(pview.status); }
-                                    let pbuf = pview.bytes; let stride = x.states[j_st].batch_stride;
+                                    let stride = x.states[j_st].batch_stride;
                                     let bcols = x.states[j_st].batch_cols; let nbase = bcols * stride * 8;
                                     let r_cur = x.states[j_st].batch_pos - 1;
+                                    {
+                                        let pview = gs_slab::view(p,b,x.states[j_st].previous);
+                                        if pview.status != 0 { return fail(pview.status); }
+                                        for c in bcols {
+                                            lpres[c] = pview.bytes[nbase + c * stride + r_cur];
+                                            lvals[c] = gs_page::read_u64(pview.bytes,(c * stride + r_cur) * 8) as! i64;
+                                        }
+                                    }
                                     loop {
                                         let cand = gs_query_join::next_int1(hashes,x.states[j_st].hash,x.states[j_st].probe,meter,context,Poll);
                                         if cand.status != 0 { return fail(cand.status); }
                                         if cand.end { break; }
-                                        let inner = read(x.states[j_st].store,cand.ordinal); if inner.status != 0 { return inner.status; }
-                                        for c in cols {
-                                            let m = j_map[c];
-                                            if m >= 0 {
-                                                pres[c] = pbuf[nbase + m * stride + r_cur];
-                                                vals[c] = gs_page::read_u64(pbuf,(m * stride + r_cur) * 8) as! i64;
-                                            } else {
-                                                let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - m);
-                                                vals[c] = rv; pres[c] = if rok { 1 } else { 0 };
+                                        if !need_read {
+                                            for c in cols {
+                                                let m = j_map[c];
+                                                if m >= 0 { pres[c] = lpres[m]; vals[c] = lvals[m]; }
+                                                else {
+                                                    let rc = -1 - m;
+                                                    if rc == rcol { vals[c] = lvals[lcol]; pres[c] = lpres[lcol]; }
+                                                    else { vals[c] = cand.val; pres[c] = if cand.val_null { 0 } else { 1 }; }
+                                                }
                                             }
-                                        }
-                                        let len = encode_bigint_row(row_buf,vals,pres,cols);
-                                        let sv = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                                            row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
-                                        if sv != 0 { return sv; }
-                                    }
-                                    let vb = lcol * stride * 8; let nb = nbase + lcol * stride;
-                                    for r in x.states[j_st].batch_pos..x.states[j_st].batch_rows {
-                                        let kp = pbuf[nb + r] != 0;
-                                        let kv = if kp { gs_page::read_u64(pbuf,vb + r * 8) as! i64 } else { 0 };
-                                        var pr = gs_query_join::begin_int1(hashes,x.states[j_st].hash,kv,!kp,meter,context,Poll);
-                                        if pr.status != 0 { return fail(pr.status); }
-                                        while pr.next >= 0 {
-                                            let cand = gs_query_join::next_int1(hashes,x.states[j_st].hash,pr,meter,context,Poll);
-                                            if cand.status != 0 { return fail(cand.status); }
-                                            if cand.end { break; }
+                                        } else {
                                             let inner = read(x.states[j_st].store,cand.ordinal); if inner.status != 0 { return inner.status; }
                                             for c in cols {
                                                 let m = j_map[c];
-                                                if m >= 0 {
-                                                    pres[c] = pbuf[nbase + m * stride + r];
-                                                    vals[c] = gs_page::read_u64(pbuf,(m * stride + r) * 8) as! i64;
-                                                } else {
+                                                if m >= 0 { pres[c] = lpres[m]; vals[c] = lvals[m]; }
+                                                else {
                                                     let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - m);
                                                     vals[c] = rv; pres[c] = if rok { 1 } else { 0 };
                                                 }
                                             }
-                                            let len = encode_bigint_row(row_buf,vals,pres,cols);
-                                            let sv = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                                                row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
-                                            if sv != 0 { return sv; }
+                                        }
+                                        let sv = append_flat(vals,pres,row_buf);
+                                        if sv != 0 { return sv; }
+                                    }
+                                    let vb = lcol * stride * 8; let nb = nbase + lcol * stride;
+                                    for r in x.states[j_st].batch_pos..x.states[j_st].batch_rows {
+                                        let pview = gs_slab::view(p,b,x.states[j_st].previous);
+                                        if pview.status != 0 { return fail(pview.status); }
+                                        let kp = pview.bytes[nb + r] != 0;
+                                        let kv = if kp { gs_page::read_u64(pview.bytes,vb + r * 8) as! i64 } else { 0 };
+                                        var pr = gs_query_join::begin_int1(hashes,x.states[j_st].hash,kv,!kp,meter,context,Poll);
+                                        if pr.status != 0 { return fail(pr.status); }
+                                        if pr.next >= 0 {
+                                            for c in bcols {
+                                                lpres[c] = pview.bytes[nbase + c * stride + r];
+                                                lvals[c] = gs_page::read_u64(pview.bytes,(c * stride + r) * 8) as! i64;
+                                            }
+                                            while pr.next >= 0 {
+                                                let cand = gs_query_join::next_int1(hashes,x.states[j_st].hash,pr,meter,context,Poll);
+                                                if cand.status != 0 { return fail(cand.status); }
+                                                if cand.end { break; }
+                                                if !need_read {
+                                                    for c in cols {
+                                                        let m = j_map[c];
+                                                        if m >= 0 { pres[c] = lpres[m]; vals[c] = lvals[m]; }
+                                                        else {
+                                                            let rc = -1 - m;
+                                                            if rc == rcol { vals[c] = kv; pres[c] = if kp { 1 } else { 0 }; }
+                                                            else { vals[c] = cand.val; pres[c] = if cand.val_null { 0 } else { 1 }; }
+                                                        }
+                                                    }
+                                                } else {
+                                                    let inner = read(x.states[j_st].store,cand.ordinal); if inner.status != 0 { return inner.status; }
+                                                    for c in cols {
+                                                        let m = j_map[c];
+                                                        if m >= 0 { pres[c] = lpres[m]; vals[c] = lvals[m]; }
+                                                        else {
+                                                            let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - m);
+                                                            vals[c] = rv; pres[c] = if rok { 1 } else { 0 };
+                                                        }
+                                                    }
+                                                }
+                                                let sv = append_flat(vals,pres,row_buf);
+                                                if sv != 0 { return sv; }
+                                            }
                                         }
                                     }
                                 }
-                                // 2) Stream all remaining 128-row columnar probe batches directly into sort store.
+                                // 2) Stream all remaining 128-row columnar probe batches directly into flat/sort store.
                                 let ldir = gs_query_order::fast_directory(physical_fields(plan,plan.nodes[j_id].left,false).count);
                                 loop {
                                     let pulled = pull_scan_batch(inv,ps,Demand { rows: 128, columnar: true });
                                     if pulled.diagnostic.status != 0 { return pulled.diagnostic.status; }
                                     if pulled.done { break; }
                                     if pulled.batch_rows > 0 {
-                                        let view = gs_slab::view(p,b,x.states[p_st].output);
-                                        if view.status != 0 { return fail(view.status); }
-                                        let pbuf = view.bytes; let stride = pulled.batch_stride;
-                                        let nbase = pulled.batch_cols * stride * 8;
+                                        let stride = pulled.batch_stride; let bcols = pulled.batch_cols;
+                                        let nbase = bcols * stride * 8;
                                         let vb = lcol * stride * 8; let nb = nbase + lcol * stride;
+                                        if x.states[state].flat_active {
+                                            let gr = ensure_flat_room(pulled.batch_rows);
+                                            if gr != 0 { return gr; }
+                                        }
                                         for r in pulled.batch_rows {
-                                            let kp = pbuf[nb + r] != 0;
-                                            let kv = if kp { gs_page::read_u64(pbuf,vb + r * 8) as! i64 } else { 0 };
+                                            let view = gs_slab::view(p,b,x.states[p_st].output);
+                                            if view.status != 0 { return fail(view.status); }
+                                            let kp = view.bytes[nb + r] != 0;
+                                            let kv = if kp { gs_page::read_u64(view.bytes,vb + r * 8) as! i64 } else { 0 };
                                             var pr = gs_query_join::begin_int1(hashes,x.states[j_st].hash,kv,!kp,meter,context,Poll);
                                             if pr.status != 0 { return fail(pr.status); }
-                                            while pr.next >= 0 {
-                                                let cand = gs_query_join::next_int1(hashes,x.states[j_st].hash,pr,meter,context,Poll);
-                                                if cand.status != 0 { return fail(cand.status); }
-                                                if cand.end { break; }
-                                                let inner = read(x.states[j_st].store,cand.ordinal); if inner.status != 0 { return inner.status; }
-                                                for c in cols {
-                                                    let m = j_map[c];
-                                                    if m >= 0 {
-                                                        pres[c] = pbuf[nbase + m * stride + r];
-                                                        vals[c] = gs_page::read_u64(pbuf,(m * stride + r) * 8) as! i64;
-                                                    } else {
-                                                        let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - m);
-                                                        vals[c] = rv; pres[c] = if rok { 1 } else { 0 };
-                                                    }
+                                            if pr.next >= 0 {
+                                                for c in bcols {
+                                                    lpres[c] = view.bytes[nbase + c * stride + r];
+                                                    lvals[c] = gs_page::read_u64(view.bytes,(c * stride + r) * 8) as! i64;
                                                 }
-                                                let len = encode_bigint_row(row_buf,vals,pres,cols);
-                                                let sv = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                                                    row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
-                                                if sv != 0 { return sv; }
+                                                while pr.next >= 0 {
+                                                    let cand = gs_query_join::next_int1(hashes,x.states[j_st].hash,pr,meter,context,Poll);
+                                                    if cand.status != 0 { return fail(cand.status); }
+                                                    if cand.end { break; }
+                                                    if !need_read {
+                                                        for c in cols {
+                                                            let m = j_map[c];
+                                                            if m >= 0 { pres[c] = lpres[m]; vals[c] = lvals[m]; }
+                                                            else {
+                                                                let rc = -1 - m;
+                                                                if rc == rcol { vals[c] = kv; pres[c] = if kp { 1 } else { 0 }; }
+                                                                else { vals[c] = cand.val; pres[c] = if cand.val_null { 0 } else { 1 }; }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        let inner = read(x.states[j_st].store,cand.ordinal); if inner.status != 0 { return inner.status; }
+                                                        for c in cols {
+                                                            let m = j_map[c];
+                                                            if m >= 0 { pres[c] = lpres[m]; vals[c] = lvals[m]; }
+                                                            else {
+                                                                let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - m);
+                                                                vals[c] = rv; pres[c] = if rok { 1 } else { 0 };
+                                                            }
+                                                        }
+                                                    }
+                                                    let sv = append_flat(vals,pres,row_buf);
+                                                    if sv != 0 { return sv; }
+                                                }
                                             }
                                         }
                                     } else {
                                         let prow = bytes(b,p,x,p_st); if prow.status != 0 { return fail(prow.status); }
                                         let kv, kok = decode_bigint_fast(prow.bytes,ldir,lcol);
+                                        let lcols = physical_fields(plan,plan.nodes[j_id].left,false).count;
+                                        for c in lcols {
+                                            let lv, lok = decode_bigint_fast(prow.bytes,ldir,c);
+                                            lvals[c] = lv; lpres[c] = if lok { 1 } else { 0 };
+                                        }
                                         var pr = gs_query_join::begin_int1(hashes,x.states[j_st].hash,kv,!kok,meter,context,Poll);
                                         if pr.status != 0 { return fail(pr.status); }
                                         while pr.next >= 0 {
@@ -3042,17 +3282,13 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                                             let inner = read(x.states[j_st].store,cand.ordinal); if inner.status != 0 { return inner.status; }
                                             for c in cols {
                                                 let m = j_map[c];
-                                                if m >= 0 {
-                                                    let lv, lok = decode_bigint_fast(prow.bytes,ldir,m);
-                                                    vals[c] = lv; pres[c] = if lok { 1 } else { 0 };
-                                                } else {
+                                                if m >= 0 { vals[c] = lvals[m]; pres[c] = lpres[m]; }
+                                                else {
                                                     let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - m);
                                                     vals[c] = rv; pres[c] = if rok { 1 } else { 0 };
                                                 }
                                             }
-                                            let len = encode_bigint_row(row_buf,vals,pres,cols);
-                                            let sv = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                                                row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                                            let sv = append_flat(vals,pres,row_buf);
                                             if sv != 0 { return sv; }
                                         }
                                     }
@@ -3089,7 +3325,6 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                                         let v0, ok0 = decode_bigint_fast(pv.bytes[..x.states[w_st].previous_bytes],wdir,pcol);
                                         prev_pk = v0; prev_pok = ok0;
                                     }
-                                    let cols = child_fields.count;
                                     let w_map_base = w_is + w_calls;
                                     var out_map: i64[8] = [0;8];
                                     for c in cols { out_map[c] = x.indices[w_map_base + w_map[c]]; }
@@ -3105,50 +3340,160 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                                             if !gs_work::spend(meter,context,wc,Poll) { return fail(meter.status); }
                                             wrem -= wc;
                                         }
+                                        if x.states[state].flat_active {
+                                            let gr = ensure_flat_room(span.count);
+                                            if gr != 0 { return gr; }
+                                        }
                                         let srows = sorts.rows[span.start..span.start + span.count];
-                                        for r in span.count {
-                                            let rb = srows[r].bytes;
-                                            if has_part {
-                                                let cv, cok = decode_bigint_fast(rb,wdir,pcol);
-                                                if cok != prev_pok || (cok && cv != prev_pk) {
+                                        if span.flat {
+                                            let wfv = gs_slab::view(p,b,gs_query_sort::flat_payload(b,sorts,x.states[w_st].sort));
+                                            if wfv.status != 0 { return fail(wfv.status); }
+                                            let wbuf = wfv.bytes; let wstride = (span.fields + 1) * 8;
+                                            let pbit = 1 as u64 << pcol;
+                                            if x.states[state].flat_active {
+                                                let dfv = gs_slab::view(p,b,x.states[state].scratch);
+                                                if dfv.status != 0 { return fail(dfv.status); }
+                                                let dbuf = dfv.bytes;
+                                                let fc0 = x.states[state].flat_count;
+                                                for r in span.count {
+                                                    let wbase = (srows[r].sequence as i64) * wstride;
+                                                    let wpm = gs_page::read_u64(wbuf,wbase + span.fields * 8);
+                                                    if has_part {
+                                                        let cok = (wpm & pbit) != 0;
+                                                        let cv = if cok { gs_page::read_u64(wbuf,wbase + pcol * 8) as! i64 } else { 0 };
+                                                        if cok != prev_pok || (cok && cv != prev_pk) {
+                                                            for j in w_calls {
+                                                                let call = plan.window_calls[plan.ids[w_spec.calls.start + j]];
+                                                                let in_t = if call.argument < 0 { gs_value::Type {} } else { plan.expressions[call.argument].descriptor };
+                                                                let init = gs_aggregate::initialize(call.aggregate_kind,in_t);
+                                                                if init.status != 0 { return fail(init.status); }
+                                                                x.agg_states[slot_base + j] = init.state;
+                                                            }
+                                                            prev_pk = cv; prev_pok = cok;
+                                                        }
+                                                    }
                                                     for j in w_calls {
-                                                        let call = plan.window_calls[plan.ids[w_spec.calls.start + j]];
-                                                        let in_t = if call.argument < 0 { gs_value::Type {} } else { plan.expressions[call.argument].descriptor };
-                                                        let init = gs_aggregate::initialize(call.aggregate_kind,in_t);
-                                                        if init.status != 0 { return fail(init.status); }
-                                                        x.agg_states[slot_base + j] = init.state;
+                                                        let ac = acols[j];
+                                                        if ac < 0 {
+                                                            let added = gs_aggregate::add_count_batch(x.agg_states[slot_base + j],1);
+                                                            if added != 0 { return fail(added); }
+                                                        } else if (wpm & (1 as u64 << ac)) != 0 {
+                                                            let av = gs_page::read_u64(wbuf,wbase + ac * 8) as! i64;
+                                                            let added = gs_aggregate::add_bigint_fast(x.agg_states[slot_base + j],av);
+                                                            if added != 0 { return fail(added); }
+                                                        }
                                                     }
-                                                    prev_pk = cv; prev_pok = cok;
+                                                    let dbase = (fc0 + r) * flat_stride;
+                                                    var dpm: u64 = 0;
+                                                    for c in cols {
+                                                        let m = out_map[c];
+                                                        if m >= 0 {
+                                                            if (wpm & (1 as u64 << m)) != 0 {
+                                                                dpm |= 1 as u64 << c;
+                                                                gs_page::write_u64(dbuf,dbase + c * 8,gs_page::read_u64(wbuf,wbase + m * 8));
+                                                            } else { gs_page::write_u64(dbuf,dbase + c * 8,0); }
+                                                        } else {
+                                                            let fin = gs_aggregate::finish_fast(x.agg_states[slot_base + (-1 - m)]);
+                                                            if fin.status != 0 { return fail(fin.status); }
+                                                            if !fin.value.is_null {
+                                                                dpm |= 1 as u64 << c;
+                                                                gs_page::write_u64(dbuf,dbase + c * 8,fin.value.integer as! u64);
+                                                            } else { gs_page::write_u64(dbuf,dbase + c * 8,0); }
+                                                        }
+                                                    }
+                                                    gs_page::write_u64(dbuf,dbase + cols * 8,dpm);
+                                                }
+                                                x.states[state].flat_count = fc0 + span.count;
+                                            } else {
+                                                for r in span.count {
+                                                    let wbase = (srows[r].sequence as i64) * wstride;
+                                                    let wpm = gs_page::read_u64(wbuf,wbase + span.fields * 8);
+                                                    if has_part {
+                                                        let cok = (wpm & pbit) != 0;
+                                                        let cv = if cok { gs_page::read_u64(wbuf,wbase + pcol * 8) as! i64 } else { 0 };
+                                                        if cok != prev_pok || (cok && cv != prev_pk) {
+                                                            for j in w_calls {
+                                                                let call = plan.window_calls[plan.ids[w_spec.calls.start + j]];
+                                                                let in_t = if call.argument < 0 { gs_value::Type {} } else { plan.expressions[call.argument].descriptor };
+                                                                let init = gs_aggregate::initialize(call.aggregate_kind,in_t);
+                                                                if init.status != 0 { return fail(init.status); }
+                                                                x.agg_states[slot_base + j] = init.state;
+                                                            }
+                                                            prev_pk = cv; prev_pok = cok;
+                                                        }
+                                                    }
+                                                    for j in w_calls {
+                                                        let ac = acols[j];
+                                                        if ac < 0 {
+                                                            let added = gs_aggregate::add_count_batch(x.agg_states[slot_base + j],1);
+                                                            if added != 0 { return fail(added); }
+                                                        } else if (wpm & (1 as u64 << ac)) != 0 {
+                                                            let av = gs_page::read_u64(wbuf,wbase + ac * 8) as! i64;
+                                                            let added = gs_aggregate::add_bigint_fast(x.agg_states[slot_base + j],av);
+                                                            if added != 0 { return fail(added); }
+                                                        }
+                                                    }
+                                                    for c in cols {
+                                                        let m = out_map[c];
+                                                        if m >= 0 {
+                                                            let ok = (wpm & (1 as u64 << m)) != 0;
+                                                            pres[c] = if ok { 1 } else { 0 };
+                                                            vals[c] = if ok { gs_page::read_u64(wbuf,wbase + m * 8) as! i64 } else { 0 };
+                                                        } else {
+                                                            let fin = gs_aggregate::finish_fast(x.agg_states[slot_base + (-1 - m)]);
+                                                            if fin.status != 0 { return fail(fin.status); }
+                                                            vals[c] = fin.value.integer; pres[c] = if fin.value.is_null { 0 } else { 1 };
+                                                        }
+                                                    }
+                                                    let len = encode_bigint_row(row_buf,vals,pres,cols);
+                                                    let sv = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                                                        row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                                                    if sv != 0 { return sv; }
                                                 }
                                             }
-                                            for j in w_calls {
-                                                let ac = acols[j];
-                                                if ac < 0 {
-                                                    let added = gs_aggregate::add_count_batch(x.agg_states[slot_base + j],1);
-                                                    if added != 0 { return fail(added); }
-                                                } else {
-                                                    let av, aok = decode_bigint_fast(rb,wdir,ac);
-                                                    if aok {
-                                                        let added = gs_aggregate::add_bigint_fast(x.agg_states[slot_base + j],av);
+                                        } else {
+                                            for r in span.count {
+                                                let rb = srows[r].bytes;
+                                                if has_part {
+                                                    let cv, cok = decode_bigint_fast(rb,wdir,pcol);
+                                                    if cok != prev_pok || (cok && cv != prev_pk) {
+                                                        for j in w_calls {
+                                                            let call = plan.window_calls[plan.ids[w_spec.calls.start + j]];
+                                                            let in_t = if call.argument < 0 { gs_value::Type {} } else { plan.expressions[call.argument].descriptor };
+                                                            let init = gs_aggregate::initialize(call.aggregate_kind,in_t);
+                                                            if init.status != 0 { return fail(init.status); }
+                                                            x.agg_states[slot_base + j] = init.state;
+                                                        }
+                                                        prev_pk = cv; prev_pok = cok;
+                                                    }
+                                                }
+                                                for j in w_calls {
+                                                    let ac = acols[j];
+                                                    if ac < 0 {
+                                                        let added = gs_aggregate::add_count_batch(x.agg_states[slot_base + j],1);
                                                         if added != 0 { return fail(added); }
+                                                    } else {
+                                                        let av, aok = decode_bigint_fast(rb,wdir,ac);
+                                                        if aok {
+                                                            let added = gs_aggregate::add_bigint_fast(x.agg_states[slot_base + j],av);
+                                                            if added != 0 { return fail(added); }
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            for c in cols {
-                                                let m = out_map[c];
-                                                if m >= 0 {
-                                                    let v, ok = decode_bigint_fast(rb,wdir,m);
-                                                    vals[c] = v; pres[c] = if ok { 1 } else { 0 };
-                                                } else {
-                                                    let fin = gs_aggregate::finish_fast(x.agg_states[slot_base + (-1 - m)]);
-                                                    if fin.status != 0 { return fail(fin.status); }
-                                                    vals[c] = fin.value.integer; pres[c] = if fin.value.is_null { 0 } else { 1 };
+                                                for c in cols {
+                                                    let m = out_map[c];
+                                                    if m >= 0 {
+                                                        let v, ok = decode_bigint_fast(rb,wdir,m);
+                                                        vals[c] = v; pres[c] = if ok { 1 } else { 0 };
+                                                    } else {
+                                                        let fin = gs_aggregate::finish_fast(x.agg_states[slot_base + (-1 - m)]);
+                                                        if fin.status != 0 { return fail(fin.status); }
+                                                        vals[c] = fin.value.integer; pres[c] = if fin.value.is_null { 0 } else { 1 };
+                                                    }
                                                 }
+                                                let sv = append_flat(vals,pres,row_buf);
+                                                if sv != 0 { return sv; }
                                             }
-                                            let len = encode_bigint_row(row_buf,vals,pres,cols);
-                                            let sv = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                                                row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
-                                            if sv != 0 { return sv; }
                                         }
                                         x.states[w_st].row += span.count as u64;
                                         if span.done { break; }
@@ -3162,21 +3507,33 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 }
                 var options = gs_query_sort::Options { memory_bytes: x.options.memory_bytes,
                     hard_row_bytes: x.options.hard_row_bytes, temp_parent: x.options.temp_parent, max_fan_in: x.options.merge_fan_in };
-                let maximum = gs_query_rows::max_row_bytes(rows,x.states[state].store);
-                if maximum >= 12 { options.hard_row_bytes = maximum; }
-                for parent in plan.nodes.len {
-                    let consumer = plan.nodes[parent];
-                    if consumer.kind == gs_relational::LIMIT && consumer.left == node_id && x.states[base + parent].phase != 0 {
-                        options.top_k = true; options.limit = x.states[base + parent].limit + x.states[base + parent].offset;
+                if top_k_parent { options.top_k = true; options.limit = top_k_limit; }
+                if x.states[state].flat_active {
+                    let ordered = gs_query_sort::sort_flat(b,p,sorts,x.states[state].scratch,x.states[state].flat_count,cols,
+                        x.types[ts..ts + cols],x.keys[ks..ks + specification.terms.count],
+                        x.owner,x.identity.runtime,x.identity.invocation,options,meter,context,Poll);
+                    if ordered.diagnostic.status == 0 {
+                        x.states[state].sort = ordered.handle;
+                        x.states[state].flat_active = false; x.states[state].flat_count = 0; x.states[state].flat_cap = 0;
+                        let removed = drop(x.states[state].store); if removed != 0 { return removed; }
+                        x.states[state].phase = 1;
+                    } else if ordered.diagnostic.status == LIMIT && meter.status == 0 {
+                        let dr = drain_flat(); if dr != 0 { return dr; }
+                    } else {
+                        if disk(ordered.diagnostic) != 0 { return failure.status; }
                     }
                 }
-                let ordered = gs_query_sort::sort(b,p,tracker,run,quota,rows,sorts,x.states[state].store,
-                    x.types[ts..ts + child_fields.count],x.keys[ks..ks + specification.terms.count],-1,
-                    x.owner,x.identity.runtime,x.identity.invocation,options,meter,context,io,Poll);
-                x.states[state].sort = ordered.handle;
-                if disk(ordered.diagnostic) != 0 { return failure.status; }
-                let removed = drop(x.states[state].store); if removed != 0 { return removed; }
-                x.states[state].phase = 1;
+                if x.states[state].phase != 1 {
+                    let maximum = gs_query_rows::max_row_bytes(rows,x.states[state].store);
+                    if maximum >= 12 { options.hard_row_bytes = maximum; }
+                    let ordered = gs_query_sort::sort(b,p,tracker,run,quota,rows,sorts,x.states[state].store,
+                        x.types[ts..ts + cols],x.keys[ks..ks + specification.terms.count],-1,
+                        x.owner,x.identity.runtime,x.identity.invocation,options,meter,context,io,Poll);
+                    x.states[state].sort = ordered.handle;
+                    if disk(ordered.diagnostic) != 0 { return failure.status; }
+                    let removed = drop(x.states[state].store); if removed != 0 { return removed; }
+                    x.states[state].phase = 1;
+                }
             } else {
                 loop {
                     let produced = advance(inv,node.left,depth + 1);
@@ -3214,6 +3571,26 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                 }
                 x.states[state].phase = 1;
             }
+        }
+        if !x.options.reference && x.states[state].sort_direct && gs_query_sort::is_flat(b,sorts,x.states[state].sort) {
+            var vals: i64[8] = [0;8]; var pres: u8[8] = [0;8];
+            let popped = gs_query_sort::pop_flat_row(b,p,sorts,x.states[state].sort,vals,pres,meter,context,Poll);
+            if popped == 1 { x.states[state].done = true; return 1; }
+            if popped != 0 { return fail(popped); }
+            if x.states[state].sort_identity {
+                let written = write_bigint_output(b,p,x,state,vals,pres,child_fields.count,meter,context,Poll);
+                if written != 0 { return fail(written); }
+            } else {
+                var ovals: i64[8] = [0;8]; var opres: u8[8] = [0;8];
+                for i in output_fields.count {
+                    let col = x.indices[is + i];
+                    ovals[i] = vals[col]; opres[i] = pres[col];
+                }
+                let written = write_bigint_output(b,p,x,state,ovals,opres,output_fields.count,meter,context,Poll);
+                if written != 0 { return fail(written); }
+            }
+            x.states[state].row += 1;
+            return 0;
         }
         var row = gs_spool::Row {};
         if x.options.reference {
@@ -4153,6 +4530,16 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                             }
                         }
                         // 2) Stream all remaining 128-row columnar probe batches straight into hash agg.
+                        let jrcol = x.indices[j_is + x.states[j_st].indices.count];
+                        let jicol = x.states[j_st].join_inline_col as i64;
+                        var jneed_read = false;
+                        if km < 0 { let rc = -1 - km; if rc != jrcol && rc != jicol { jneed_read = true; } }
+                        for i in n_agg {
+                            if ra_mode[i] != 0 {
+                                let am = j_map[ra_col[i]];
+                                if am < 0 { let rc = -1 - am; if rc != jrcol && rc != jicol { jneed_read = true; } }
+                            }
+                        }
                         loop {
                             let pulled = pull_scan_batch(inv,ps,Demand { rows: 128, columnar: true });
                             if pulled.diagnostic.status != 0 { return pulled.diagnostic.status; }
@@ -4172,21 +4559,45 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                                         let cand = gs_query_join::next_int1(hashes,x.states[j_st].hash,pr,meter,context,Poll);
                                         if cand.status != 0 { return fail(cand.status); }
                                         if cand.end { break; }
-                                        let inner = read(x.states[j_st].store,cand.ordinal); if inner.status != 0 { return inner.status; }
                                         var kv: i64 = 0; var kok = false;
-                                        if km >= 0 {
-                                            kok = pbuf[nbase + km * stride + r] != 0;
-                                            kv = if kok { gs_page::read_u64(pbuf,(km * stride + r) * 8) as! i64 } else { 0 };
-                                        } else { let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - km); kv = rv; kok = rok; }
-                                        for i in n_agg {
-                                            if ra_mode[i] != 0 {
-                                                let am = j_map[ra_col[i]];
-                                                if am >= 0 {
-                                                    apres[i] = pbuf[nbase + am * stride + r];
-                                                    avals[i] = if apres[i] != 0 { gs_page::read_u64(pbuf,(am * stride + r) * 8) as! i64 } else { 0 };
-                                                } else {
-                                                    let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - am);
-                                                    avals[i] = rv; apres[i] = if rok { 1 } else { 0 };
+                                        if !jneed_read {
+                                            if km >= 0 {
+                                                kok = pbuf[nbase + km * stride + r] != 0;
+                                                kv = if kok { gs_page::read_u64(pbuf,(km * stride + r) * 8) as! i64 } else { 0 };
+                                            } else {
+                                                let rc = -1 - km;
+                                                if rc == jrcol { kv = pkv; kok = kp; }
+                                                else { kv = cand.val; kok = !cand.val_null; }
+                                            }
+                                            for i in n_agg {
+                                                if ra_mode[i] != 0 {
+                                                    let am = j_map[ra_col[i]];
+                                                    if am >= 0 {
+                                                        apres[i] = pbuf[nbase + am * stride + r];
+                                                        avals[i] = if apres[i] != 0 { gs_page::read_u64(pbuf,(am * stride + r) * 8) as! i64 } else { 0 };
+                                                    } else {
+                                                        let rc = -1 - am;
+                                                        if rc == jrcol { avals[i] = pkv; apres[i] = if kp { 1 } else { 0 }; }
+                                                        else { avals[i] = cand.val; apres[i] = if cand.val_null { 0 } else { 1 }; }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            let inner = read(x.states[j_st].store,cand.ordinal); if inner.status != 0 { return inner.status; }
+                                            if km >= 0 {
+                                                kok = pbuf[nbase + km * stride + r] != 0;
+                                                kv = if kok { gs_page::read_u64(pbuf,(km * stride + r) * 8) as! i64 } else { 0 };
+                                            } else { let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - km); kv = rv; kok = rok; }
+                                            for i in n_agg {
+                                                if ra_mode[i] != 0 {
+                                                    let am = j_map[ra_col[i]];
+                                                    if am >= 0 {
+                                                        apres[i] = pbuf[nbase + am * stride + r];
+                                                        avals[i] = if apres[i] != 0 { gs_page::read_u64(pbuf,(am * stride + r) * 8) as! i64 } else { 0 };
+                                                    } else {
+                                                        let rv, rok = decode_bigint_fast(inner.bytes,rdir,-1 - am);
+                                                        avals[i] = rv; apres[i] = if rok { 1 } else { 0 };
+                                                    }
                                                 }
                                             }
                                         }
@@ -4559,6 +4970,17 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                     if pushed != 0 { return fail(pushed); }
                 }
                 x.states[state].window_stream = true;
+                let nw_init = partition_keys + order_keys;
+                let wfs_init = (child_fields.count + 1) * 8;
+                let wfm_init = if is_bigint_only(child_fields) && nw_init >= 1 && nw_init <= 2 && x.states[state].scratch.pool == 0 {
+                    let per_row = wfs_init as u64 + gs_query_sort::ROW_CHARGE;
+                    let by_opt = x.options.memory_bytes as u64 / per_row;
+                    let max_slab = (x.options.memory_bytes as u64 / 2) / wfs_init as u64;
+                    let m = min(by_opt, max_slab);
+                    if m >= 64 { m as i64 } else { 0 }
+                } else { 0 };
+                x.states[state].flat_active = wfm_init >= 64;
+                x.states[state].flat_count = 0; x.states[state].flat_cap = 0;
                 x.states[state].phase = 10;
             } else {
                 if x.states[state].window_results.count == 0 {
@@ -4594,57 +5016,285 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
             }
         }
         if x.states[state].window_stream {
+            let nkeys_w = partition_keys + order_keys;
             if x.states[state].phase == 10 {
+                let cols = child_fields.count;
+                let flat_stride = (cols + 1) * 8;
+                let flat_max_rows = if x.states[state].flat_active {
+                    let per_row = flat_stride as u64 + gs_query_sort::ROW_CHARGE;
+                    let by_opt = x.options.memory_bytes as u64 / per_row;
+                    let max_slab = (x.options.memory_bytes as u64 / 2) / flat_stride as u64;
+                    let m = min(by_opt, max_slab);
+                    if m >= 64 { m as i64 } else { 0 }
+                } else { 0 };
+                fn w_drain_flat() -> i32 {
+                    if x.states[state].scratch.pool != 0 && x.states[state].flat_count > 0 {
+                        var dv: i64[8] = [0;8]; var dp: u8[8] = [0;8]; var drb: u8[128] = [0;128];
+                        for r in x.states[state].flat_count {
+                            let fv = gs_slab::view(p,b,x.states[state].scratch);
+                            if fv.status != 0 { return fail(fv.status); }
+                            let rbase = r * flat_stride;
+                            let pm = gs_page::read_u64(fv.bytes,rbase + cols * 8);
+                            for c in cols {
+                                let pr = (pm & (1 as u64 << c)) != 0;
+                                dp[c] = if pr { 1 } else { 0 };
+                                dv[c] = if pr { gs_page::read_u64(fv.bytes,rbase + c * 8) as! i64 } else { 0 };
+                            }
+                            let len = encode_bigint_row(drb,dv,dp,cols);
+                            let sv = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                                drb[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                            if sv != 0 { return sv; }
+                        }
+                    }
+                    if x.states[state].scratch.pool != 0 {
+                        let rel = gs_slab::release(p,b,x.states[state].scratch);
+                        if rel != 0 { return fail(rel); }
+                    }
+                    x.states[state].flat_active = false; x.states[state].flat_count = 0; x.states[state].flat_cap = 0;
+                    return 0;
+                }
+                fn w_ensure_flat_room(need: i64) -> i32 {
+                    if !x.states[state].flat_active || x.states[state].flat_count + need <= x.states[state].flat_cap { return 0; }
+                    if x.states[state].flat_count + need > flat_max_rows { return w_drain_flat(); }
+                    var next_cap = if x.states[state].flat_cap == 0 { 256 as i64 } else { x.states[state].flat_cap * 2 };
+                    while next_cap < x.states[state].flat_count + need { next_cap *= 2; }
+                    if next_cap > flat_max_rows { next_cap = flat_max_rows; }
+                    let alloc = gs_slab::allocate_checked(p,b,x.owner,gs_memory::QUERY,gs_slab::BYTES,next_cap * flat_stride,gs_memory::Handle {},false);
+                    if alloc.status != 0 {
+                        if alloc.status == LIMIT { return w_drain_flat(); }
+                        return fail(alloc.status);
+                    }
+                    if x.states[state].scratch.pool == 0 {
+                        x.states[state].scratch = alloc.handle;
+                    } else {
+                        x.growth = alloc.handle;
+                        if x.states[state].flat_count > 0 {
+                            let old_v = gs_slab::view(p,b,x.states[state].scratch);
+                            if old_v.status != 0 { return fail(old_v.status); }
+                            let dst_v = gs_slab::view(p,b,x.growth);
+                            if dst_v.status != 0 { return fail(dst_v.status); }
+                            let words = x.states[state].flat_count * (cols + 1);
+                            var wrem = x.states[state].flat_count as u64;
+                            while wrem > 0 {
+                                let wc = if wrem > 1024 { 1024 as u64 } else { wrem };
+                                if !gs_work::spend(meter,context,wc,Poll) { return fail(meter.status); }
+                                wrem -= wc;
+                            }
+                            for w in words { gs_page::write_u64(dst_v.bytes,w * 8,gs_page::read_u64(old_v.bytes,w * 8)); }
+                        }
+                        let rel = gs_slab::release(p,b,x.states[state].scratch);
+                        if rel != 0 { return fail(rel); }
+                        x.states[state].scratch = x.growth; x.growth = gs_slab::Handle {};
+                    }
+                    x.states[state].flat_cap = next_cap;
+                    return 0;
+                }
                 let scan_id = unwrap_direct_scan(inv,node.left);
-                if scan_id >= 0 && is_bigint_only(child_fields) && plan.nodes[scan_id].required.count == child_fields.count {
-                    let scan_st = base + scan_id; let cols = child_fields.count;
+                if scan_id >= 0 && is_bigint_only(child_fields) && plan.nodes[scan_id].required.count == cols {
+                    let scan_st = base + scan_id;
                     var vals: i64[8] = [0;8]; var pres: u8[8] = [0;8]; var row_buf: u8[128] = [0;128];
                     loop {
                         let pulled = pull_scan_batch(inv,scan_id,Demand { rows: 128, columnar: true });
                         if pulled.diagnostic.status != 0 { return pulled.diagnostic.status; }
                         if pulled.done { break; }
                         if pulled.batch_rows > 0 {
-                            let view = gs_slab::view(p,b,x.states[scan_st].output);
-                            if view.status != 0 { return fail(view.status); }
-                            let buf = view.bytes; let stride = pulled.batch_stride; let nbase = cols * stride * 8;
-                            for r in pulled.batch_rows {
-                                for c in cols {
-                                    pres[c] = buf[nbase + c * stride + r];
-                                    vals[c] = gs_page::read_u64(buf,(c * stride + r) * 8) as! i64;
+                            if x.states[state].flat_active {
+                                let gr = w_ensure_flat_room(pulled.batch_rows);
+                                if gr != 0 { return gr; }
+                            }
+                            if x.states[state].flat_active {
+                                if !gs_work::spend(meter,context,pulled.batch_rows as u64,Poll) { return fail(meter.status); }
+                                let view = gs_slab::view(p,b,x.states[scan_st].output);
+                                if view.status != 0 { return fail(view.status); }
+                                let fv = gs_slab::view(p,b,x.states[state].scratch);
+                                if fv.status != 0 { return fail(fv.status); }
+                                let buf = view.bytes; let fbuf = fv.bytes;
+                                let stride = pulled.batch_stride; let nbase = cols * stride * 8;
+                                let fc0 = x.states[state].flat_count;
+                                for r in pulled.batch_rows {
+                                    let rbase = (fc0 + r) * flat_stride;
+                                    var pm: u64 = 0;
+                                    for c in cols {
+                                        if buf[nbase + c * stride + r] != 0 {
+                                            pm |= 1 as u64 << c;
+                                            gs_page::write_u64(fbuf,rbase + c * 8,gs_page::read_u64(buf,(c * stride + r) * 8));
+                                        } else { gs_page::write_u64(fbuf,rbase + c * 8,0); }
+                                    }
+                                    gs_page::write_u64(fbuf,rbase + cols * 8,pm);
                                 }
-                                let len = encode_bigint_row(row_buf,vals,pres,cols);
-                                let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                                    row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
-                                if saved != 0 { return saved; }
+                                x.states[state].flat_count = fc0 + pulled.batch_rows;
+                            } else {
+                                let view = gs_slab::view(p,b,x.states[scan_st].output);
+                                if view.status != 0 { return fail(view.status); }
+                                let buf = view.bytes; let stride = pulled.batch_stride; let nbase = cols * stride * 8;
+                                for r in pulled.batch_rows {
+                                    for c in cols {
+                                        pres[c] = buf[nbase + c * stride + r];
+                                        vals[c] = gs_page::read_u64(buf,(c * stride + r) * 8) as! i64;
+                                    }
+                                    let len = encode_bigint_row(row_buf,vals,pres,cols);
+                                    let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                                        row_buf[..len],x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                                    if saved != 0 { return saved; }
+                                }
                             }
                         } else {
                             let child_row = bytes(b,p,x,scan_st); if child_row.status != 0 { return fail(child_row.status); }
+                            if x.states[state].flat_active {
+                                let gr = w_ensure_flat_room(1); if gr != 0 { return gr; }
+                            }
+                            if x.states[state].flat_active {
+                                let cdir = gs_query_order::fast_directory(cols);
+                                let fv = gs_slab::view(p,b,x.states[state].scratch);
+                                if fv.status != 0 { return fail(fv.status); }
+                                let rbase = x.states[state].flat_count * flat_stride; var pm: u64 = 0;
+                                for c in cols {
+                                    let cv, cok = decode_bigint_fast(child_row.bytes,cdir,c);
+                                    if cok { pm |= 1 as u64 << c; gs_page::write_u64(fv.bytes,rbase + c * 8,cv as! u64); }
+                                    else { gs_page::write_u64(fv.bytes,rbase + c * 8,0); }
+                                }
+                                gs_page::write_u64(fv.bytes,rbase + cols * 8,pm);
+                                x.states[state].flat_count += 1;
+                            } else {
+                                let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
+                                    child_row.bytes,x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
+                                if saved != 0 { return saved; }
+                            }
+                        }
+                    }
+                } else {
+                    let cdir = gs_query_order::fast_directory(cols);
+                    loop {
+                        let produced = advance(inv,node.left,depth + 1);
+                        if produced > 1 { return produced; } if produced == 1 { break; }
+                        let child_row = bytes(b,p,x,base + node.left); if child_row.status != 0 { return fail(child_row.status); }
+                        if x.states[state].flat_active {
+                            let gr = w_ensure_flat_room(1); if gr != 0 { return gr; }
+                        }
+                        if x.states[state].flat_active {
+                            let fv = gs_slab::view(p,b,x.states[state].scratch);
+                            if fv.status != 0 { return fail(fv.status); }
+                            let rbase = x.states[state].flat_count * flat_stride; var pm: u64 = 0;
+                            for c in cols {
+                                let cv, cok = decode_bigint_fast(child_row.bytes,cdir,c);
+                                if cok { pm |= 1 as u64 << c; gs_page::write_u64(fv.bytes,rbase + c * 8,cv as! u64); }
+                                else { gs_page::write_u64(fv.bytes,rbase + c * 8,0); }
+                            }
+                            gs_page::write_u64(fv.bytes,rbase + cols * 8,pm);
+                            x.states[state].flat_count += 1;
+                        } else {
                             let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
                                 child_row.bytes,x.types[ts..ts + cols],x.options.temp_parent,meter,context,io,Poll));
                             if saved != 0 { return saved; }
                         }
                     }
-                } else {
-                    loop {
-                        let produced = advance(inv,node.left,depth + 1);
-                        if produced > 1 { return produced; } if produced == 1 { break; }
-                        let child_row = bytes(b,p,x,base + node.left); if child_row.status != 0 { return fail(child_row.status); }
-                        let saved = disk(gs_query_rows::append_raw(b,p,tracker,run,quota,rows,x.states[state].store,
-                            child_row.bytes,x.types[ts..ts + child_fields.count],x.options.temp_parent,meter,context,io,Poll));
-                        if saved != 0 { return saved; }
-                    }
                 }
                 var options = gs_query_sort::Options { memory_bytes: x.options.memory_bytes,
                     hard_row_bytes: x.options.hard_row_bytes, temp_parent: x.options.temp_parent, max_fan_in: x.options.merge_fan_in };
-                let maximum = gs_query_rows::max_row_bytes(rows,x.states[state].store);
-                if maximum >= 12 { options.hard_row_bytes = maximum; }
-                let ordered = gs_query_sort::sort(b,p,tracker,run,quota,rows,sorts,x.states[state].store,
-                    x.types[ts..ts + child_fields.count],x.keys[ks..ks + partition_keys + order_keys],-1,
-                    x.owner,x.identity.runtime,x.identity.invocation,options,meter,context,io,Poll);
-                x.states[state].sort = ordered.handle;
-                if disk(ordered.diagnostic) != 0 { return failure.status; }
-                let removed = drop(x.states[state].store); if removed != 0 { return removed; }
-                x.states[state].phase = 1;
+                if x.states[state].flat_active {
+                    let ordered = gs_query_sort::sort_flat(b,p,sorts,x.states[state].scratch,x.states[state].flat_count,cols,
+                        x.types[ts..ts + cols],x.keys[ks..ks + nkeys_w],
+                        x.owner,x.identity.runtime,x.identity.invocation,options,meter,context,Poll);
+                    if ordered.diagnostic.status == 0 {
+                        x.states[state].sort = ordered.handle;
+                        x.states[state].flat_active = false; x.states[state].flat_count = 0; x.states[state].flat_cap = 0;
+                        let removed = drop(x.states[state].store); if removed != 0 { return removed; }
+                        x.states[state].phase = 1;
+                    } else if ordered.diagnostic.status == LIMIT && meter.status == 0 {
+                        let dr = w_drain_flat(); if dr != 0 { return dr; }
+                    } else {
+                        if disk(ordered.diagnostic) != 0 { return failure.status; }
+                    }
+                }
+                if x.states[state].phase != 1 {
+                    let maximum = gs_query_rows::max_row_bytes(rows,x.states[state].store);
+                    if maximum >= 12 { options.hard_row_bytes = maximum; }
+                    let ordered = gs_query_sort::sort(b,p,tracker,run,quota,rows,sorts,x.states[state].store,
+                        x.types[ts..ts + cols],x.keys[ks..ks + nkeys_w],-1,
+                        x.owner,x.identity.runtime,x.identity.invocation,options,meter,context,io,Poll);
+                    x.states[state].sort = ordered.handle;
+                    if disk(ordered.diagnostic) != 0 { return failure.status; }
+                    let removed = drop(x.states[state].store); if removed != 0 { return removed; }
+                    x.states[state].phase = 1;
+                }
+            }
+            if gs_query_sort::is_flat(b,sorts,x.states[state].sort) {
+                var ivals: i64[8] = [0;8]; var ipres: u8[8] = [0;8];
+                let popped = gs_query_sort::pop_flat_row(b,p,sorts,x.states[state].sort,ivals,ipres,meter,context,Poll);
+                if popped == 1 { x.states[state].done = true; return 1; }
+                if popped != 0 { return fail(popped); }
+                let dir = gs_query_order::fast_directory(child_fields.count);
+                if partition_keys > 0 {
+                    var same_part = false;
+                    if x.states[state].row > 0 {
+                        let prev = gs_slab::view(p,b,x.states[state].previous);
+                        if prev.status != 0 { return fail(prev.status); }
+                        same_part = true;
+                        for pk in partition_keys {
+                            let pcol = x.keys[ks + pk].column;
+                            let pv, pok = decode_bigint_fast(prev.bytes[..x.states[state].previous_bytes],dir,pcol);
+                            let cok = ipres[pcol] != 0;
+                            if pok != cok || (pok && pv != ivals[pcol]) { same_part = false; break; }
+                        }
+                    }
+                    if !same_part {
+                        let slot_base = x.states[state].agg_base;
+                        for j in window.calls.count {
+                            let call = plan.window_calls[plan.ids[window.calls.start + j]];
+                            let in_type = if call.argument < 0 { gs_value::Type {} } else { plan.expressions[call.argument].descriptor };
+                            let init = gs_aggregate::initialize(call.aggregate_kind,in_type);
+                            if init.status != 0 { return fail(init.status); }
+                            x.agg_states[slot_base + j] = init.state;
+                        }
+                        var pbuf: u8[128] = [0;128];
+                        let plen = encode_bigint_row(pbuf,ivals,ipres,child_fields.count);
+                        let saved = save_previous(state,pbuf[..plen]); if saved != 0 { return saved; }
+                    }
+                }
+                let slot_base = x.states[state].agg_base;
+                for j in window.calls.count {
+                    let acol = x.indices[is + j];
+                    if acol < 0 {
+                        let added = gs_aggregate::add_count_batch(x.agg_states[slot_base + j],1);
+                        if added != 0 { return fail(added); }
+                    } else if ipres[acol] != 0 {
+                        let added = gs_aggregate::add_bigint_fast(x.agg_states[slot_base + j],ivals[acol]);
+                        if added != 0 { return fail(added); }
+                    }
+                }
+                let map_base = is + window.calls.count;
+                if is_bigint_only(output_fields) {
+                    var vals: i64[8] = [0;8]; var pres: u8[8] = [0;8];
+                    for i in output_fields.count {
+                        let mapped = x.indices[map_base + i];
+                        if mapped >= 0 { vals[i] = ivals[mapped]; pres[i] = ipres[mapped]; }
+                        else {
+                            let j = -1 - mapped;
+                            let finished = gs_aggregate::finish_fast(x.agg_states[slot_base + j]);
+                            if finished.status != 0 { return fail(finished.status); }
+                            vals[i] = finished.value.integer; pres[i] = if finished.value.is_null { 0 } else { 1 };
+                        }
+                    }
+                    if !gs_work::spend(meter,context,(output_fields.count + window.calls.count * 4) as u64,Poll) { return fail(meter.status); }
+                    x.states[state].row += 1;
+                    return fail(write_bigint_output(b,p,x,state,vals,pres,output_fields.count,meter,context,Poll));
+                }
+                clear_cells(x,state);
+                let storage = gs_aggregate::Storage {};
+                for i in output_fields.count {
+                    let mapped = x.indices[map_base + i];
+                    if mapped >= 0 {
+                        let copied = put(b,p,x,state,i,gs_value::Value { descriptor: x.types[ts + mapped], is_null: ipres[mapped] == 0, integer: ivals[mapped] },meter,context,Poll);
+                        if copied != 0 { return fail(copied); }
+                    } else {
+                        let j = -1 - mapped;
+                        let finished = gs_aggregate::finish_metered(x.agg_states[slot_base + j],storage,meter,context,Poll);
+                        if finished.status != 0 { return fail(finished.status); }
+                        let copied = put(b,p,x,state,i,finished.value,meter,context,Poll); if copied != 0 { return fail(copied); }
+                    }
+                }
+                x.states[state].row += 1;
+                return fail(encode(b,p,x,state,output_fields.count,meter,context,Poll));
             }
             let row = gs_query_sort::next(b,p,run,rows,sorts,x.states[state].sort,
                 x.types[ts..ts + child_fields.count],x.keys[ks..ks + partition_keys + order_keys],meter,context,io,Poll);
@@ -5569,12 +6219,20 @@ fn execute_operation<C,Open,Next,Close,Call,Poll>(b: gs_memory::Broker&, account
                         if fast_int {
                             let rdir = gs_query_order::fast_directory(count);
                             let rcol = x.indices[split];
+                            let inline_other = if rk_type.tag == gs_value::BIGINT && count == 2 && is_bigint_only(right_fields) { 1 - rcol } else { -1 };
+                            x.states[state].join_inline_col = inline_other as i8;
                             for i in build_count {
                                 let row = read(x.states[state].store,i); if row.status != 0 { return row.status; }
                                 if rk_type.tag == gs_value::BIGINT {
                                     let kv, kok = decode_bigint_fast(row.bytes,rdir,rcol);
-                                    let added = gs_query_join::insert_int1(hashes,index.handle,kv,!kok,i,meter,context,Poll);
-                                    if added != 0 { return fail(added); }
+                                    if inline_other >= 0 {
+                                        let ov, ook = decode_bigint_fast(row.bytes,rdir,inline_other);
+                                        let added = gs_query_join::insert_int1_val(hashes,index.handle,kv,!kok,ov,!ook,i,meter,context,Poll);
+                                        if added != 0 { return fail(added); }
+                                    } else {
+                                        let added = gs_query_join::insert_int1(hashes,index.handle,kv,!kok,i,meter,context,Poll);
+                                        if added != 0 { return fail(added); }
+                                    }
                                 } else {
                                     let kv = gs_value::decode_field_metered(row.bytes,rdir,rcol,rk_type,meter,context,Poll);
                                     if kv.status != 0 { return fail(kv.status); }

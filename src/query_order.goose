@@ -556,6 +556,11 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
     }
     return 0;
 }
+fn sort_flat_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, nkeys: i64, all_nonnull: bool,
+    meter: gs_work::Meter&, context: C&) -> i32 {
+    if rows.len <= 1 { return 0; }
+    return sort_fast_rows(rows,k0,k1,Key {},nkeys,gs_value::RowDirectory {},all_nonnull,meter,context,Poll);
+}
 // Sort admitted row views in place. Payloads never move or copy. On nonzero
 // status metadata may be partially permuted and must not be emitted as sorted.
 fn sort<C,Poll>(rows: Row[:], types: const gs_value::Type[:], keys: const Key[:],

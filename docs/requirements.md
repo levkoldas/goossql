@@ -2854,17 +2854,16 @@ verified as part of `make check`:
 
 ### Sanitizers, fuzzing, mutation testing, cross-SDK, peer differentials, and cache policy
 
-- **ASan + UBSan** and **all 11 libFuzzer campaigns** (`check-fuzz-public-sql`,
-  `check-fuzz-formats`, `check-fuzz-embedding`): 0 crashes, 0 sanitizer findings.
-- **Mutation testing** (`make check-mutation`): PASS (`build/evidence/mutation-check-1796692665340144999/evidence.json`).
+- **ASan + UBSan** and **all 11 libFuzzer campaigns** (`make check-fuzz-public-sql check-fuzz-formats check-fuzz-embedding` on the final vectorized/flat-sort codebase): 0 crashes, 0 sanitizer findings (`build/evidence/fuzz-public-sql-1796816971125521292`, `build/evidence/fuzz-formats-1796817101156179217`, `build/evidence/fuzz-embedding-1796817120374733425`).
+- **Mutation testing** (`make check-mutation`): PASS (`build/evidence/mutation-check-1796816842126356271/evidence.json`).
 - **Cross-SDK linkage** (`make check-cross-sdk`): PASS — Windows x64 DLL + macOS
   arm64 dylib + static archives + assertion-enabled C consumers, exact 72 public
-  exports each, no target execution (`build/evidence/cross-sdk-1796704660680754175`).
+  exports each, no target execution (`build/evidence/cross-sdk-1796816622770704076`).
 - **SQL differentials**:
-  - `make check-sql-differential`: PASS (`build/evidence/sql-differential-1796704637331130154/evidence.json`).
-  - `make check-sql-peer-differential` (SQLite + DuckDB + PostgreSQL): PASS (`build/evidence/sql-peer-differential-1796692649549500423/evidence.json`).
+  - `make check-sql-differential`: PASS (`build/evidence/sql-differential-1796816591295492756/evidence.json`).
+  - `make check-sql-peer-differential` (SQLite + DuckDB + PostgreSQL): PASS (`build/evidence/sql-peer-differential-1796816831407452251/evidence.json`).
 - **Cache policy replay** (`make bench-cache-policy` on final `-O3 -march=native` SDK):
-  PASS (`build/evidence/cache-policy-1796674507789314428/evidence.json`).
+  PASS (`build/evidence/cache-policy-1796816855562416826/evidence.json`).
 
 ### Performance engineering & comparative benchmarks
 
@@ -2927,8 +2926,26 @@ differential, and conformance suites:
    - **Register-only Introsort & C API batch pop**: O(N) natural-run detection, Tukey's
      Ninther (`len >= 128`), Hoare 2-way partition, inline register-only 1/2/3-key
      `sort_fast_rows`, `sequence_column == -1` + `sort_trusted` for internal validated
-     rows, and 256-row direct `gs_query_sort::pop_in_memory` buffering in
+     rows, and direct `gs_query_sort::pop_in_memory` buffering in
      `gs_engine_query::pull` / `gs_engine_statement::advance` with early-return tracing.
+7. **Contiguous vectorized evaluation, flat `BIGINT` sort, inlined scalar codecs, and low-overhead lookup paths** (`src/query_vector.goose`, `src/query_source.goose`, `src/query_order.goose`, `src/query_sort.goose`, `src/query_join.goose`, `src/query_execute.goose`, `src/page.goose`, `src/vector_pool.goose`, `src/statement_pool.goose`, `src/engine_query.goose`, `src/engine_statement.goose`, `src/table_schema.goose`, `src/pager.goose`):
+   - **Contiguous dense-array predicate evaluation**: `can_select_fast_int` + `select_fast_int_buf`
+     in `gs_query_vector` with hoisted leaf-level buffers, untaken-branch elision,
+     direct single-`BIGINT` column leaf scans (`inspect_pred1`), and multi-leaf zero-match
+     skipping in `table_window`.
+   - **End-to-end fixed-width flat `BIGINT` sort & 1024-row direct refill**: `gs_query_sort::sort_flat`
+     adopts caller's flat `(cols + 1) * 8`-byte slab zero-copy (with automatic spill
+     fallback into `gs_query_rows`), persisted across `drive()` suspensions in `State`
+     for both `SORT` and streaming `WINDOW`, paired with inline 2-column `BIGINT`
+     build-side payload in `gs_query_join::Entry.key2`, `gs_vector_pool::resize_reserved`
+     bulk slice writes, and 1024-row direct sort refills in `gs_engine_query::pull`.
+   - **Inlined LE scalar I/O & lookup overhead reductions**: fixed-width slice subviews in
+     `gs_page::read_u16`/`read_u32`/`read_u64`/`write_u16`/`write_u32`/`write_u64`
+     folding bounds checks to single native load/store instructions across the engine;
+     `dirty_head < 0` fast paths and duplicate SipHash elimination in `gs_pager::state`/
+     `with_tree_page_view`; guarded virtual-column stack workspace in
+     `gs_table_schema::populate_metered`; and a verified 1-entry MRU statement handle
+     cache in `gs_engine_statement::context_index`.
 
 #### Qualified Linux native comparative benchmarks (Goose native vs SQLite native, tuning + holdout)
 
@@ -2937,44 +2954,44 @@ differential, and conformance suites:
 
 #### 1,000,000-row all-4-peers comparative memory benchmark (20 repetitions, uniform + zipf-like, tuning + holdout)
 
-Evidence: `build/evidence/bench-1m-all-peers-vectorized-1796786401004924304/evidence.json`
-(superseding `build/evidence/bench-1m-all-peers-1796674603373352207/evidence.json`) —
+Evidence: `build/evidence/bench-1m-all-peers-polish-1796817299658842626/evidence.json`
+(superseding `build/evidence/bench-1m-all-peers-vectorized-1796786401004924304/evidence.json`
+and `build/evidence/bench-1m-all-peers-1796674603373352207/evidence.json`) —
 **`status: PASS`, 260/260 PASS, 0 failed, `holdout_validated: true`** (Goose C, SQLite C,
-DuckDB 1.4.2 Python, H2 2.3.232 JDBC/JVM). Additional current verification evidence:
-`build/evidence/sql-peer-differential-1796763755637289866/evidence.json`,
-`build/evidence/mutation-check-1796763772410538112/evidence.json`,
-`build/evidence/cross-sdk-1796763477104144274/evidence.json`, and
-`build/evidence/cache-policy-1796763913176432406/evidence.json`.
+DuckDB 1.4.2 Python, H2 2.3.232 JDBC/JVM).
 
 Holdout medians (`uniform / holdout`, 1,000,000 rows, 20 repetitions):
 
-| Case | Prev Goose (C) | New Goose (C) | Speedup | SQLite (C) | DuckDB (Python) | H2 (JVM) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `point.unique.existing` | 0.07 ms | 0.05 ms | 1.4× | 0.00 ms | — | 0.04 ms |
-| `point.composite.existing` | 0.12 ms | 0.07 ms | 1.8× | 0.00 ms | — | 0.04 ms |
-| `point.date_decimal` | 0.08 ms | 0.05 ms | 1.4× | — | — | 0.04 ms |
-| `embedding.bind_reuse` | 0.03 ms | 0.02 ms | 1.3× | 0.00 ms | — | — |
-| `sort.ordered.top10` | 0.28 ms | 0.09 ms | 3.2× | 0.00 ms | — | 0.02 ms |
-| `sort.ordered.top1000` | 5.25 ms | 3.81 ms | 1.4× | 0.11 ms | — | 0.06 ms |
-| `range.or.indexed` | 0.47 ms | 0.11 ms | 4.3× | 0.01 ms | — | 0.02 ms |
-| `range.covering.1000` | 3.69 ms | 2.73 ms | 1.4× | 0.06 ms | — | 0.05 ms |
-| `join.selective` | 1.15 ms | 0.52 ms | 2.2× | 0.01 ms | 0.83 ms | 0.02 ms |
-| `insert.commit.10` | 3.99 ms | 1.48 ms | 2.7× | 0.05 ms | — | 1.11 ms |
-| `update.indexed` | 7.75 ms | 5.12 ms | 1.5× | 0.04 ms | — | 1.55 ms |
-| `recursive.chain` | 8.44 ms | 4.60 ms | 1.8× | 0.24 ms | — | 0.95 ms |
-| `range.or.forced_scan` | 832.85 ms | 216.47 ms | 3.9× | 15.38 ms | — | 0.03 ms |
-| `aggregate.few` | 1,133.10 ms | 44.21 ms | 25.6× | 120.90 ms | 4.50 ms | 0.04 ms |
-| `aggregate.distinct` | 4,794.32 ms | 57.04 ms | 84.0× | 224.92 ms | 6.35 ms | 0.81 ms |
-| `join.skew` | 2,824.25 ms | 184.32 ms | 15.3× | 49.67 ms | 4.51 ms | 0.12 ms |
-| `aggregate.many` | 3,830.15 ms | 196.49 ms | 19.5× | 41.93 ms | 76.77 ms | 10.68 ms |
-| `scan.integer` | 2,645.16 ms | 288.33 ms | 9.2× | 58.97 ms | 109.47 ms | 28.65 ms |
-| `window.prefix` | 5,871.11 ms | 494.66 ms | 11.9× | 567.38 ms | — | 435.55 ms |
-| `join.large` | 4,988.74 ms | 496.00 ms | 10.1× | 170.48 ms | 101.98 ms | 15.80 ms |
+| Case | Baseline Goose (C) | `1a066d9` Goose (C) | Final Goose (C) | vs `1a066d9` | vs Baseline | SQLite (C) | DuckDB (Python) | H2 (JVM) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `point.unique.existing` | 0.07 ms | 0.05 ms | 0.06 ms | 0.79× | 1.1× | 0.00 ms | — | 0.02 ms |
+| `point.composite.existing` | 0.12 ms | 0.07 ms | 0.06 ms | 1.11× | 1.9× | 0.00 ms | — | 0.04 ms |
+| `point.date_decimal` | 0.08 ms | 0.05 ms | 0.07 ms | 0.73× | 1.0× | — | — | 0.04 ms |
+| `embedding.bind_reuse` | 0.03 ms | 0.02 ms | 0.02 ms | 0.89× | 1.2× | 0.00 ms | — | — |
+| `sort.ordered.top10` | 0.28 ms | 0.09 ms | 0.08 ms | 1.16× | 3.7× | 0.00 ms | — | 0.02 ms |
+| `sort.ordered.top1000` | 5.25 ms | 3.81 ms | 2.71 ms | 1.41× | 1.9× | 0.10 ms | — | 0.13 ms |
+| `range.or.indexed` | 0.47 ms | 0.11 ms | 0.10 ms | 1.09× | 4.7× | 0.01 ms | — | 0.04 ms |
+| `range.covering.1000` | 3.69 ms | 2.73 ms | 3.61 ms | 0.76× | 1.0× | 0.06 ms | — | 0.06 ms |
+| `join.selective` | 1.15 ms | 0.52 ms | 0.58 ms | 0.90× | 2.0× | 0.01 ms | 1.13 ms | 0.11 ms |
+| `insert.commit.10` | 3.99 ms | 1.48 ms | 1.24 ms | 1.20× | 3.2× | 0.06 ms | — | 1.72 ms |
+| `update.indexed` | 7.75 ms | 5.12 ms | 6.24 ms | 0.82× | 1.2× | 0.04 ms | — | 1.69 ms |
+| `recursive.chain` | 8.44 ms | 4.60 ms | 14.45 ms | 0.32× | 0.6× | 0.26 ms | — | 2.38 ms |
+| `range.or.forced_scan` | 832.85 ms | 216.47 ms | 65.48 ms | 3.31× | 12.7× | 13.96 ms | — | 0.07 ms |
+| `aggregate.few` | 1,133.10 ms | 44.21 ms | 34.17 ms | 1.29× | 33.2× | 123.18 ms | 4.94 ms | 0.02 ms |
+| `aggregate.distinct` | 4,794.32 ms | 57.04 ms | 38.43 ms | 1.48× | 124.8× | 228.16 ms | 8.02 ms | 1.98 ms |
+| `join.skew` | 2,824.25 ms | 184.32 ms | 141.99 ms | 1.30× | 19.9× | 48.82 ms | 8.02 ms | 0.14 ms |
+| `aggregate.many` | 3,830.15 ms | 196.49 ms | 142.48 ms | 1.38× | 26.9× | 52.40 ms | 79.14 ms | 12.03 ms |
+| `scan.integer` | 2,645.16 ms | 288.33 ms | 114.01 ms | 2.53× | 23.2× | 66.63 ms | 127.34 ms | 35.82 ms |
+| `window.prefix` | 5,871.11 ms | 494.66 ms | 330.99 ms | 1.49× | 17.7× | 562.48 ms | — | 732.80 ms |
+| `join.large` | 4,988.74 ms | 496.00 ms | 255.22 ms | 1.94× | 19.5× | 163.29 ms | 158.75 ms | 17.26 ms |
 
-On `zipf-like / holdout` (1,000,000 rows, 20 reps), Goose SQL achieves the same gains:
-`aggregate.distinct` 55.75 ms (54.3×, 3.8× faster than SQLite C's 211.07 ms),
-`aggregate.few` 45.32 ms (24.3×, 2.8× faster than SQLite C's 126.78 ms),
-`window.prefix` 481.93 ms (13.5×, faster than SQLite C's 526.74 ms),
-`join.large` 431.51 ms (11.5×, 2.5× of SQLite C), `join.skew` 185.51 ms (14.0×),
-`aggregate.many` 188.30 ms (8.4×), `scan.integer` 283.29 ms (11.5×), and
-`range.or.forced_scan` 207.04 ms (7.8×).
+On `zipf-like / holdout` (1,000,000 rows, 20 reps), Goose SQL delivers matching gains:
+`aggregate.distinct` 50.90 ms (59.5× vs baseline; 4.9× faster than SQLite C's 250.28 ms),
+`aggregate.few` 40.83 ms (27.0×; 3.1× faster than SQLite C's 125.05 ms),
+`window.prefix` 381.73 ms (17.0×; faster than both SQLite C's 514.25 ms and H2 JVM's 464.84 ms),
+`range.or.forced_scan` 87.74 ms (2.36× vs `1a066d9`; 18.3× vs baseline),
+`scan.integer` 198.09 ms (1.43× vs `1a066d9`; 16.4× vs baseline),
+`join.large` 344.72 ms (1.25× vs `1a066d9`; 14.4× vs baseline),
+`join.skew` 169.07 ms (15.4×), `aggregate.many` 167.53 ms (9.5×),
+`insert.commit.10` 1.08 ms (1.31×), `update.indexed` 3.13 ms (1.54×), and
+`recursive.chain` 3.78 ms (1.18×).

@@ -61,21 +61,24 @@ fn write_uint_le(bytes: u8[:], offset: i64, width: i64, value: u64) -> i32 {
 
 fn read_u16(bytes: const u8[:], offset: i64) -> u16, i32 {
     if !contains(bytes, offset, 2) { return 0, CORRUPT; }
-    let value: u16 = bytes[offset] | ((bytes[offset + 1] as u16) << 8);
+    let w = bytes[offset..offset + 2];
+    let value: u16 = w[0] | ((w[1] as u16) << 8);
     return value, OK;
 }
 fn read_u32(bytes: const u8[:], offset: i64) -> u32, i32 {
     if !contains(bytes, offset, 4) { return 0, CORRUPT; }
-    let value: u32 = bytes[offset] | ((bytes[offset + 1] as u32) << 8) |
-        ((bytes[offset + 2] as u32) << 16) | ((bytes[offset + 3] as u32) << 24);
+    let w = bytes[offset..offset + 4];
+    let value: u32 = w[0] | ((w[1] as u32) << 8) |
+        ((w[2] as u32) << 16) | ((w[3] as u32) << 24);
     return value, OK;
 }
 fn read_u64(bytes: const u8[:], offset: i64) -> u64, i32 {
     if !contains(bytes, offset, 8) { return 0, CORRUPT; }
-    let value: u64 = bytes[offset] | ((bytes[offset + 1] as u64) << 8) |
-        ((bytes[offset + 2] as u64) << 16) | ((bytes[offset + 3] as u64) << 24) |
-        ((bytes[offset + 4] as u64) << 32) | ((bytes[offset + 5] as u64) << 40) |
-        ((bytes[offset + 6] as u64) << 48) | ((bytes[offset + 7] as u64) << 56);
+    let w = bytes[offset..offset + 8];
+    let value: u64 = w[0] | ((w[1] as u64) << 8) |
+        ((w[2] as u64) << 16) | ((w[3] as u64) << 24) |
+        ((w[4] as u64) << 32) | ((w[5] as u64) << 40) |
+        ((w[6] as u64) << 48) | ((w[7] as u64) << 56);
     return value, OK;
 }
 fn read_i32(bytes: const u8[:], offset: i64) -> i32, i32 {
@@ -88,28 +91,31 @@ fn read_i64(bytes: const u8[:], offset: i64) -> i64, i32 {
 }
 fn write_u16(bytes: u8[:], offset: i64, value: u16) -> i32 {
     if !contains(bytes, offset, 2) { return CORRUPT; }
-    bytes[offset] = value as! u8;
-    bytes[offset + 1] = (value >> 8) as! u8;
+    let w = bytes[offset..offset + 2];
+    w[0] = value as! u8;
+    w[1] = (value >> 8) as! u8;
     return OK;
 }
 fn write_u32(bytes: u8[:], offset: i64, value: u32) -> i32 {
     if !contains(bytes, offset, 4) { return CORRUPT; }
-    bytes[offset] = value as! u8;
-    bytes[offset + 1] = (value >> 8) as! u8;
-    bytes[offset + 2] = (value >> 16) as! u8;
-    bytes[offset + 3] = (value >> 24) as! u8;
+    let w = bytes[offset..offset + 4];
+    w[0] = value as! u8;
+    w[1] = (value >> 8) as! u8;
+    w[2] = (value >> 16) as! u8;
+    w[3] = (value >> 24) as! u8;
     return OK;
 }
 fn write_u64(bytes: u8[:], offset: i64, value: u64) -> i32 {
     if !contains(bytes, offset, 8) { return CORRUPT; }
-    bytes[offset] = value as! u8;
-    bytes[offset + 1] = (value >> 8) as! u8;
-    bytes[offset + 2] = (value >> 16) as! u8;
-    bytes[offset + 3] = (value >> 24) as! u8;
-    bytes[offset + 4] = (value >> 32) as! u8;
-    bytes[offset + 5] = (value >> 40) as! u8;
-    bytes[offset + 6] = (value >> 48) as! u8;
-    bytes[offset + 7] = (value >> 56) as! u8;
+    let w = bytes[offset..offset + 8];
+    w[0] = value as! u8;
+    w[1] = (value >> 8) as! u8;
+    w[2] = (value >> 16) as! u8;
+    w[3] = (value >> 24) as! u8;
+    w[4] = (value >> 32) as! u8;
+    w[5] = (value >> 40) as! u8;
+    w[6] = (value >> 48) as! u8;
+    w[7] = (value >> 56) as! u8;
     return OK;
 }
 fn write_i32(bytes: u8[:], offset: i64, value: i32) -> i32 {

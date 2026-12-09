@@ -47,6 +47,7 @@ struct Entry {
     heap: gs_query_order::Head[64] = [gs_query_order::Head {};64], heads: i64 = 0,
     pending_run: i64 = -1, output: gs_query_rows::Handle = gs_query_rows::Handle {},
     cursor: i64 = 0, skipped: u64 = 0, emitted: u64 = 0, top_k: bool = false, k: i64 = 0,
+    flat: bool = false,
     diagnostic: gs_temporary::Result = gs_temporary::Result {}
 }
 root struct Cursor {
@@ -220,10 +221,43 @@ fn flush<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native
     }
     return 0;
 }
-struct InMemorySpan { status: i32 = 0, start: i64 = 0, count: i64 = 0, fields: i64 = 0, done: bool = false }
+struct InMemorySpan { status: i32 = 0, start: i64 = 0, count: i64 = 0, fields: i64 = 0, flat: bool = false, done: bool = false }
 fn is_in_memory(b: const gs_memory::Broker&, c: const Cursor&, h: Handle) -> bool {
     let i = index(b,c,h);
     return i >= 0 && c.entries[i].ready && c.entries[i].run_count == 0;
+}
+fn is_flat(b: const gs_memory::Broker&, c: const Cursor&, h: Handle) -> bool {
+    let i = index(b,c,h);
+    return i >= 0 && c.entries[i].ready && c.entries[i].flat;
+}
+fn flat_payload(b: const gs_memory::Broker&, c: const Cursor&, h: Handle) -> gs_slab::Handle {
+    let i = index(b,c,h);
+    return if i >= 0 && c.entries[i].flat { c.entries[i].payload } else { gs_slab::Handle {} };
+}
+fn pop_flat_row<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, c: Cursor&, h: Handle,
+    vals: i64[:], pres: u8[:], meter: gs_work::Meter&, context: C&) -> i32 {
+    let i = index(b,c,h);
+    if i < 0 || !c.entries[i].ready || !c.entries[i].flat { return gs_temporary::MISUSE; }
+    let e .= c.entries[i];
+    loop {
+        if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
+        if e.emitted == e.options.limit || e.cursor >= e.count { return 1; }
+        let row_idx = c.rows[e.start + e.cursor].sequence as i64;
+        e.cursor += 1;
+        if e.skipped < e.options.offset { e.skipped += 1; continue; }
+        let view = gs_slab::view(slab,b,e.payload);
+        if view.status != 0 { return view.status; }
+        let stride = (e.fields + 1) * 8;
+        let base = row_idx * stride;
+        let pmask = gs_page::read_u64(view.bytes,base + e.fields * 8);
+        for col in e.fields {
+            let p = (pmask & (1 as u64 << col)) != 0;
+            pres[col] = if p { 1 } else { 0 };
+            vals[col] = if p { gs_page::read_u64(view.bytes,base + col * 8) as! i64 } else { 0 };
+        }
+        e.emitted += 1;
+        return 0;
+    }
 }
 fn pop_in_memory<C,Poll>(b: const gs_memory::Broker&, c: Cursor&, h: Handle, max_rows: i64,
     meter: gs_work::Meter&, context: C&) -> InMemorySpan {
@@ -234,12 +268,12 @@ fn pop_in_memory<C,Poll>(b: const gs_memory::Broker&, c: Cursor&, h: Handle, max
         if !gs_work::spend(meter,context,1,Poll) { return InMemorySpan { status: meter.status }; }
         e.cursor += 1; e.skipped += 1;
     }
-    if e.emitted == e.options.limit || e.cursor >= e.count { return InMemorySpan { fields: e.fields, done: true }; }
+    if e.emitted == e.options.limit || e.cursor >= e.count { return InMemorySpan { fields: e.fields, flat: e.flat, done: true }; }
     let rem_rows = e.count - e.cursor;
     let rem_lim = e.options.limit - e.emitted;
     var take = min(max_rows, rem_rows);
     if rem_lim < take as u64 { take = rem_lim as i64; }
-    if take <= 0 { return InMemorySpan { fields: e.fields, done: true }; }
+    if take <= 0 { return InMemorySpan { fields: e.fields, flat: e.flat, done: true }; }
     var pw = take as u64;
     while pw > 0 {
         let ch = if pw > 1024 { 1024 as u64 } else { pw };
@@ -250,7 +284,7 @@ fn pop_in_memory<C,Poll>(b: const gs_memory::Broker&, c: Cursor&, h: Handle, max
     e.cursor += take;
     e.emitted += take as u64;
     let done = e.emitted == e.options.limit || e.cursor >= e.count;
-    return InMemorySpan { start: start, count: take, fields: e.fields, done: done };
+    return InMemorySpan { start: start, count: take, fields: e.fields, flat: e.flat, done: done };
 }
 fn close<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_budget::Tracker&,
                  run: gs_temporary::Run&, quota: gs_temporary::Quota&, pool: gs_query_rows::Pool&, c: Cursor&, h: Handle&,
@@ -334,6 +368,7 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
     for candidate in c.entries.len {
         let old .= c.entries[candidate];
         if !old.active && old.generation < gs_memory::MAX_GENERATION && old.capacity >= capacity &&
+           old.capacity as u64 * ROW_CHARGE <= gs_memory::available(b,owner,gs_memory::QUERY) &&
            old.type_capacity >= types.len && old.key_capacity >= keys.len &&
            gs_memory::same_retained(old.charge_owner,gs_memory::retained_owner(b,owner)) { i = candidate; break; }
     }
@@ -508,6 +543,142 @@ fn sort<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, tracker: gs_native_
             }
         }
     }
+    e.ready = true; return Result { handle: h };
+}
+// In-memory flat BIGINT sort: adopts flat_slab directly as e.payload (zero copy)
+// with layout [vals[0..cols], pres_mask] per row ((cols + 1) * 8 bytes).
+fn sort_flat<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, c: Cursor&,
+    flat_slab: gs_slab::Handle&, row_count: i64, cols: i64,
+    types: const gs_value::Type[:], keys: const gs_query_order::Key[:],
+    owner: gs_memory::Handle, runtime: u64, invocation: u64, options: Options,
+    meter: gs_work::Meter&, context: C&) -> Result {
+    if runtime == 0 || invocation == 0 || (c.runtime != 0 && (c.runtime != runtime || c.broker != b.identity)) ||
+       gs_memory::connection_index(b,owner) < 0 || cols < 1 || cols > 8 || types.len != cols ||
+       keys.len < 1 || keys.len > 2 || row_count < 0 {
+        return Result { diagnostic: gs_temporary::Result { status: gs_temporary::MISUSE } };
+    }
+    let capacity = if row_count < 1 { 1 } else { row_count };
+    let dir_bytes = capacity as u64 * ROW_CHARGE;
+    if dir_bytes > gs_memory::available(b,owner,gs_memory::QUERY) {
+        return Result { diagnostic: gs_temporary::Result { status: gs_temporary::LIMIT, subcode: gs_error::QUERY_MEMORY } };
+    }
+    var i: i64 = -1;
+    for candidate in c.entries.len {
+        let old .= c.entries[candidate];
+        if !old.active && old.generation < gs_memory::MAX_GENERATION && old.capacity >= capacity &&
+           old.capacity as u64 * ROW_CHARGE <= gs_memory::available(b,owner,gs_memory::QUERY) &&
+           old.type_capacity >= types.len && old.key_capacity >= keys.len &&
+           gs_memory::same_retained(old.charge_owner,gs_memory::retained_owner(b,owner)) { i = candidate; break; }
+    }
+    var start = c.rows.len; var generation: u64 = 1;
+    var type_start = c.types.len; var type_capacity: i64 = 0;
+    var key_start = c.keys.len; var key_capacity: i64 = 0;
+    let growing = i < 0;
+    var cap = capacity;
+    if i >= 0 {
+        let old .= c.entries[i];
+        start = old.start; cap = old.capacity; generation = old.generation + 1;
+        type_start = old.type_start; type_capacity = old.type_capacity;
+        key_start = old.key_start; key_capacity = old.key_capacity;
+        let admitted = gs_memory::reuse_live(b,owner,gs_memory::METADATA,metadata_bytes(old));
+        if admitted != 0 { return Result { diagnostic: gs_temporary::Result { status: admitted } }; }
+        let workspace = gs_memory::reuse_live(b,owner,gs_memory::QUERY,cap as u64 * ROW_CHARGE);
+        if workspace != 0 {
+            let released = gs_memory::release_live(b,owner,gs_memory::METADATA,metadata_bytes(old));
+            return Result { diagnostic: gs_temporary::Result { status: workspace, secondary: released } };
+        }
+    } else {
+        if c.entries.len as u64 >= gs_memory::MAX_LIMIT / ENTRY_CHARGE ||
+           c.rows.len as u64 > gs_memory::MAX_LIMIT / ROW_CHARGE - cap as u64 ||
+           c.types.len as u64 > gs_memory::MAX_LIMIT / TYPE_CHARGE - types.len as u64 ||
+           c.keys.len as u64 > gs_memory::MAX_LIMIT / KEY_CHARGE - keys.len as u64 {
+            return Result { diagnostic: gs_temporary::Result { status: gs_temporary::LIMIT } };
+        }
+        let admitted = gs_temporary::admit(b,owner,ENTRY_CHARGE);
+        if admitted != 0 { return Result { diagnostic: gs_temporary::Result { status: admitted } }; }
+        i = c.entries.len; c.entries.push(Entry {});
+    }
+    c.runtime = runtime; c.broker = b.identity;
+    c.entries[i] = Entry { active: true, generation: generation, invocation: invocation, owner: owner,
+        charge_owner: gs_memory::retained_owner(b,owner), start: start, capacity: if growing { 0 } else { cap },
+        metadata_live: true, directory_live: !growing, options: options, fields: types.len, key_count: keys.len,
+        sequence_column: -1, max_row_bytes: (cols + 1) * 8,
+        type_start: type_start, type_capacity: type_capacity, key_start: key_start, key_capacity: key_capacity,
+        flat: true };
+    var h = Handle { runtime,invocation,i,generation }; let e .= c.entries[i];
+    fn fail_flat(status: i32) -> Result {
+        if e.directory_live { let _ = gs_memory::release_live(b,e.owner,gs_memory::QUERY,e.capacity as u64 * ROW_CHARGE); e.directory_live = false; }
+        if e.metadata_live { let _ = gs_memory::release_live(b,e.owner,gs_memory::METADATA,metadata_bytes(e)); e.metadata_live = false; }
+        e.active = false; e.ready = false;
+        return Result { diagnostic: gs_temporary::Result { status: status } };
+    }
+    if growing {
+        if types.len > 0 {
+            let admitted = gs_temporary::admit(b,owner,types.len as u64 * TYPE_CHARGE);
+            if admitted != 0 { return fail_flat(admitted); }
+            for number in types.len { c.types.push(types[number]); }
+            e.type_capacity = types.len;
+        }
+        if keys.len > 0 {
+            let admitted = gs_temporary::admit(b,owner,keys.len as u64 * KEY_CHARGE);
+            if admitted != 0 { return fail_flat(admitted); }
+            for number in keys.len { c.keys.push(keys[number]); }
+            e.key_capacity = keys.len;
+        }
+        var grown: i64 = 0;
+        while grown < cap {
+            let chunk = min(1024,cap - grown);
+            let bytes = chunk as u64 * ROW_CHARGE;
+            var reservation = gs_memory::reserve(b,owner,gs_memory::QUERY,bytes,bytes);
+            if reservation.status != 0 { return fail_flat(reservation.status); }
+            let committed = gs_memory::commit(b,reservation.handle);
+            if committed != 0 { return fail_flat(committed); }
+            for _ in chunk { c.rows.push(gs_query_order::Row {}); c.offsets.push(0); }
+            grown += chunk; e.capacity = grown; e.directory_live = true;
+            if !gs_work::spend(meter,context,chunk as u64,Poll) { return fail_flat(meter.status); }
+        }
+    } else {
+        for number in types.len { c.types[e.type_start + number] = types[number]; }
+        for number in keys.len { c.keys[e.key_start + number] = keys[number]; }
+    }
+    if row_count > 0 {
+        let view = gs_slab::view(slab,b,flat_slab);
+        if view.status != 0 { return fail_flat(view.status); }
+        let buf = view.bytes;
+        let stride = (cols + 1) * 8;
+        let k0 = keys[0]; let k0_col = k0.column; let k0_bit = 1 as u64 << k0_col;
+        let has_k1 = keys.len == 2;
+        let k1 = if has_k1 { keys[1] } else { gs_query_order::Key {} };
+        let k1_col = if has_k1 { k1.column } else { 0 }; let k1_bit = 1 as u64 << k1_col;
+        var all_nonnull = true;
+        var pw: u64 = 0;
+        for r in row_count {
+            pw += 1;
+            if pw == 1024 {
+                if !gs_work::spend(meter,context,1024,Poll) { return fail_flat(meter.status); }
+                pw = 0;
+            }
+            let base = r * stride;
+            let pmask = gs_page::read_u64(buf,base + cols * 8);
+            let p0 = (pmask & k0_bit) != 0;
+            let v0 = if p0 { gs_page::read_u64(buf,base + k0_col * 8) as! i64 } else { 0 };
+            if !p0 { all_nonnull = false; }
+            var v1: i64 = 0; var s1: u8 = 0;
+            if has_k1 {
+                let p1 = (pmask & k1_bit) != 0;
+                if p1 { v1 = gs_page::read_u64(buf,base + k1_col * 8) as! i64; s1 = 2; }
+                else { s1 = 1; all_nonnull = false; }
+            }
+            c.rows[start + r] = gs_query_order::Row { sequence: r as u64, fast_key: v0, fast_key2: v1,
+                fast_state: if p0 { 2 } else { 1 }, fast_state2: s1 };
+        }
+        if pw > 0 && !gs_work::spend(meter,context,pw,Poll) { return fail_flat(meter.status); }
+        let status = gs_query_order::sort_flat_rows(c.rows[start..start + row_count],k0,k1,keys.len,all_nonnull,meter,context,Poll);
+        if status != 0 { return fail_flat(status); }
+        gs_work::count(meter.physical.sort_runs);
+    }
+    e.payload = flat_slab; flat_slab = gs_slab::Handle {};
+    e.count = row_count; e.used = row_count * (cols + 1) * 8;
     e.ready = true; return Result { handle: h };
 }
 // Returned bytes survive operations on other sort handles. Advancing this

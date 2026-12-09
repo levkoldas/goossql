@@ -385,11 +385,308 @@ fn execute_metered<C,Emit,Poll>(plan: const gs_relational::View&, spec: gs_relat
 // Publish the selected source-order prefix before the first reached SQL
 // fault; status is reserved for immediate execution errors.
 struct Filtered { status: i32 = 0, rows: i64 = 0, fault: gs_error::Code = gs_error::Code {} }
+fn can_select_fast_int(plan: const gs_relational::View&, spec: gs_relational::Expression,
+    columns: const gs_batch::Vector[:], mapping: const i64[:], first: i64, lanes: i64) -> bool {
+    let n = spec.instructions.count; let regs = spec.registers.count;
+    if lanes < 1 || lanes > 128 || first < 0 || first > gs_batch::MAX_ROWS - lanes ||
+       regs < 1 || regs > 16 || n < 1 || n > 48 ||
+       mapping.len != spec.inputs.count { return false; }
+    let types = plan.register_types[spec.registers.start..spec.registers.start + regs];
+    for r in regs {
+        let t = types[r].tag;
+        if t != gs_value::BIGINT && t != gs_value::BOOLEAN { return false; }
+    }
+    for pc in n {
+        let op = plan.instructions[spec.instructions.start + pc];
+        let c = op.opcode;
+        if c == gs_expression::LOAD_CONSTANT {
+            if op.destination < 0 || op.destination >= regs || pc + 1 >= n ||
+               op.index < 0 || op.index >= spec.constants.count { return false; }
+            let ct = plan.constants[spec.constants.start + op.index].descriptor;
+            if !gs_expression::same(ct,types[op.destination]) { return false; }
+        } else if c == gs_expression::LOAD_COLUMN {
+            if op.destination < 0 || op.destination >= regs || pc + 1 >= n ||
+               op.index < 0 || op.index >= spec.inputs.count { return false; }
+            let col = mapping[op.index];
+            if col < 0 || col >= columns.len { return false; }
+            if !gs_expression::same(columns[col].descriptor,types[op.destination]) { return false; }
+        } else if c >= gs_expression::EQUAL && c <= gs_expression::GREATER_EQUAL {
+            if op.a < 0 || op.a >= regs || op.b < 0 || op.b >= regs || op.destination < 0 || op.destination >= regs || pc + 1 >= n { return false; }
+            if types[op.a].tag != gs_value::BIGINT || types[op.b].tag != gs_value::BIGINT || types[op.destination].tag != gs_value::BOOLEAN { return false; }
+        } else if c == gs_expression::BOOLEAN_AND || c == gs_expression::BOOLEAN_OR {
+            if op.a < 0 || op.a >= regs || op.b < 0 || op.b >= regs || op.destination < 0 || op.destination >= regs || pc + 1 >= n { return false; }
+            if types[op.a].tag != gs_value::BOOLEAN || types[op.b].tag != gs_value::BOOLEAN || types[op.destination].tag != gs_value::BOOLEAN { return false; }
+        } else if c == gs_expression::BOOLEAN_NOT {
+            if op.a < 0 || op.a >= regs || op.destination < 0 || op.destination >= regs || pc + 1 >= n { return false; }
+            if types[op.a].tag != gs_value::BOOLEAN || types[op.destination].tag != gs_value::BOOLEAN { return false; }
+        } else if c >= gs_expression::JUMP && c <= gs_expression::BRANCH_NOT_NULL {
+            if c != gs_expression::JUMP && (op.a < 0 || op.a >= regs) { return false; }
+            if op.target <= pc || op.target >= n { return false; }
+            if c != gs_expression::JUMP && pc + 1 >= n { return false; }
+        } else if c == gs_expression::COPY {
+            if op.a < 0 || op.a >= regs || op.destination < 0 || op.destination >= regs || pc + 1 >= n { return false; }
+            if !gs_expression::same(types[op.a],types[op.destination]) { return false; }
+        } else if c == gs_expression::RETURN {
+            if op.a < 0 || op.a >= regs || types[op.a].tag != gs_value::BOOLEAN { return false; }
+        } else { return false; }
+    }
+    return true;
+}
+fn select_fast_int_buf<C,Poll>(plan: const gs_relational::View&, spec: gs_relational::Expression,
+    columns: const gs_batch::Vector[:], mapping: const i64[:], first: i64, lanes: i64,
+    selected: i64[:], rval: i64[:], rpres: u8[:], meter: gs_work::Meter&, context: C&) -> Filtered {
+    let n = spec.instructions.count;
+    var pc_of: u8[128] = [0;128];
+    var active_idx: u8[128] = [0;128];
+    var result_flags: u8[128] = [0;128];
+    var dense_pc: i64 = 0; // >= 0 means ALL lanes 0..lanes-1 are together at dense_pc
+    var total_work: u64 = (n + lanes) as u64;
+    for pc in n {
+        if dense_pc >= 0 {
+            if pc != dense_pc { continue; }
+            let op = plan.instructions[spec.instructions.start + pc];
+            let c = op.opcode;
+            total_work += (1 + lanes) as u64;
+            if c == gs_expression::LOAD_CONSTANT {
+                let constant = plan.constants[spec.constants.start + op.index];
+                let cv = constant.integer; let cp: u8 = if constant.is_null { 0 } else { 1 };
+                let db = op.destination * 128;
+                for i in lanes { rval[db + i] = cv; rpres[db + i] = cp; }
+                dense_pc = pc + 1;
+            } else if c == gs_expression::LOAD_COLUMN {
+                let col .= columns[mapping[op.index]];
+                if first + lanes > col.rows { return Filtered { status: gs_expression::MISUSE }; }
+                let db = op.destination * 128;
+                let src = col.integers; let vbits = col.validity;
+                for i in lanes {
+                    let phys = first + i;
+                    let p: u8 = if (vbits[phys / 8] & (1 as u8 << (phys % 8))) != 0 { 1 } else { 0 };
+                    rpres[db + i] = p;
+                    rval[db + i] = if p != 0 { src[phys] } else { 0 };
+                }
+                dense_pc = pc + 1;
+            } else if c >= gs_expression::EQUAL && c <= gs_expression::GREATER_EQUAL {
+                let ab = op.a * 128; let bb = op.b * 128; let db = op.destination * 128;
+                if c == gs_expression::EQUAL {
+                    for i in lanes {
+                        let p = rpres[ab + i] & rpres[bb + i];
+                        rpres[db + i] = p;
+                        rval[db + i] = if rval[ab + i] == rval[bb + i] { 1 } else { 0 };
+                    }
+                } else if c == gs_expression::NOT_EQUAL {
+                    for i in lanes {
+                        let p = rpres[ab + i] & rpres[bb + i];
+                        rpres[db + i] = p;
+                        rval[db + i] = if rval[ab + i] != rval[bb + i] { 1 } else { 0 };
+                    }
+                } else if c == gs_expression::LESS {
+                    for i in lanes {
+                        let p = rpres[ab + i] & rpres[bb + i];
+                        rpres[db + i] = p;
+                        rval[db + i] = if rval[ab + i] < rval[bb + i] { 1 } else { 0 };
+                    }
+                } else if c == gs_expression::LESS_EQUAL {
+                    for i in lanes {
+                        let p = rpres[ab + i] & rpres[bb + i];
+                        rpres[db + i] = p;
+                        rval[db + i] = if rval[ab + i] <= rval[bb + i] { 1 } else { 0 };
+                    }
+                } else if c == gs_expression::GREATER {
+                    for i in lanes {
+                        let p = rpres[ab + i] & rpres[bb + i];
+                        rpres[db + i] = p;
+                        rval[db + i] = if rval[ab + i] > rval[bb + i] { 1 } else { 0 };
+                    }
+                } else {
+                    for i in lanes {
+                        let p = rpres[ab + i] & rpres[bb + i];
+                        rpres[db + i] = p;
+                        rval[db + i] = if rval[ab + i] >= rval[bb + i] { 1 } else { 0 };
+                    }
+                }
+                dense_pc = pc + 1;
+            } else if c == gs_expression::BOOLEAN_OR {
+                let ab = op.a * 128; let bb = op.b * 128; let db = op.destination * 128;
+                for i in lanes {
+                    let pa = rpres[ab + i]; let pb = rpres[bb + i];
+                    let va = if pa != 0 { rval[ab + i] } else { -1 };
+                    let vb = if pb != 0 { rval[bb + i] } else { -1 };
+                    if va == 1 || vb == 1 { rval[db + i] = 1; rpres[db + i] = 1; }
+                    else if va == 0 && vb == 0 { rval[db + i] = 0; rpres[db + i] = 1; }
+                    else { rval[db + i] = 0; rpres[db + i] = 0; }
+                }
+                dense_pc = pc + 1;
+            } else if c == gs_expression::BOOLEAN_AND {
+                let ab = op.a * 128; let bb = op.b * 128; let db = op.destination * 128;
+                for i in lanes {
+                    let pa = rpres[ab + i]; let pb = rpres[bb + i];
+                    let va = if pa != 0 { rval[ab + i] } else { -1 };
+                    let vb = if pb != 0 { rval[bb + i] } else { -1 };
+                    if va == 0 || vb == 0 { rval[db + i] = 0; rpres[db + i] = 1; }
+                    else if va == 1 && vb == 1 { rval[db + i] = 1; rpres[db + i] = 1; }
+                    else { rval[db + i] = 0; rpres[db + i] = 0; }
+                }
+                dense_pc = pc + 1;
+            } else if c == gs_expression::BOOLEAN_NOT {
+                let ab = op.a * 128; let db = op.destination * 128;
+                for i in lanes {
+                    let p = rpres[ab + i];
+                    rpres[db + i] = p;
+                    rval[db + i] = if p != 0 && rval[ab + i] == 0 { 1 } else { 0 };
+                }
+                dense_pc = pc + 1;
+            } else if c == gs_expression::COPY {
+                let ab = op.a * 128; let db = op.destination * 128;
+                for i in lanes { rval[db + i] = rval[ab + i]; rpres[db + i] = rpres[ab + i]; }
+                dense_pc = pc + 1;
+            } else if c == gs_expression::JUMP {
+                dense_pc = op.target;
+            } else if c >= gs_expression::BRANCH_TRUE && c <= gs_expression::BRANCH_NOT_NULL {
+                let ab = op.a * 128; let fall = (pc + 1) as u8; let jmp = op.target as u8;
+                var taken: i64 = 0;
+                if c == gs_expression::BRANCH_TRUE {
+                    for i in lanes {
+                        let t = rpres[ab + i] != 0 && rval[ab + i] == 1;
+                        pc_of[i] = if t { jmp } else { fall };
+                        if t { taken += 1; }
+                    }
+                } else if c == gs_expression::BRANCH_FALSE {
+                    for i in lanes {
+                        let t = rpres[ab + i] != 0 && rval[ab + i] == 0;
+                        pc_of[i] = if t { jmp } else { fall };
+                        if t { taken += 1; }
+                    }
+                } else if c == gs_expression::BRANCH_NULL {
+                    for i in lanes {
+                        let t = rpres[ab + i] == 0;
+                        pc_of[i] = if t { jmp } else { fall };
+                        if t { taken += 1; }
+                    }
+                } else {
+                    for i in lanes {
+                        let t = rpres[ab + i] != 0;
+                        pc_of[i] = if t { jmp } else { fall };
+                        if t { taken += 1; }
+                    }
+                }
+                if taken == lanes { dense_pc = op.target; }
+                else if taken == 0 { dense_pc = pc + 1; }
+                else { dense_pc = -1; }
+            } else {
+                // RETURN with all lanes dense!
+                if !spend_chunks(meter,context,total_work,Poll) { return Filtered { status: meter.status }; }
+                let ab = op.a * 128;
+                var kept: i64 = 0;
+                for i in lanes {
+                    if rpres[ab + i] != 0 && rval[ab + i] == 1 { selected[kept] = first + i; kept += 1; }
+                }
+                return Filtered { rows: kept };
+            }
+            continue;
+        }
+        // Split-lane mode: gather active lanes at this pc.
+        var cnt: i64 = 0;
+        let cur_u8 = pc as u8;
+        for i in lanes { if pc_of[i] == cur_u8 { active_idx[cnt] = i as u8; cnt += 1; } }
+        if cnt == 0 { continue; }
+        let op = plan.instructions[spec.instructions.start + pc];
+        let c = op.opcode;
+        total_work += (1 + cnt) as u64;
+        if c == gs_expression::LOAD_CONSTANT {
+            let constant = plan.constants[spec.constants.start + op.index];
+            let cv = constant.integer; let cp: u8 = if constant.is_null { 0 } else { 1 };
+            let db = op.destination * 128; let nxt = (pc + 1) as u8;
+            for k in cnt { let i = active_idx[k] as i64; rval[db + i] = cv; rpres[db + i] = cp; pc_of[i] = nxt; }
+        } else if c == gs_expression::LOAD_COLUMN {
+            let col .= columns[mapping[op.index]];
+            if first + lanes > col.rows { return Filtered { status: gs_expression::MISUSE }; }
+            let db = op.destination * 128; let nxt = (pc + 1) as u8;
+            let src = col.integers; let vbits = col.validity;
+            for k in cnt {
+                let i = active_idx[k] as i64; let phys = first + i;
+                let p: u8 = if (vbits[phys / 8] & (1 as u8 << (phys % 8))) != 0 { 1 } else { 0 };
+                rpres[db + i] = p; rval[db + i] = if p != 0 { src[phys] } else { 0 }; pc_of[i] = nxt;
+            }
+        } else if c >= gs_expression::EQUAL && c <= gs_expression::GREATER_EQUAL {
+            let ab = op.a * 128; let bb = op.b * 128; let db = op.destination * 128; let nxt = (pc + 1) as u8;
+            for k in cnt {
+                let i = active_idx[k] as i64;
+                let p = rpres[ab + i] & rpres[bb + i]; rpres[db + i] = p;
+                let va = rval[ab + i]; let vb = rval[bb + i];
+                let res = if c == gs_expression::EQUAL { va == vb }
+                    else if c == gs_expression::NOT_EQUAL { va != vb }
+                    else if c == gs_expression::LESS { va < vb }
+                    else if c == gs_expression::LESS_EQUAL { va <= vb }
+                    else if c == gs_expression::GREATER { va > vb }
+                    else { va >= vb };
+                rval[db + i] = if res { 1 } else { 0 }; pc_of[i] = nxt;
+            }
+        } else if c == gs_expression::BOOLEAN_OR || c == gs_expression::BOOLEAN_AND {
+            let ab = op.a * 128; let bb = op.b * 128; let db = op.destination * 128; let nxt = (pc + 1) as u8;
+            let is_and = c == gs_expression::BOOLEAN_AND;
+            for k in cnt {
+                let i = active_idx[k] as i64;
+                let va = if rpres[ab + i] != 0 { rval[ab + i] } else { -1 };
+                let vb = if rpres[bb + i] != 0 { rval[bb + i] } else { -1 };
+                if is_and {
+                    if va == 0 || vb == 0 { rval[db + i] = 0; rpres[db + i] = 1; }
+                    else if va == 1 && vb == 1 { rval[db + i] = 1; rpres[db + i] = 1; }
+                    else { rval[db + i] = 0; rpres[db + i] = 0; }
+                } else {
+                    if va == 1 || vb == 1 { rval[db + i] = 1; rpres[db + i] = 1; }
+                    else if va == 0 && vb == 0 { rval[db + i] = 0; rpres[db + i] = 1; }
+                    else { rval[db + i] = 0; rpres[db + i] = 0; }
+                }
+                pc_of[i] = nxt;
+            }
+        } else if c == gs_expression::BOOLEAN_NOT {
+            let ab = op.a * 128; let db = op.destination * 128; let nxt = (pc + 1) as u8;
+            for k in cnt {
+                let i = active_idx[k] as i64; let p = rpres[ab + i];
+                rpres[db + i] = p; rval[db + i] = if p != 0 && rval[ab + i] == 0 { 1 } else { 0 }; pc_of[i] = nxt;
+            }
+        } else if c == gs_expression::COPY {
+            let ab = op.a * 128; let db = op.destination * 128; let nxt = (pc + 1) as u8;
+            for k in cnt { let i = active_idx[k] as i64; rval[db + i] = rval[ab + i]; rpres[db + i] = rpres[ab + i]; pc_of[i] = nxt; }
+        } else if c == gs_expression::JUMP {
+            let jmp = op.target as u8;
+            for k in cnt { pc_of[active_idx[k] as i64] = jmp; }
+        } else if c >= gs_expression::BRANCH_TRUE && c <= gs_expression::BRANCH_NOT_NULL {
+            let ab = op.a * 128; let fall = (pc + 1) as u8; let jmp = op.target as u8;
+            for k in cnt {
+                let i = active_idx[k] as i64; let p = rpres[ab + i] != 0;
+                let t = (c == gs_expression::BRANCH_TRUE && p && rval[ab + i] == 1) ||
+                    (c == gs_expression::BRANCH_FALSE && p && rval[ab + i] == 0) ||
+                    (c == gs_expression::BRANCH_NULL && !p) ||
+                    (c == gs_expression::BRANCH_NOT_NULL && p);
+                pc_of[i] = if t { jmp } else { fall };
+            }
+        } else {
+            let ab = op.a * 128;
+            for k in cnt {
+                let i = active_idx[k] as i64;
+                result_flags[i] = if rpres[ab + i] != 0 && rval[ab + i] == 1 { 1 } else { 0 };
+                pc_of[i] = 255;
+            }
+        }
+    }
+    if !spend_chunks(meter,context,total_work,Poll) { return Filtered { status: meter.status }; }
+    var kept: i64 = 0;
+    for i in lanes {
+        if result_flags[i] != 0 { selected[kept] = first + i; kept += 1; }
+    }
+    return Filtered { rows: kept };
+}
 fn select_metered<C,Poll>(plan: const gs_relational::View&, spec: gs_relational::Expression,
     columns: const gs_batch::Vector[:], mapping: const i64[:], first: i64, lanes: i64,
     selected: i64[:], scratch: i64[:], bitmaps: u8[:], meter: gs_work::Meter&, context: C&) -> Filtered {
     if lanes < 1 || lanes > selected.len || spec.descriptor.tag != gs_value::BOOLEAN {
         return Filtered { status: gs_expression::MISUSE };
+    }
+    if can_select_fast_int(plan,spec,columns,mapping,first,lanes) &&
+       scratch.len >= spec.registers.count * 128 {
+        var rpres: u8[2048] = [0;2048];
+        return select_fast_int_buf(plan,spec,columns,mapping,first,lanes,selected,scratch,rpres,meter,context,Poll);
     }
     var first_fault = lanes;
     var fault = gs_error::Code {};
@@ -400,9 +697,9 @@ fn select_metered<C,Poll>(plan: const gs_relational::View&, spec: gs_relational:
     let evaluated = execute_metered(plan,spec,columns,mapping,Lanes { first: first, count: lanes },
         scratch,bitmaps,meter,context,keep,Poll);
     if evaluated != 0 { return Filtered { status: evaluated }; }
+    if first_fault > 0 && !spend_chunks(meter,context,first_fault as u64,Poll) { return Filtered { status: meter.status }; }
     var kept: i64 = 0;
     for lane in first_fault {
-        if !gs_work::spend(meter,context,1,Poll) { return Filtered { status: meter.status }; }
         let outcome = selected[lane];
         if outcome != NO_MATCH { selected[kept] = outcome; kept += 1; }
     }

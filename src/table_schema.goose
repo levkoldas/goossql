@@ -137,7 +137,7 @@ fn populate_metered<C,Poll>(schema: gs_catalog::View, descriptor: Descriptor&, d
         s.targets[target] = gs_generated_row::Target { column: i, program: installed.handle }; target += 1;
         if installed.status != 0 { result.status = installed.status; result.cleanup_status = installed.cleanup_status; break; }
     }
-    if result.status == 0 {
+    if result.status == 0 && need.virtuals > 0 {
         var mapping: i64[1024] = [-1;1024]; var nodes: gs_generated_row::Node[1024] = [gs_generated_row::Node {};1024];
         let prepared = gs_generated_row::order_metered(programs,broker,s.targets,need.columns,mapping[..need.columns],nodes[..need.virtuals],s.order,meter,context,Poll);
         result.status = prepared.status; result.subcode = prepared.subcode; descriptor.registers = prepared.registers;

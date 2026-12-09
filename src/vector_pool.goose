@@ -218,6 +218,13 @@ fn push_reserved<T>(v: Vector<T>, element: T) {
     assert(valid(v.lane,v.region) && v.region.length < capacity(v));
     v.lane.index.entries[v.region.slot].values.push(element); v.region.length += 1;
 }
+fn resize_reserved<T>(v: Vector<T>, length: i64, fill: T) -> T[:] {
+    assert(valid(v.lane,v.region) && length >= 0 && length <= capacity(v));
+    if v.region.slot < 0 { return v.lane.index.entries[0].values[..0]; }
+    v.lane.index.entries[v.region.slot].values.resize(length,fill);
+    v.region.length = length;
+    return v.lane.index.entries[v.region.slot].values[..length];
+}
 // Only drop unpublished/non-owning metadata; this does not release backing.
 fn truncate<T>(v: Vector<T>, length: i64) {
     assert(valid(v.lane,v.region) && length >= 0 && length <= v.region.length);

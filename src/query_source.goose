@@ -640,13 +640,13 @@ fn open<C,Poll>(p: Pool&, a: Accounting&, b: gs_memory::Broker&, pager: gs_pager
                             let col = map_items[k];
                             let ord = d.storage.ordinals[phys.start + col];
                             let tag = d.storage.bindings[col].descriptor.tag;
+                            slot.col_ordinals[k] = if ord >= 0 && ord < phys.fields { ord as i32 } else { -1 };
+                            slot.col_tags[k] = tag;
                             if ord < 0 || ord >= phys.fields ||
                                (tag != gs_value::BIGINT && tag != gs_value::DATE && tag != gs_value::TIMESTAMP &&
                                 tag != gs_value::BOOLEAN && tag != gs_value::DECIMAL) {
-                                all_int = false; break;
+                                all_int = false;
                             }
-                            slot.col_ordinals[k] = ord as i32;
-                            slot.col_tags[k] = tag;
                         }
                         slot.all_int = all_int;
                     }
@@ -1066,8 +1066,8 @@ fn table_window<C,Poll>(plan: const gs_relational::View&, descriptor: const gs_t
     }
     var overflow: u8[32 + gs_tree_page::MAX_INLINE_BYTES] = [0;32 + gs_tree_page::MAX_INLINE_BYTES];
     fn inspect(w: TableWave&, bytes: const u8[:], h: gs_page::Header, start: i64) -> i32 {
-        for i in min(w.width,h.item_count as i64 - start) {
-            if !gs_work::spend(d.work,context,1,Poll) { return d.work.status; }
+        let limit = min(w.width,h.item_count as i64 - start);
+        for i in limit {
             let span = gs_tree_page::slot_at(bytes,start + i);
             let cell = bytes[span.offset..span.offset + span.length];
             let entry = gs_tree_page::decode_cell(cell,h);
@@ -1086,67 +1086,164 @@ fn table_window<C,Poll>(plan: const gs_relational::View&, descriptor: const gs_t
                 w.subcode = result.subcode; return result.status;
             }
         }
+        let charged = if w.rows > 0 { w.rows as u64 } else { 1 as u64 };
+        if !gs_work::spend(d.work,context,charged,Poll) { return d.work.status; }
         return 0;
     }
     if pred_mask != 0 {
-        let entered1 = gs_query_index::enter(pager,db,meter);
-        if entered1 != 0 { return scan_error(entered1); }
-        var pwave = TableWave { mapping: mapping, integers: integers, reals: reals,
-            spans: spans[slot.byte_columns..], defaults: spans[..slot.byte_columns], bytes: gs_vector_pool::items(c.host_bytes),
-            valid: validity, overflow_cell: overflow, width: width, bit_stride: bit_stride,
-            default_bytes: slot.default_bytes, tail: slot.default_bytes, pred_mask: pred_mask };
-        let pfound = gs_btree::cursor_visit(pager,b,slot.tree,slot.position,if slot.advance { 1 } else { 0 },slot.leaf,pwave,inspect);
-        gs_query_index::leave(pager,db,meter);
-        if pfound.status == gs_btree::NOT_FOUND { slot.done = true; return gs_query_execute::Pulled { done: true }; }
-        if pfound.status == 0 && pwave.overflow == 0 && pwave.rows > 0 {
-            let pvecs = gs_vector_pool::items(c.vectors);
+        let pspec = plan.expressions[slot.predicate];
+        let psize = gs_query_vector::layout(pspec,width);
+        let pwords = psize.entries - width; let pbytes = psize.bitmap_bytes * 2;
+        let pheader = slot.required + slot.mask_inputs; let pbase = slot.selection_base;
+        let pcells = pbase + width;
+        let pcols = if slot.project_direct { 0 } else { slot.project_fields.count };
+        let pws = pcells + pcols * width;
+        let pvbytes = pcols * bit_stride;
+        var padm = gs_memory::Result {};
+        if c.mapping.len < pws + pwords {
+            padm = gs_vector_pool::resize_checked_metered(c.mapping,a.indices,b,pws + pwords,0 as i64,meter,context,Poll);
+        }
+        if padm.status == 0 && c.payload.len < pvbytes + pbytes {
+            padm = gs_vector_pool::resize_checked_metered(c.payload,a.bytes,b,pvbytes + pbytes,0 as u8,meter,context,Poll);
+        }
+        if padm.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::memory_error(padm) }; }
+        let pm = gs_vector_pool::items(c.mapping);
+        let pmasks = gs_vector_pool::items(c.payload);
+        let pvecs = gs_vector_pool::items(c.vectors);
+        let powned = gs_vector_pool::items(c.host_bytes);
+        var single_pred_col: i64 = -1;
+        var single_pred_int_base: i64 = 0;
+        if slot.required <= 8 && slot.mask_inputs == 1 {
+            let ci = pm[slot.required];
+            if ci >= 0 && ci < slot.required && pred_mask == (1 as u64 << ci) &&
+               slot.col_ordinals[ci] >= 0 && slot.col_tags[ci] == gs_value::BIGINT {
+                single_pred_col = ci;
+                var non_int: i64 = 0;
+                for k in ci {
+                    let tg = slot.col_tags[k];
+                    if gs_expression::bytes_type(tg) || tg == gs_value::DOUBLE { non_int += 1; }
+                }
+                single_pred_int_base = (ci - non_int) * width;
+            }
+        }
+        let sp_fields = slot.single_fields as i64;
+        let sp_version = slot.single_version;
+        let sp_bitmap = 8 + (sp_fields + 1) * 4;
+        let sp_values = sp_bitmap + (sp_fields + 7) / 8;
+        let sp_ord = if single_pred_col >= 0 { slot.col_ordinals[single_pred_col] as i64 } else { 0 };
+        let sp_null_off = sp_bitmap + sp_ord / 8;
+        let sp_null_bit = 1 as u8 << (sp_ord % 8);
+        let sp_off_at = 8 + sp_ord * 4;
+        let sp_vbase = if single_pred_col >= 0 { single_pred_col * bit_stride } else { 0 };
+        fn inspect_pred1(w: TableWave&, bytes: const u8[:], h: gs_page::Header, start: i64) -> i32 {
+            let limit = min(w.width,h.item_count as i64 - start);
+            for i in limit {
+                let span = gs_tree_page::slot_at(bytes,start + i);
+                let cell = bytes[span.offset..span.offset + span.length];
+                let entry = gs_tree_page::decode_cell(cell,h);
+                if entry.status != 0 { return if w.rows == 0 { entry.status } else { 0 }; }
+                if entry.logical_length != entry.payload_length || entry.layout_version != sp_version {
+                    if w.rows == 0 {
+                        w.overflow_cell[..cell.len].move_from(cell);
+                        w.overflow = cell.len; w.logical = entry.logical_length; w.version = entry.layout_version;
+                    }
+                    break;
+                }
+                let base = entry.payload_offset; let plen = entry.payload_length;
+                if plen < sp_values || gs_page::read_u16(cell,base) as i64 != sp_fields ||
+                   gs_page::read_u16(cell,base + 2) != 0 ||
+                   gs_page::read_u32(cell,base + 4) as i64 != plen - sp_values ||
+                   gs_page::read_u32(cell,base + 8) != 0 {
+                    if w.rows == 0 { return gs_catalog::CORRUPT; }
+                    break;
+                }
+                let is_null = cell[base + sp_null_off] & sp_null_bit != 0;
+                let s0: i64 = gs_page::read_u32(cell,base + sp_off_at);
+                let e0: i64 = gs_page::read_u32(cell,base + sp_off_at + 4);
+                if s0 > e0 || e0 > plen - sp_values || (is_null && s0 != e0) || (!is_null && e0 - s0 != 8) {
+                    if w.rows == 0 { return gs_catalog::CORRUPT; }
+                    break;
+                }
+                if !is_null {
+                    w.integers[single_pred_int_base + w.rows] = gs_page::read_u64(cell,base + sp_values + s0) as! i64;
+                    w.valid[sp_vbase + w.rows / 8] |= 1 as u8 << (w.rows % 8);
+                    w.dec_bytes += 8;
+                }
+                w.rows += 1;
+            }
+            let charged = if w.rows > 0 { w.rows as u64 } else { 1 as u64 };
+            if !gs_work::spend(d.work,context,charged,Poll) { return d.work.status; }
+            return 0;
+        }
+        var fast_rval: i64[2048] = [0;2048];
+        var fast_rpres: u8[2048] = [0;2048];
+        var fast_checked = false;
+        var fast_ok = false;
+        loop {
+            if single_pred_col >= 0 {
+                for k in bit_stride { validity[sp_vbase + k] = 0; }
+            } else {
+                for &byte in validity { byte = 0; }
+            }
+            let entered1 = gs_query_index::enter(pager,db,meter);
+            if entered1 != 0 { return scan_error(entered1); }
+            var pwave = TableWave { mapping: pm[..slot.required], integers: integers, reals: reals,
+                spans: spans[slot.byte_columns..], defaults: spans[..slot.byte_columns], bytes: powned,
+                valid: validity, overflow_cell: overflow, width: width, bit_stride: bit_stride,
+                default_bytes: slot.default_bytes, tail: slot.default_bytes, pred_mask: pred_mask };
+            let pfound = if single_pred_col >= 0 {
+                gs_btree::cursor_visit(pager,b,slot.tree,slot.position,if slot.advance { 1 } else { 0 },slot.leaf,pwave,inspect_pred1)
+            } else {
+                gs_btree::cursor_visit(pager,b,slot.tree,slot.position,if slot.advance { 1 } else { 0 },slot.leaf,pwave,inspect)
+            };
+            gs_query_index::leave(pager,db,meter);
+            if pfound.status == gs_btree::NOT_FOUND { slot.done = true; return gs_query_execute::Pulled { done: true }; }
+            if pfound.status != 0 || pwave.overflow != 0 || pwave.rows == 0 { break; }
             let pbm = (pwave.rows + 7) / 8;
-            var rc: i64 = 0; var bc: i64 = 0;
-            let powned = gs_vector_pool::items(c.host_bytes);
-            for i in slot.required {
-                let ft = descriptor.storage.bindings[pwave.mapping[i]].descriptor;
-                let bits = validity[i * bit_stride..i * bit_stride + pbm];
+            if single_pred_col >= 0 {
+                let bits = validity[sp_vbase..sp_vbase + pbm];
                 if pwave.rows % 8 != 0 { bits[pbm - 1] &= (1 as u8 << (pwave.rows % 8)) - 1; }
-                if gs_expression::bytes_type(ft.tag) {
-                    let st = slot.byte_columns + bc * width; bc += 1;
-                    pvecs[i] = gs_batch::Vector { descriptor: ft, rows: pwave.rows, validity: bits,
-                        spans: spans[st..st + pwave.rows], bytes: powned[..pwave.tail] };
-                } else if ft.tag == gs_value::DOUBLE {
-                    let st = rc * width; rc += 1;
-                    pvecs[i] = gs_batch::Vector { descriptor: ft, rows: pwave.rows, validity: bits, reals: reals[st..st + pwave.rows] };
-                } else {
-                    let st = (i - rc - bc) * width;
-                    pvecs[i] = gs_batch::Vector { descriptor: ft, rows: pwave.rows, validity: bits, integers: integers[st..st + pwave.rows] };
+                pvecs[single_pred_col] = gs_batch::Vector { descriptor: gs_value::Type {}, rows: pwave.rows, validity: bits,
+                    integers: integers[single_pred_int_base..single_pred_int_base + pwave.rows] };
+            } else {
+                var rc: i64 = 0; var bc: i64 = 0;
+                for i in slot.required {
+                    let ft = descriptor.storage.bindings[pwave.mapping[i]].descriptor;
+                    let bits = validity[i * bit_stride..i * bit_stride + pbm];
+                    if pwave.rows % 8 != 0 { bits[pbm - 1] &= (1 as u8 << (pwave.rows % 8)) - 1; }
+                    if gs_expression::bytes_type(ft.tag) {
+                        let st = slot.byte_columns + bc * width; bc += 1;
+                        pvecs[i] = gs_batch::Vector { descriptor: ft, rows: pwave.rows, validity: bits,
+                            spans: spans[st..st + pwave.rows], bytes: powned[..pwave.tail] };
+                    } else if ft.tag == gs_value::DOUBLE {
+                        let st = rc * width; rc += 1;
+                        pvecs[i] = gs_batch::Vector { descriptor: ft, rows: pwave.rows, validity: bits, reals: reals[st..st + pwave.rows] };
+                    } else {
+                        let st = (i - rc - bc) * width;
+                        pvecs[i] = gs_batch::Vector { descriptor: ft, rows: pwave.rows, validity: bits, integers: integers[st..st + pwave.rows] };
+                    }
                 }
             }
-            let pspec = plan.expressions[slot.predicate];
-            let psize = gs_query_vector::layout(pspec,pwave.rows);
-            let pwords = psize.entries - pwave.rows; let pbytes = psize.bitmap_bytes * 2;
-            let pheader = slot.required + slot.mask_inputs; let pbase = slot.selection_base;
-            let pcells = pbase + pwave.rows;
-            let pcols = if slot.project_direct { 0 } else { slot.project_fields.count };
-            let pws = pcells + pcols * pwave.rows;
-            let pvbytes = pcols * pbm;
-            var padm = gs_memory::Result {};
-            if c.mapping.len < pws + pwords {
-                padm = gs_vector_pool::resize_checked_metered(c.mapping,a.indices,b,pws + pwords,0 as i64,meter,context,Poll);
+            if !fast_checked {
+                fast_checked = true;
+                fast_ok = pspec.descriptor.tag == gs_value::BOOLEAN &&
+                    gs_query_vector::can_select_fast_int(plan,pspec,pvecs,pm[slot.required..pheader],0,pwave.rows);
             }
-            if padm.status == 0 && c.payload.len < pvbytes + pbytes {
-                padm = gs_vector_pool::resize_checked_metered(c.payload,a.bytes,b,pvbytes + pbytes,0 as u8,meter,context,Poll);
-            }
-            if padm.status != 0 { return gs_query_execute::Pulled { diagnostic: gs_query_execute::memory_error(padm) }; }
-            let pm = gs_vector_pool::items(c.mapping);
-            let pmasks = gs_vector_pool::items(c.payload);
-            let filtered = gs_query_vector::select_metered(plan,pspec,pvecs,pm[slot.required..pheader],0,pwave.rows,
-                pm[pbase..pcells],pm[pws..pws + pwords],pmasks[pvbytes..pvbytes + pbytes],meter,context,Poll);
+            let filtered = if fast_ok && pwave.rows <= 128 {
+                gs_query_vector::select_fast_int_buf(plan,pspec,pvecs,pm[slot.required..pheader],0,pwave.rows,
+                    pm[pbase..pbase + pwave.rows],fast_rval,fast_rpres,meter,context,Poll)
+            } else {
+                gs_query_vector::select_metered(plan,pspec,pvecs,pm[slot.required..pheader],0,pwave.rows,
+                    pm[pbase..pbase + pwave.rows],pm[pws..pws + pwords],pmasks[pvbytes..pvbytes + pbytes],meter,context,Poll)
+            };
             if filtered.status != 0 { return scan_error(filtered.status); }
             if filtered.rows == 0 && filtered.fault.status == 0 {
                 gs_work::count(meter.physical.rows_scanned,pwave.rows as u64);
                 gs_work::count(meter.physical.decoded_bytes,pwave.dec_bytes);
                 slot.position = pfound.cursor; slot.position.position += pwave.rows - 1; slot.advance = true;
-                slot.kept = 0; slot.keep_at = 0; slot.vector_width = pwave.rows; slot.batch_fault = gs_error::Code {};
-                return gs_query_execute::Pulled {};
+                continue;
             }
+            break;
         }
         for &byte in validity { byte = 0; }
     }
