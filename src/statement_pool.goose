@@ -68,6 +68,9 @@ struct Context {
     output_fields: i64 = 0, output_admitted: bool = false,
     buffered_row: i64 = 0, buffered_count: i64 = 0, buffered_cols: i64 = 0, buffered_done: bool = false,
     buffered_sort_node: i64 = -1, buffered_use_proj: bool = false, buffered_proj_cols: i8[8] = [0;8],
+    buffered_flat: bool = false, buffered_flat_skip: i64 = 0,
+    buffered_sort_start: i64 = 0, buffered_flat_offset: i64 = 0,
+    buffered_flat_stride: i64 = 0, buffered_flat_fields: i64 = 0,
     values: gs_vector_pool::Vector<gs_value::Value>, bytes: gs_vector_pool::Vector<u8>,
     message: gs_vector_pool::Vector<u8>, staged: gs_vector_pool::Vector<u8>
 }
@@ -148,6 +151,7 @@ fn clear_output(p: Pool&, b: gs_memory::Broker&, h: Handle) -> i32 {
     c.output_admitted = false; c.output_fields = 0;
     c.buffered_row = 0; c.buffered_count = 0; c.buffered_cols = 0; c.buffered_done = false;
     c.buffered_sort_node = -1; c.buffered_use_proj = false;
+    c.buffered_flat = false; c.buffered_flat_skip = 0;
     if c.state == ROW { c.state = READY; } return 0;
 }
 fn output_failure(p: Pool&, b: gs_memory::Broker&, h: Handle, status: i32) -> i32 {

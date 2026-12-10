@@ -166,7 +166,7 @@ fn populate_metered<T,C,Poll>(storage: T&, meter: gs_work::Meter&, context: C&) 
         let remaining = target_bytes - storage.bytes.len;
         let count = if remaining < 512 { remaining } else { 512 };
         if !gs_work::spend(meter,context,count as u64,Poll) { return meter.status; }
-        for i in count { storage.bytes.push(0); }
+        storage.bytes.resize(storage.bytes.len + count,0);
     }
     while storage.frames.len < storage.control.frame_count {
         if !gs_work::spend(meter,context,1,Poll) { return meter.status; }
@@ -259,13 +259,13 @@ fn init(c: Cache&, b: gs_memory::Broker&, owner: gs_memory::Handle, identity: u6
     var meter = gs_work::unlimited(); var context = gs_work::Pure {};
     return init_metered(c,b,owner,identity,frame_count,pin_capacity,key0,key1,meter,context,gs_work::uninterrupted);
 }
-// Reuse SipHash's integer-word kernel directly, with the mandatory length/final
-// block. No normalized key, temporary heap buffer, or SQL equality is needed.
+// Keyed 64-bit SplitMix64 mixer seeded with the cache's secret (key0, key1).
 fn home(c: View, page_id: u64) -> i64 {
-    var state = gs_siphash::create(c.control.key0,c.control.key1);
-    gs_siphash::compress(state,page_id);
-    state.length = 8;
-    return (gs_siphash::finish(state).value & (c.slots.len - 1) as u64) as i64;
+    var h = (page_id ^ c.control.key0) * 0x9e3779b97f4a7c15;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9;
+    h = (h ^ (h >> 27) ^ c.control.key1) * 0x94d049bb133111eb;
+    h = h ^ (h >> 31);
+    return (h & (c.slots.len - 1) as u64) as i64;
 }
 fn probe<C,Poll>(c: View, page_id: u64, meter: gs_work::Meter&, context: C&) -> Probe {
     let mask = c.slots.len - 1;

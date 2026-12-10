@@ -82,6 +82,17 @@ fn prepare_parsed(h: gs_statement_pool::Handle, sql: const u8[:], hosts: const g
     if bound.status != 0 { return gs_binder::Diagnostic { status: bound.status }; }
     return compiled;
 }
+fn pure_streaming_plan(plan: const gs_relational::View&) -> bool {
+    for node in plan.nodes {
+        if node.kind == gs_relational::PROVIDER { return false; }
+    }
+    for expr in plan.expressions {
+        if expr.effects.may_error || expr.effects.external_effects || expr.effects.volatility == gs_binder::VOLATILE {
+            return false;
+        }
+    }
+    return true;
+}
 fn open(h: gs_statement_pool::Handle, options: gs_query_execute::Options = gs_query_execute::Options {}) -> Result {
     let i = statement_index(h); if i < 0 { return Result { diagnostic: gs_query_execute::Diagnostic { status: gs_memory::MISUSE } }; }
     let s .= gs_engine_runtime::statements.contexts[i];
@@ -151,6 +162,7 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
         if s.bytes.len != 0 { gs_vector_pool::clear(s.bytes,gs_engine_runtime::broker); }
         s.buffered_row = 0; s.buffered_count = 0; s.buffered_cols = 0; s.buffered_done = false;
         s.buffered_sort_node = -1; s.buffered_use_proj = false;
+        s.buffered_flat = false; s.buffered_flat_skip = 0;
         s.state = gs_statement_pool::DONE;
         return close(h);
     }
@@ -163,94 +175,78 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
             let x .= gs_engine_runtime::executions.contexts[xi_refill];
             let r_id = s.buffered_sort_node;
             let cols = s.buffered_cols;
-            let max_take = if cols > 0 { gs_vector_pool::capacity(s.values) / cols } else { 0 };
-            if max_take > 0 && gs_query_sort::is_in_memory(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort) {
-                gs_vector_pool::clear(s.values,gs_engine_runtime::broker);
-                let span = gs_query_sort::pop_in_memory(gs_engine_runtime::broker,gs_engine_runtime::sorts,
-                    x.states[r_id].sort,max_take,s.work,s.polling,gs_polling::poll);
-                if span.status != 0 {
-                    gs_statement_pool::output_failure(gs_engine_runtime::statements,gs_engine_runtime::broker,h,span.status);
-                    return close(h);
-                }
-                if span.count == 0 {
-                    x.states[r_id].done = true;
-                    s.buffered_row = 0; s.buffered_count = 0; s.buffered_cols = 0; s.buffered_done = false;
-                    s.buffered_sort_node = -1; s.buffered_use_proj = false;
-                    s.state = gs_statement_pool::DONE;
-                    return close(h);
-                }
-                let bigint_desc = gs_value::Type {};
-                let srows = gs_engine_runtime::sorts.rows[span.start..span.start + span.count];
-                let out_vals = gs_vector_pool::resize_reserved(s.values,span.count * cols,gs_value::Value { descriptor: bigint_desc });
-                if span.flat {
-                    let fview = gs_slab::view(gs_engine_runtime::slab,gs_engine_runtime::broker,
-                        gs_query_sort::flat_payload(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort));
-                    if fview.status != 0 {
-                        gs_statement_pool::output_failure(gs_engine_runtime::statements,gs_engine_runtime::broker,h,fview.status);
+            if cols > 0 && gs_query_sort::is_in_memory(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort) {
+                let is_flat_sort = gs_query_sort::is_flat(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort);
+                let max_take = if is_flat_sort { 16384 } else { gs_vector_pool::capacity(s.values) / cols };
+                if max_take > 0 {
+                    if s.values.len != 0 { gs_vector_pool::clear(s.values,gs_engine_runtime::broker); }
+                    let span = gs_query_sort::pop_in_memory(gs_engine_runtime::broker,gs_engine_runtime::sorts,
+                        x.states[r_id].sort,max_take,s.work,s.polling,gs_polling::poll);
+                    if span.status != 0 {
+                        gs_statement_pool::output_failure(gs_engine_runtime::statements,gs_engine_runtime::broker,h,span.status);
                         return close(h);
                     }
-                    let fbuf = fview.bytes; let stride = (span.fields + 1) * 8;
-                    if s.buffered_use_proj {
-                        let fmap = s.buffered_proj_cols;
-                        for r in span.count {
-                            let base = (srows[r].sequence as i64) * stride;
-                            let pmask = gs_page::read_u64(fbuf,base + span.fields * 8);
-                            let obase = r * cols;
-                            for j in cols {
-                                let c = fmap[j] as i64;
-                                let is_null = (pmask & (1 as u64 << c)) == 0;
-                                let integer = if is_null { 0 } else { gs_page::read_u64(fbuf,base + c * 8) as! i64 };
-                                out_vals[obase + j] = gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer };
-                            }
+                    if span.count == 0 {
+                        x.states[r_id].done = true;
+                        s.buffered_row = 0; s.buffered_count = 0; s.buffered_cols = 0; s.buffered_done = false;
+                        s.buffered_sort_node = -1; s.buffered_use_proj = false;
+                        s.buffered_flat = false; s.buffered_flat_skip = 0;
+                        s.state = gs_statement_pool::DONE;
+                        return close(h);
+                    }
+                    if span.flat {
+                        let fh = gs_query_sort::flat_payload(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort);
+                        let fi = gs_slab::index(gs_engine_runtime::slab,gs_engine_runtime::broker,fh);
+                        if fi < 0 {
+                            gs_statement_pool::output_failure(gs_engine_runtime::statements,gs_engine_runtime::broker,h,gs_memory::MISUSE);
+                            return close(h);
                         }
+                        s.buffered_flat = true; s.buffered_flat_skip = 0;
+                        s.buffered_sort_start = span.start;
+                        s.buffered_flat_offset = gs_engine_runtime::slab.slots[fi].offset;
+                        s.buffered_flat_stride = (span.fields + 1) * 8;
+                        s.buffered_flat_fields = span.fields;
                     } else {
-                        for r in span.count {
-                            let base = (srows[r].sequence as i64) * stride;
-                            let pmask = gs_page::read_u64(fbuf,base + span.fields * 8);
-                            let obase = r * cols;
-                            for j in cols {
-                                let is_null = (pmask & (1 as u64 << j)) == 0;
-                                let integer = if is_null { 0 } else { gs_page::read_u64(fbuf,base + j * 8) as! i64 };
-                                out_vals[obase + j] = gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer };
+                        s.buffered_flat = false; s.buffered_flat_skip = 0;
+                        let bigint_desc = gs_value::Type {};
+                        let srows = gs_engine_runtime::sorts.rows[span.start..span.start + span.count];
+                        let out_vals = gs_vector_pool::resize_reserved(s.values,span.count * cols,gs_value::Value { descriptor: bigint_desc });
+                        let fdir = gs_query_order::fast_directory(span.fields);
+                        if s.buffered_use_proj {
+                            let fmap = s.buffered_proj_cols;
+                            for r in span.count {
+                                let nb = srows[r].bytes;
+                                let obase = r * cols;
+                                for j in cols {
+                                    let c = fmap[j] as i64;
+                                    let is_null = nb[fdir.bitmap + c / 8] & (1 as u8 << (c % 8)) != 0;
+                                    let integer = if is_null { 0 } else {
+                                        gs_page::read_u64(nb,fdir.values + gs_page::read_u32(nb,8 + c * 4)) as! i64
+                                    };
+                                    out_vals[obase + j] = gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer };
+                                }
+                            }
+                        } else {
+                            for r in span.count {
+                                let nb = srows[r].bytes;
+                                let obase = r * cols;
+                                for j in cols {
+                                    let is_null = nb[fdir.bitmap + j / 8] & (1 as u8 << (j % 8)) != 0;
+                                    let integer = if is_null { 0 } else {
+                                        gs_page::read_u64(nb,fdir.values + gs_page::read_u32(nb,8 + j * 4)) as! i64
+                                    };
+                                    out_vals[obase + j] = gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer };
+                                }
                             }
                         }
                     }
-                } else {
-                    let fdir = gs_query_order::fast_directory(span.fields);
-                    if s.buffered_use_proj {
-                        let fmap = s.buffered_proj_cols;
-                        for r in span.count {
-                            let nb = srows[r].bytes;
-                            let obase = r * cols;
-                            for j in cols {
-                                let c = fmap[j] as i64;
-                                let is_null = nb[fdir.bitmap + c / 8] & (1 as u8 << (c % 8)) != 0;
-                                let integer = if is_null { 0 } else {
-                                    gs_page::read_u64(nb,fdir.values + gs_page::read_u32(nb,8 + c * 4)) as! i64
-                                };
-                                out_vals[obase + j] = gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer };
-                            }
-                        }
-                    } else {
-                        for r in span.count {
-                            let nb = srows[r].bytes;
-                            let obase = r * cols;
-                            for j in cols {
-                                let is_null = nb[fdir.bitmap + j / 8] & (1 as u8 << (j % 8)) != 0;
-                                let integer = if is_null { 0 } else {
-                                    gs_page::read_u64(nb,fdir.values + gs_page::read_u32(nb,8 + j * 4)) as! i64
-                                };
-                                out_vals[obase + j] = gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer };
-                            }
-                        }
-                    }
+                    x.states[r_id].row += span.count as u64;
+                    if span.done { x.states[r_id].done = true; s.buffered_done = true; }
+                    s.buffered_row = 1; s.buffered_count = span.count;
+                    gs_statement_metrics::drain_work(s.metrics,s.work);
+                    s.state = gs_statement_pool::ROW;
+                    return Result {};
                 }
-                x.states[r_id].row += span.count as u64;
-                if span.done { x.states[r_id].done = true; s.buffered_done = true; }
-                s.buffered_row = 1; s.buffered_count = span.count;
-                gs_statement_metrics::drain_work(s.metrics,s.work);
-                s.state = gs_statement_pool::ROW;
-                return Result {};
             }
         }
     }
@@ -260,6 +256,7 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
     s.output_admitted = false; s.output_fields = 0;
     s.buffered_row = 0; s.buffered_count = 0; s.buffered_cols = 0; s.buffered_done = false;
     s.buffered_sort_node = -1; s.buffered_use_proj = false;
+    s.buffered_flat = false; s.buffered_flat_skip = 0;
     if s.state == gs_statement_pool::ROW { s.state = gs_statement_pool::READY; }
     var status = generations(i);
     if status == 0 { status = gs_plan_store::view(gs_engine_runtime::plans,gs_engine_runtime::broker,s.plan,gs_engine_runtime::current_plan); }
@@ -349,56 +346,56 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
                     }
                 }
                 let map_valid = composed_proj || (!use_proj_map && x.states[r_id].sort_identity);
-                let avail_q = gs_memory::available(gs_engine_runtime::broker,h.owner,gs_memory::QUERY);
-                let batch_cap = if avail_q >= (1024 * fields.count) as u64 * 96 + 8192 { 1024 } else { 256 };
-                let target_vals = batch_cap * fields.count;
-                var can_buf = map_valid && gs_vector_pool::capacity(s.values) >= target_vals;
-                if map_valid && !can_buf && avail_q >= target_vals as u64 * 96 + 8192 {
-                    let grew = gs_vector_pool::reserve_checked_metered(s.values,gs_engine_runtime::statement_accounting.values,
-                        gs_engine_runtime::broker,target_vals,s.work,s.polling,gs_polling::poll);
-                    can_buf = grew.status == 0;
-                }
-                if can_buf {
-                    let pop_max = gs_vector_pool::capacity(s.values) / fields.count - 1;
+                let is_flat_sort = gs_query_sort::is_flat(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort);
+                if map_valid && is_flat_sort {
                     let span = gs_query_sort::pop_in_memory(gs_engine_runtime::broker,gs_engine_runtime::sorts,
-                        x.states[r_id].sort,if pop_max > 1023 { 1023 } else { pop_max },s.work,s.polling,gs_polling::poll);
+                        x.states[r_id].sort,16384,s.work,s.polling,gs_polling::poll);
                     if span.status != 0 { status = span.status; }
-                    else {
-                        let bigint_desc = gs_value::Type {};
-                        let srows = gs_engine_runtime::sorts.rows[span.start..span.start + span.count];
-                        let out_vals = gs_vector_pool::resize_reserved(s.values,(1 + span.count) * fields.count,gs_value::Value { descriptor: bigint_desc });
-                        if span.flat {
-                            let fview = gs_slab::view(gs_engine_runtime::slab,gs_engine_runtime::broker,
-                                gs_query_sort::flat_payload(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort));
-                            if fview.status != 0 { status = fview.status; }
-                            else {
-                                let fbuf = fview.bytes; let stride = (span.fields + 1) * 8;
-                                if composed_proj {
-                                    for r in span.count {
-                                        let base = (srows[r].sequence as i64) * stride;
-                                        let pmask = gs_page::read_u64(fbuf,base + span.fields * 8);
-                                        let obase = (1 + r) * fields.count;
-                                        for j in fields.count {
-                                            let c = fmap[j] as i64;
-                                            let is_null = (pmask & (1 as u64 << c)) == 0;
-                                            let integer = if is_null { 0 } else { gs_page::read_u64(fbuf,base + c * 8) as! i64 };
-                                            out_vals[obase + j] = gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer };
-                                        }
-                                    }
-                                } else {
-                                    for r in span.count {
-                                        let base = (srows[r].sequence as i64) * stride;
-                                        let pmask = gs_page::read_u64(fbuf,base + span.fields * 8);
-                                        let obase = (1 + r) * fields.count;
-                                        for j in fields.count {
-                                            let is_null = (pmask & (1 as u64 << j)) == 0;
-                                            let integer = if is_null { 0 } else { gs_page::read_u64(fbuf,base + j * 8) as! i64 };
-                                            out_vals[obase + j] = gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer };
-                                        }
-                                    }
-                                }
+                    else if span.count > 0 {
+                        let fh = gs_query_sort::flat_payload(gs_engine_runtime::broker,gs_engine_runtime::sorts,x.states[r_id].sort);
+                        let fi = gs_slab::index(gs_engine_runtime::slab,gs_engine_runtime::broker,fh);
+                        if fi < 0 { status = gs_memory::MISUSE; }
+                        else {
+                            x.states[r_id].row += span.count as u64;
+                            s.buffered_flat = true; s.buffered_flat_skip = 1;
+                            s.buffered_sort_start = span.start;
+                            s.buffered_flat_offset = gs_engine_runtime::slab.slots[fi].offset;
+                            s.buffered_flat_stride = (span.fields + 1) * 8;
+                            s.buffered_flat_fields = span.fields;
+                            s.buffered_use_proj = composed_proj;
+                            if composed_proj { s.buffered_proj_cols = fmap; }
+                            if span.done {
+                                x.states[r_id].done = true;
+                                s.buffered_done = true;
+                            } else {
+                                s.buffered_sort_node = r_id;
                             }
-                        } else {
+                            s.buffered_row = 1; s.buffered_count = 1 + span.count; s.buffered_cols = fields.count;
+                        }
+                    } else if span.done {
+                        x.states[r_id].done = true;
+                        s.buffered_done = true;
+                        s.buffered_row = 1; s.buffered_count = 1; s.buffered_cols = fields.count;
+                    }
+                } else if map_valid {
+                    let avail_q = gs_memory::available(gs_engine_runtime::broker,h.owner,gs_memory::QUERY);
+                    let batch_cap = if avail_q >= (1024 * fields.count) as u64 * 96 + 8192 { 1024 } else { 256 };
+                    let target_vals = batch_cap * fields.count;
+                    var can_buf = gs_vector_pool::capacity(s.values) >= target_vals;
+                    if !can_buf && avail_q >= target_vals as u64 * 96 + 8192 {
+                        let grew = gs_vector_pool::reserve_checked_metered(s.values,gs_engine_runtime::statement_accounting.values,
+                            gs_engine_runtime::broker,target_vals,s.work,s.polling,gs_polling::poll);
+                        can_buf = grew.status == 0;
+                    }
+                    if can_buf {
+                        let pop_max = gs_vector_pool::capacity(s.values) / fields.count - 1;
+                        let span = gs_query_sort::pop_in_memory(gs_engine_runtime::broker,gs_engine_runtime::sorts,
+                            x.states[r_id].sort,if pop_max > 1023 { 1023 } else { pop_max },s.work,s.polling,gs_polling::poll);
+                        if span.status != 0 { status = span.status; }
+                        else {
+                            let bigint_desc = gs_value::Type {};
+                            let srows = gs_engine_runtime::sorts.rows[span.start..span.start + span.count];
+                            let out_vals = gs_vector_pool::resize_reserved(s.values,(1 + span.count) * fields.count,gs_value::Value { descriptor: bigint_desc });
                             let fdir = gs_query_order::fast_directory(span.fields);
                             if composed_proj {
                                 for r in span.count {
@@ -426,19 +423,60 @@ fn pull(h: gs_statement_pool::Handle, options: gs_query_source::Options = gs_que
                                     }
                                 }
                             }
-                        }
-                        if status == 0 {
-                            x.states[r_id].row += span.count as u64;
-                            if span.done {
-                                x.states[r_id].done = true;
-                                s.buffered_done = true;
-                            } else {
-                                s.buffered_sort_node = r_id;
-                                s.buffered_use_proj = composed_proj;
-                                if composed_proj { s.buffered_proj_cols = fmap; }
+                            if status == 0 {
+                                x.states[r_id].row += span.count as u64;
+                                if span.done {
+                                    x.states[r_id].done = true;
+                                    s.buffered_done = true;
+                                } else {
+                                    s.buffered_sort_node = r_id;
+                                    s.buffered_use_proj = composed_proj;
+                                    if composed_proj { s.buffered_proj_cols = fmap; }
+                                }
+                                s.buffered_row = 1; s.buffered_count = 1 + span.count; s.buffered_cols = fields.count;
                             }
-                            s.buffered_row = 1; s.buffered_count = 1 + span.count; s.buffered_cols = fields.count;
                         }
+                    }
+                }
+            }
+            if status == 0 && s.buffered_row == 0 && s.metrics.value.counters.rows_emitted >= 1 && pure_streaming_plan(plan) {
+                let avail_q = gs_memory::available(gs_engine_runtime::broker,h.owner,gs_memory::QUERY);
+                let want_rows: i64 = if avail_q >= (256 * fields.count) as u64 * 96 + 8192 { 256 } else { 64 };
+                let target_vals = want_rows * fields.count;
+                var can_stream = gs_vector_pool::capacity(s.values) >= target_vals;
+                if !can_stream && avail_q >= target_vals as u64 * 96 + 8192 {
+                    let grew = gs_vector_pool::reserve_checked_metered(s.values,gs_engine_runtime::statement_accounting.values,
+                        gs_engine_runtime::broker,target_vals,s.work,s.polling,gs_polling::poll);
+                    can_stream = grew.status == 0;
+                }
+                if can_stream {
+                    let max_rows = min(256 as i64,gs_vector_pool::capacity(s.values) / fields.count);
+                    var fetched: i64 = 1;
+                    let fdir = gs_query_order::fast_directory(fields.count);
+                    let bigint_desc = gs_value::Type {};
+                    while fetched < max_rows && s.work.remaining > 131072 {
+                        let next_op = backend(h,plan,tables.descriptors,gs_query_execute::OperationRequest { kind: gs_query_execute::OP_ROW, batch_rows: 0 },
+                            plan.ids[..0],gs_vector_pool::items(gs_engine_runtime::bindings.contexts[bi].values)[..0],
+                            gs_vector_pool::items(s.bytes)[..0],options,policy);
+                        let nrow = next_op.row;
+                        if s.diagnostic.query.status != 0 { status = s.diagnostic.query.status; break; }
+                        if nrow.done { s.buffered_done = true; break; }
+                        if nrow.batch.rows != 0 { break; }
+                        let nroot = gs_engine_runtime::executions.contexts[xi].states[plan.root].output;
+                        let nb = gs_slab::view(gs_engine_runtime::slab,gs_engine_runtime::broker,nroot);
+                        if nb.status != 0 { status = nb.status; break; }
+                        let rb = nb.bytes[..nrow.bytes.len];
+                        for j in fields.count {
+                            let is_null = rb[fdir.bitmap + j / 8] & (1 as u8 << (j % 8)) != 0;
+                            let integer = if is_null { 0 } else {
+                                gs_page::read_u64(rb,fdir.values + gs_page::read_u32(rb,8 + j * 4)) as! i64
+                            };
+                            gs_vector_pool::push_reserved(s.values,gs_value::Value { descriptor: bigint_desc, is_null: is_null, integer: integer });
+                        }
+                        fetched += 1;
+                    }
+                    if status == 0 && (fetched > 1 || s.buffered_done) {
+                        s.buffered_row = 1; s.buffered_count = fetched; s.buffered_cols = fields.count;
                     }
                 }
             }
@@ -475,7 +513,7 @@ fn close_resources(h: gs_statement_pool::Handle, keep_spill: bool) -> Result {
         if xi < 0 || ri < 0 || hi < 0 { return Result { diagnostic: gs_query_execute::retain(result,gs_query_execute::Diagnostic { status: gs_memory::MISUSE }) }; }
         // Invalidate statement views before releasing the root slab, including
         // when reset/finalize interrupts a row or a retained source wave.
-        if s.values.len != 0 || s.source_batch.rows != 0 {
+        if s.values.len != 0 || s.source_batch.rows != 0 || s.buffered_flat {
             let cleared = gs_statement_pool::clear_output(gs_engine_runtime::statements,gs_engine_runtime::broker,h);
             result = gs_query_execute::retain(result,gs_query_execute::Diagnostic { status: cleared });
         }

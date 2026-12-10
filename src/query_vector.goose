@@ -434,13 +434,29 @@ fn can_select_fast_int(plan: const gs_relational::View&, spec: gs_relational::Ex
 }
 fn select_fast_int_buf<C,Poll>(plan: const gs_relational::View&, spec: gs_relational::Expression,
     columns: const gs_batch::Vector[:], mapping: const i64[:], first: i64, lanes: i64,
-    selected: i64[:], rval: i64[:], rpres: u8[:], meter: gs_work::Meter&, context: C&) -> Filtered {
+    selected: i64[:], rval: i64[:], rpres: u8[:], meter: gs_work::Meter&, context: C&,
+    all_nonnull: bool = false) -> Filtered {
     let n = spec.instructions.count;
+    let regs = spec.registers.count;
     var pc_of: u8[128] = [0;128];
     var active_idx: u8[128] = [0;128];
     var result_flags: u8[128] = [0;128];
+    var reg_nonnull: bool[16] = [false;16];
+    var reg_is_const: bool[16] = [false;16];
+    var reg_cval: i64[16] = [0;16];
+    var reg_cpres: u8[16] = [0;16];
     var dense_pc: i64 = 0; // >= 0 means ALL lanes 0..lanes-1 are together at dense_pc
     var total_work: u64 = (n + lanes) as u64;
+    fn materialize_reg(reg: i64) {
+        let rb = reg * 128;
+        if reg_is_const[reg] {
+            let cv = reg_cval[reg]; let cp = reg_cpres[reg];
+            for i in lanes { rval[rb + i] = cv; rpres[rb + i] = cp; }
+            reg_is_const[reg] = false;
+        } else if reg_nonnull[reg] {
+            for i in lanes { rpres[rb + i] = 1; }
+        }
+    }
     for pc in n {
         if dense_pc >= 0 {
             if pc != dense_pc { continue; }
@@ -449,136 +465,265 @@ fn select_fast_int_buf<C,Poll>(plan: const gs_relational::View&, spec: gs_relati
             total_work += (1 + lanes) as u64;
             if c == gs_expression::LOAD_CONSTANT {
                 let constant = plan.constants[spec.constants.start + op.index];
-                let cv = constant.integer; let cp: u8 = if constant.is_null { 0 } else { 1 };
-                let db = op.destination * 128;
-                for i in lanes { rval[db + i] = cv; rpres[db + i] = cp; }
+                let d = op.destination;
+                reg_is_const[d] = true;
+                reg_cval[d] = constant.integer;
+                reg_cpres[d] = if constant.is_null { 0 } else { 1 };
+                reg_nonnull[d] = !constant.is_null;
                 dense_pc = pc + 1;
             } else if c == gs_expression::LOAD_COLUMN {
                 let col .= columns[mapping[op.index]];
                 if first + lanes > col.rows { return Filtered { status: gs_expression::MISUSE }; }
-                let db = op.destination * 128;
-                let src = col.integers; let vbits = col.validity;
-                for i in lanes {
-                    let phys = first + i;
-                    let p: u8 = if (vbits[phys / 8] & (1 as u8 << (phys % 8))) != 0 { 1 } else { 0 };
-                    rpres[db + i] = p;
-                    rval[db + i] = if p != 0 { src[phys] } else { 0 };
+                let d = op.destination; let db = d * 128;
+                reg_is_const[d] = false;
+                let src = col.integers;
+                if all_nonnull {
+                    reg_nonnull[d] = true;
+                    for i in lanes { rval[db + i] = src[first + i]; }
+                } else {
+                    reg_nonnull[d] = false;
+                    let vbits = col.validity;
+                    for i in lanes {
+                        let phys = first + i;
+                        let p: u8 = if (vbits[phys / 8] & (1 as u8 << (phys % 8))) != 0 { 1 } else { 0 };
+                        rpres[db + i] = p;
+                        rval[db + i] = if p != 0 { src[phys] } else { 0 };
+                    }
                 }
                 dense_pc = pc + 1;
             } else if c >= gs_expression::EQUAL && c <= gs_expression::GREATER_EQUAL {
-                let ab = op.a * 128; let bb = op.b * 128; let db = op.destination * 128;
-                if c == gs_expression::EQUAL {
-                    for i in lanes {
-                        let p = rpres[ab + i] & rpres[bb + i];
-                        rpres[db + i] = p;
-                        rval[db + i] = if rval[ab + i] == rval[bb + i] { 1 } else { 0 };
-                    }
-                } else if c == gs_expression::NOT_EQUAL {
-                    for i in lanes {
-                        let p = rpres[ab + i] & rpres[bb + i];
-                        rpres[db + i] = p;
-                        rval[db + i] = if rval[ab + i] != rval[bb + i] { 1 } else { 0 };
-                    }
-                } else if c == gs_expression::LESS {
-                    for i in lanes {
-                        let p = rpres[ab + i] & rpres[bb + i];
-                        rpres[db + i] = p;
-                        rval[db + i] = if rval[ab + i] < rval[bb + i] { 1 } else { 0 };
-                    }
-                } else if c == gs_expression::LESS_EQUAL {
-                    for i in lanes {
-                        let p = rpres[ab + i] & rpres[bb + i];
-                        rpres[db + i] = p;
-                        rval[db + i] = if rval[ab + i] <= rval[bb + i] { 1 } else { 0 };
-                    }
-                } else if c == gs_expression::GREATER {
-                    for i in lanes {
-                        let p = rpres[ab + i] & rpres[bb + i];
-                        rpres[db + i] = p;
-                        rval[db + i] = if rval[ab + i] > rval[bb + i] { 1 } else { 0 };
+                let a = op.a; let b = op.b; let d = op.destination;
+                let ab = a * 128; let bb = b * 128; let db = d * 128;
+                if reg_is_const[a] && reg_is_const[b] {
+                    reg_is_const[d] = true;
+                    let p = reg_cpres[a] & reg_cpres[b];
+                    reg_cpres[d] = p; reg_nonnull[d] = p != 0;
+                    let va = reg_cval[a]; let vb = reg_cval[b];
+                    let res = if c == gs_expression::EQUAL { va == vb }
+                        else if c == gs_expression::NOT_EQUAL { va != vb }
+                        else if c == gs_expression::LESS { va < vb }
+                        else if c == gs_expression::LESS_EQUAL { va <= vb }
+                        else if c == gs_expression::GREATER { va > vb }
+                        else { va >= vb };
+                    reg_cval[d] = if res { 1 } else { 0 };
+                } else if !reg_is_const[a] && reg_is_const[b] && reg_nonnull[a] && reg_nonnull[b] {
+                    reg_is_const[d] = false; reg_nonnull[d] = true;
+                    let vb = reg_cval[b];
+                    if c == gs_expression::EQUAL {
+                        for i in lanes { rval[db + i] = if rval[ab + i] == vb { 1 } else { 0 }; }
+                    } else if c == gs_expression::NOT_EQUAL {
+                        for i in lanes { rval[db + i] = if rval[ab + i] != vb { 1 } else { 0 }; }
+                    } else if c == gs_expression::LESS {
+                        for i in lanes { rval[db + i] = if rval[ab + i] < vb { 1 } else { 0 }; }
+                    } else if c == gs_expression::LESS_EQUAL {
+                        for i in lanes { rval[db + i] = if rval[ab + i] <= vb { 1 } else { 0 }; }
+                    } else if c == gs_expression::GREATER {
+                        for i in lanes { rval[db + i] = if rval[ab + i] > vb { 1 } else { 0 }; }
+                    } else {
+                        for i in lanes { rval[db + i] = if rval[ab + i] >= vb { 1 } else { 0 }; }
                     }
                 } else {
-                    for i in lanes {
-                        let p = rpres[ab + i] & rpres[bb + i];
-                        rpres[db + i] = p;
-                        rval[db + i] = if rval[ab + i] >= rval[bb + i] { 1 } else { 0 };
+                    if reg_is_const[a] { materialize_reg(a); }
+                    if reg_is_const[b] { materialize_reg(b); }
+                    reg_is_const[d] = false;
+                    let both_nn = reg_nonnull[a] && reg_nonnull[b];
+                    reg_nonnull[d] = both_nn;
+                    if both_nn {
+                        if c == gs_expression::EQUAL {
+                            for i in lanes { rval[db + i] = if rval[ab + i] == rval[bb + i] { 1 } else { 0 }; }
+                        } else if c == gs_expression::NOT_EQUAL {
+                            for i in lanes { rval[db + i] = if rval[ab + i] != rval[bb + i] { 1 } else { 0 }; }
+                        } else if c == gs_expression::LESS {
+                            for i in lanes { rval[db + i] = if rval[ab + i] < rval[bb + i] { 1 } else { 0 }; }
+                        } else if c == gs_expression::LESS_EQUAL {
+                            for i in lanes { rval[db + i] = if rval[ab + i] <= rval[bb + i] { 1 } else { 0 }; }
+                        } else if c == gs_expression::GREATER {
+                            for i in lanes { rval[db + i] = if rval[ab + i] > rval[bb + i] { 1 } else { 0 }; }
+                        } else {
+                            for i in lanes { rval[db + i] = if rval[ab + i] >= rval[bb + i] { 1 } else { 0 }; }
+                        }
+                    } else {
+                        if reg_nonnull[a] { for i in lanes { rpres[ab + i] = 1; } }
+                        if reg_nonnull[b] { for i in lanes { rpres[bb + i] = 1; } }
+                        if c == gs_expression::EQUAL {
+                            for i in lanes { rpres[db + i] = rpres[ab + i] & rpres[bb + i]; rval[db + i] = if rval[ab + i] == rval[bb + i] { 1 } else { 0 }; }
+                        } else if c == gs_expression::NOT_EQUAL {
+                            for i in lanes { rpres[db + i] = rpres[ab + i] & rpres[bb + i]; rval[db + i] = if rval[ab + i] != rval[bb + i] { 1 } else { 0 }; }
+                        } else if c == gs_expression::LESS {
+                            for i in lanes { rpres[db + i] = rpres[ab + i] & rpres[bb + i]; rval[db + i] = if rval[ab + i] < rval[bb + i] { 1 } else { 0 }; }
+                        } else if c == gs_expression::LESS_EQUAL {
+                            for i in lanes { rpres[db + i] = rpres[ab + i] & rpres[bb + i]; rval[db + i] = if rval[ab + i] <= rval[bb + i] { 1 } else { 0 }; }
+                        } else if c == gs_expression::GREATER {
+                            for i in lanes { rpres[db + i] = rpres[ab + i] & rpres[bb + i]; rval[db + i] = if rval[ab + i] > rval[bb + i] { 1 } else { 0 }; }
+                        } else {
+                            for i in lanes { rpres[db + i] = rpres[ab + i] & rpres[bb + i]; rval[db + i] = if rval[ab + i] >= rval[bb + i] { 1 } else { 0 }; }
+                        }
                     }
                 }
                 dense_pc = pc + 1;
             } else if c == gs_expression::BOOLEAN_OR {
-                let ab = op.a * 128; let bb = op.b * 128; let db = op.destination * 128;
-                for i in lanes {
-                    let pa = rpres[ab + i]; let pb = rpres[bb + i];
-                    let va = if pa != 0 { rval[ab + i] } else { -1 };
-                    let vb = if pb != 0 { rval[bb + i] } else { -1 };
-                    if va == 1 || vb == 1 { rval[db + i] = 1; rpres[db + i] = 1; }
-                    else if va == 0 && vb == 0 { rval[db + i] = 0; rpres[db + i] = 1; }
-                    else { rval[db + i] = 0; rpres[db + i] = 0; }
+                let a = op.a; let b = op.b; let d = op.destination;
+                let ab = a * 128; let bb = b * 128; let db = d * 128;
+                if reg_nonnull[a] && reg_nonnull[b] && !reg_is_const[a] && !reg_is_const[b] {
+                    reg_is_const[d] = false; reg_nonnull[d] = true;
+                    for i in lanes { rval[db + i] = rval[ab + i] | rval[bb + i]; }
+                } else {
+                    if reg_is_const[a] { materialize_reg(a); }
+                    if reg_is_const[b] { materialize_reg(b); }
+                    if reg_nonnull[a] { for i in lanes { rpres[ab + i] = 1; } }
+                    if reg_nonnull[b] { for i in lanes { rpres[bb + i] = 1; } }
+                    reg_is_const[d] = false; reg_nonnull[d] = false;
+                    for i in lanes {
+                        let pa = rpres[ab + i]; let pb = rpres[bb + i];
+                        let va = if pa != 0 { rval[ab + i] } else { -1 };
+                        let vb = if pb != 0 { rval[bb + i] } else { -1 };
+                        if va == 1 || vb == 1 { rval[db + i] = 1; rpres[db + i] = 1; }
+                        else if va == 0 && vb == 0 { rval[db + i] = 0; rpres[db + i] = 1; }
+                        else { rval[db + i] = 0; rpres[db + i] = 0; }
+                    }
                 }
                 dense_pc = pc + 1;
             } else if c == gs_expression::BOOLEAN_AND {
-                let ab = op.a * 128; let bb = op.b * 128; let db = op.destination * 128;
-                for i in lanes {
-                    let pa = rpres[ab + i]; let pb = rpres[bb + i];
-                    let va = if pa != 0 { rval[ab + i] } else { -1 };
-                    let vb = if pb != 0 { rval[bb + i] } else { -1 };
-                    if va == 0 || vb == 0 { rval[db + i] = 0; rpres[db + i] = 1; }
-                    else if va == 1 && vb == 1 { rval[db + i] = 1; rpres[db + i] = 1; }
-                    else { rval[db + i] = 0; rpres[db + i] = 0; }
+                let a = op.a; let b = op.b; let d = op.destination;
+                let ab = a * 128; let bb = b * 128; let db = d * 128;
+                if reg_nonnull[a] && reg_nonnull[b] && !reg_is_const[a] && !reg_is_const[b] {
+                    reg_is_const[d] = false; reg_nonnull[d] = true;
+                    for i in lanes { rval[db + i] = rval[ab + i] & rval[bb + i]; }
+                } else {
+                    if reg_is_const[a] { materialize_reg(a); }
+                    if reg_is_const[b] { materialize_reg(b); }
+                    if reg_nonnull[a] { for i in lanes { rpres[ab + i] = 1; } }
+                    if reg_nonnull[b] { for i in lanes { rpres[bb + i] = 1; } }
+                    reg_is_const[d] = false; reg_nonnull[d] = false;
+                    for i in lanes {
+                        let pa = rpres[ab + i]; let pb = rpres[bb + i];
+                        let va = if pa != 0 { rval[ab + i] } else { -1 };
+                        let vb = if pb != 0 { rval[bb + i] } else { -1 };
+                        if va == 0 || vb == 0 { rval[db + i] = 0; rpres[db + i] = 1; }
+                        else if va == 1 && vb == 1 { rval[db + i] = 1; rpres[db + i] = 1; }
+                        else { rval[db + i] = 0; rpres[db + i] = 0; }
+                    }
                 }
                 dense_pc = pc + 1;
             } else if c == gs_expression::BOOLEAN_NOT {
-                let ab = op.a * 128; let db = op.destination * 128;
-                for i in lanes {
-                    let p = rpres[ab + i];
-                    rpres[db + i] = p;
-                    rval[db + i] = if p != 0 && rval[ab + i] == 0 { 1 } else { 0 };
+                let a = op.a; let d = op.destination;
+                let ab = a * 128; let db = d * 128;
+                if reg_is_const[a] {
+                    reg_is_const[d] = true; reg_cpres[d] = reg_cpres[a]; reg_nonnull[d] = reg_nonnull[a];
+                    reg_cval[d] = if reg_cpres[a] != 0 && reg_cval[a] == 0 { 1 } else { 0 };
+                } else if reg_nonnull[a] {
+                    reg_is_const[d] = false; reg_nonnull[d] = true;
+                    for i in lanes { rval[db + i] = 1 - rval[ab + i]; }
+                } else {
+                    reg_is_const[d] = false; reg_nonnull[d] = false;
+                    for i in lanes {
+                        let p = rpres[ab + i];
+                        rpres[db + i] = p;
+                        rval[db + i] = if p != 0 && rval[ab + i] == 0 { 1 } else { 0 };
+                    }
                 }
                 dense_pc = pc + 1;
             } else if c == gs_expression::COPY {
-                let ab = op.a * 128; let db = op.destination * 128;
-                for i in lanes { rval[db + i] = rval[ab + i]; rpres[db + i] = rpres[ab + i]; }
+                let a = op.a; let d = op.destination;
+                if reg_is_const[a] {
+                    reg_is_const[d] = true; reg_cval[d] = reg_cval[a]; reg_cpres[d] = reg_cpres[a]; reg_nonnull[d] = reg_nonnull[a];
+                } else {
+                    reg_is_const[d] = false; reg_nonnull[d] = reg_nonnull[a];
+                    let ab = a * 128; let db = d * 128;
+                    if reg_nonnull[a] {
+                        for i in lanes { rval[db + i] = rval[ab + i]; }
+                    } else {
+                        for i in lanes { rval[db + i] = rval[ab + i]; rpres[db + i] = rpres[ab + i]; }
+                    }
+                }
                 dense_pc = pc + 1;
             } else if c == gs_expression::JUMP {
                 dense_pc = op.target;
             } else if c >= gs_expression::BRANCH_TRUE && c <= gs_expression::BRANCH_NOT_NULL {
-                let ab = op.a * 128; let fall = (pc + 1) as u8; let jmp = op.target as u8;
+                let a = op.a; let ab = a * 128; let fall = (pc + 1) as u8; let jmp = op.target as u8;
                 var taken: i64 = 0;
-                if c == gs_expression::BRANCH_TRUE {
-                    for i in lanes {
-                        let t = rpres[ab + i] != 0 && rval[ab + i] == 1;
-                        pc_of[i] = if t { jmp } else { fall };
-                        if t { taken += 1; }
-                    }
-                } else if c == gs_expression::BRANCH_FALSE {
-                    for i in lanes {
-                        let t = rpres[ab + i] != 0 && rval[ab + i] == 0;
-                        pc_of[i] = if t { jmp } else { fall };
-                        if t { taken += 1; }
-                    }
-                } else if c == gs_expression::BRANCH_NULL {
-                    for i in lanes {
-                        let t = rpres[ab + i] == 0;
-                        pc_of[i] = if t { jmp } else { fall };
-                        if t { taken += 1; }
+                if reg_is_const[a] {
+                    let p = reg_cpres[a] != 0; let v = reg_cval[a];
+                    let t = (c == gs_expression::BRANCH_TRUE && p && v == 1) ||
+                        (c == gs_expression::BRANCH_FALSE && p && v == 0) ||
+                        (c == gs_expression::BRANCH_NULL && !p) ||
+                        (c == gs_expression::BRANCH_NOT_NULL && p);
+                    dense_pc = if t { op.target } else { pc + 1 };
+                    continue;
+                }
+                if reg_nonnull[a] {
+                    if c == gs_expression::BRANCH_TRUE {
+                        for i in lanes {
+                            let t = rval[ab + i] == 1;
+                            pc_of[i] = if t { jmp } else { fall };
+                            if t { taken += 1; }
+                        }
+                    } else if c == gs_expression::BRANCH_FALSE {
+                        for i in lanes {
+                            let t = rval[ab + i] == 0;
+                            pc_of[i] = if t { jmp } else { fall };
+                            if t { taken += 1; }
+                        }
+                    } else if c == gs_expression::BRANCH_NULL {
+                        taken = 0;
+                    } else {
+                        taken = lanes;
                     }
                 } else {
-                    for i in lanes {
-                        let t = rpres[ab + i] != 0;
-                        pc_of[i] = if t { jmp } else { fall };
-                        if t { taken += 1; }
+                    if c == gs_expression::BRANCH_TRUE {
+                        for i in lanes {
+                            let t = rpres[ab + i] != 0 && rval[ab + i] == 1;
+                            pc_of[i] = if t { jmp } else { fall };
+                            if t { taken += 1; }
+                        }
+                    } else if c == gs_expression::BRANCH_FALSE {
+                        for i in lanes {
+                            let t = rpres[ab + i] != 0 && rval[ab + i] == 0;
+                            pc_of[i] = if t { jmp } else { fall };
+                            if t { taken += 1; }
+                        }
+                    } else if c == gs_expression::BRANCH_NULL {
+                        for i in lanes {
+                            let t = rpres[ab + i] == 0;
+                            pc_of[i] = if t { jmp } else { fall };
+                            if t { taken += 1; }
+                        }
+                    } else {
+                        for i in lanes {
+                            let t = rpres[ab + i] != 0;
+                            pc_of[i] = if t { jmp } else { fall };
+                            if t { taken += 1; }
+                        }
                     }
                 }
                 if taken == lanes { dense_pc = op.target; }
                 else if taken == 0 { dense_pc = pc + 1; }
-                else { dense_pc = -1; }
+                else {
+                    // Transitioning to split-lane mode: materialize deferred const/nonnull regs.
+                    for r in regs { materialize_reg(r); }
+                    dense_pc = -1;
+                }
             } else {
                 // RETURN with all lanes dense!
                 if !spend_chunks(meter,context,total_work,Poll) { return Filtered { status: meter.status }; }
-                let ab = op.a * 128;
+                let a = op.a;
+                if reg_is_const[a] {
+                    if reg_cpres[a] != 0 && reg_cval[a] == 1 {
+                        for i in lanes { selected[i] = first + i; }
+                        return Filtered { rows: lanes };
+                    }
+                    return Filtered { rows: 0 };
+                }
+                let ab = a * 128;
                 var kept: i64 = 0;
-                for i in lanes {
-                    if rpres[ab + i] != 0 && rval[ab + i] == 1 { selected[kept] = first + i; kept += 1; }
+                if reg_nonnull[a] {
+                    for i in lanes {
+                        if rval[ab + i] == 1 { selected[kept] = first + i; kept += 1; }
+                    }
+                } else {
+                    for i in lanes {
+                        if rpres[ab + i] != 0 && rval[ab + i] == 1 { selected[kept] = first + i; kept += 1; }
+                    }
                 }
                 return Filtered { rows: kept };
             }

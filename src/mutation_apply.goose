@@ -176,6 +176,30 @@ fn change_metered<C,Poll>(table: const gs_table_schema::Descriptor&, prepared: c
         let index_view = gs_catalog::view(cache);
         let loaded = gs_mutation_constraints::tree(index_view,table.db,index.object,meter,context,Poll);
         if loaded.status != 0 { return Result { status: loaded.status }; } var index_tree = loaded.tree;
+        if kind == gs_mutation_compile::UPDATE {
+            var old_cell: u8[2000] = [0;2000];
+            let old_entry = gs_mutation_schema::entry_metered(table,index,row_id,old,programs,broker,terms,included,registers,s.defined,s.arena,old_cell,json,clock,meter,context,Poll);
+            if old_entry.status != 0 { return Result { status: old_entry.status, subcode: old_entry.subcode, object: index.object, row: row_id }; }
+            let new_entry = gs_mutation_schema::entry_metered(table,index,row_id,new,programs,broker,terms,included,registers,s.defined,s.arena,s.index_cell,json,clock,meter,context,Poll);
+            if new_entry.status != 0 { return Result { status: new_entry.status, subcode: new_entry.subcode, object: index.object, row: row_id }; }
+            if old_entry.present == new_entry.present &&
+               (!old_entry.present || (old_entry.bytes == new_entry.bytes && gs_bytes::matches(old_cell[..old_entry.bytes],0,s.index_cell[..new_entry.bytes]))) {
+                continue;
+            }
+            if old_entry.present {
+                let erased = erase(pager,broker,session,cache,index_tree,old_cell[..old_entry.bytes],meter);
+                if erased != 0 { return Result { status: erased, object: index.object, row: row_id }; }
+                let recorded = journal_metered(prepared,index,row_id,false,old_entry,old_cell,journal,pager,table.db,broker,meter,context,Poll);
+                if recorded.status != 0 { return recorded; }
+            }
+            if new_entry.present {
+                let inserted = insert(pager,broker,session,cache,index_tree,s.index_cell[..new_entry.bytes],meter);
+                if inserted != 0 { return Result { status: inserted, object: index.object, row: row_id }; }
+                let recorded = journal_metered(prepared,index,row_id,true,new_entry,s.index_cell,journal,pager,table.db,broker,meter,context,Poll);
+                if recorded.status != 0 { return recorded; }
+            }
+            continue;
+        }
         if kind != gs_mutation_compile::INSERT {
             let entry = gs_mutation_schema::entry_metered(table,index,row_id,old,programs,broker,terms,included,registers,s.defined,s.arena,s.index_cell,json,clock,meter,context,Poll);
             if entry.status != 0 { return Result { status: entry.status, subcode: entry.subcode, object: index.object, row: row_id }; }

@@ -18,7 +18,7 @@ const MAX_ROWS: f64 = 1.0e38;
 
 struct Cost {
     sequential_page: f64 = 32.0, random_page: f64 = 128.0, decoded_row: f64 = 32.0,
-    compared_byte: f64 = 1.0, instruction_group: f64 = 64.0, hash_probe: f64 = 192.0,
+    compared_byte: f64 = 1.0, instruction_group: f64 = 64.0, hash_probe: f64 = 32.0,
     copied_byte: f64 = 1.0, spill_byte: f64 = 8.0
 }
 struct Options {
@@ -106,7 +106,7 @@ fn root_score(path: const Path&, opts: Options) -> f64 {
     }
     var levels = 0.0;
     while comparisons > 1.0 { levels += 1.0; comparisons /= 2.0; }
-    let compare = opts.cost.instruction_group + opts.order_terms * 8.0 * opts.cost.compared_byte;
+    let compare = opts.cost.instruction_group * 0.125 + opts.order_terms * 4.0 * opts.cost.compared_byte;
     return path.total + path.rows * levels * compare + bytes * opts.cost.copied_byte + spill;
 }
 fn best_root(paths: const Path[:], opts: Options) -> i64 {

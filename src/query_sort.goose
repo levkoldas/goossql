@@ -554,7 +554,7 @@ fn sort_flat<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, c: Cursor&,
     meter: gs_work::Meter&, context: C&) -> Result {
     if runtime == 0 || invocation == 0 || (c.runtime != 0 && (c.runtime != runtime || c.broker != b.identity)) ||
        gs_memory::connection_index(b,owner) < 0 || cols < 1 || cols > 8 || types.len != cols ||
-       keys.len < 1 || keys.len > 2 || row_count < 0 {
+       keys.len < 1 || keys.len > 3 || row_count < 0 {
         return Result { diagnostic: gs_temporary::Result { status: gs_temporary::MISUSE } };
     }
     let capacity = if row_count < 1 { 1 } else { row_count };
@@ -647,9 +647,10 @@ fn sort_flat<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, c: Cursor&,
         let buf = view.bytes;
         let stride = (cols + 1) * 8;
         let k0 = keys[0]; let k0_col = k0.column; let k0_bit = 1 as u64 << k0_col;
-        let has_k1 = keys.len == 2;
+        let has_k1 = keys.len >= 2;
         let k1 = if has_k1 { keys[1] } else { gs_query_order::Key {} };
         let k1_col = if has_k1 { k1.column } else { 0 }; let k1_bit = 1 as u64 << k1_col;
+        let k2 = if keys.len == 3 { keys[2] } else { gs_query_order::Key {} };
         var all_nonnull = true;
         var pw: u64 = 0;
         for r in row_count {
@@ -673,7 +674,8 @@ fn sort_flat<C,Poll>(b: gs_memory::Broker&, slab: gs_slab::Pool&, c: Cursor&,
                 fast_state: if p0 { 2 } else { 1 }, fast_state2: s1 };
         }
         if pw > 0 && !gs_work::spend(meter,context,pw,Poll) { return fail_flat(meter.status); }
-        let status = gs_query_order::sort_flat_rows(c.rows[start..start + row_count],k0,k1,keys.len,all_nonnull,meter,context,Poll);
+        let status = gs_query_order::sort_flat_rows(c.rows[start..start + row_count],k0,k1,k2,keys.len,all_nonnull,
+            buf,stride,cols,meter,context,Poll);
         if status != 0 { return fail_flat(status); }
         gs_work::count(meter.physical.sort_runs);
     }

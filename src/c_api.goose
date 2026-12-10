@@ -120,7 +120,7 @@ export fn goose_sql_finalize(runtime: u64&, object: u64&) -> i32 {
     runtime = h.runtime_id; object = h.object_id; return result.status;
 }
 export fn goose_sql_column(runtime: u64, object: u64, index: u32, out: gs_ffi::Value&) -> i32 {
-    let result = gs_engine_statement::column(handle(runtime,object),index as i64);
+    let result = gs_engine_statement::column_guarded(handle(runtime,object),index as i64);
     if result.status == 0 { out = gs_ffi::scalar(result.value); } return result.status;
 }
 export fn goose_sql_parameter_count(runtime: u64, object: u64, out: u64&) -> i32 {
@@ -258,7 +258,7 @@ export fn goose_sql_prepare_with_options(runtime: u64, object: u64, sql: const u
     let result = gs_engine_statement::prepare_with_options(handle(runtime,object),sql,opts);
     out_runtime = result.handle.runtime_id; out_object = result.handle.object_id; return result.status;
 }
-export fn goose_sql_step(runtime: u64, object: u64) -> i32 { return gs_engine_statement::step(handle(runtime,object)); }
+export fn goose_sql_step(runtime: u64, object: u64) -> i32 { return gs_engine_statement::step_guarded(handle(runtime,object)); }
 export fn goose_sql_bind_name(runtime: u64, object: u64, name: const u8[:], descriptor: gs_value::Type,
     is_null: u32, integer: i64, real: f64, payload: const u8[:]) -> i32 {
     if is_null > 1 { return gs_memory::MISUSE; }

@@ -17,8 +17,7 @@ fn pool_handle(index: i64) -> gs_statement_pool::Handle {
 }
 var cached_stmt_token: i64 = -1;
 var cached_stmt_index: i64 = -1;
-fn context_index(handle: gs_runtime::Handle, cleanup: bool = false) -> i64 {
-    if gs_engine_connection::check_access() != 0 { return -1; }
+fn context_index_checked(handle: gs_runtime::Handle, cleanup: bool = false) -> i64 {
     let ct = cached_stmt_token; let ci0 = cached_stmt_index;
     if handle.runtime_id != 0 && handle.object_id != 0 &&
        gs_engine_runtime::runtime.identity == handle.runtime_id && !gs_engine_runtime::runtime.closed &&
@@ -62,6 +61,10 @@ fn context_index(handle: gs_runtime::Handle, cleanup: bool = false) -> i64 {
     if slot.connection_token != parent.object_id || parent.runtime_id != handle.runtime_id { return -1; }
     cached_stmt_token = token; cached_stmt_index = index;
     return index;
+}
+fn context_index(handle: gs_runtime::Handle, cleanup: bool = false) -> i64 {
+    if gs_engine_connection::check_access() != 0 { return -1; }
+    return context_index_checked(handle,cleanup);
 }
 fn begin_budget(index: i64) -> i32 {
     let s .= gs_engine_runtime::statements.contexts[index];
@@ -138,7 +141,7 @@ fn named_parameter(s: gs_statement_pool::Context&, name: const u8[:]) -> i64, i3
 }
 fn bind_target(handle: gs_runtime::Handle, target: BindingTarget, value: gs_value::Value) -> i32 {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return guarded; }
-    let i = context_index(handle); if i < 0 { return gs_memory::MISUSE; }
+    let i = context_index_checked(handle); if i < 0 { return gs_memory::MISUSE; }
     let s .= gs_engine_runtime::statements.contexts[i];
     if !inactive(s) { return diagnostic_status(handle,gs_memory::BUSY,gs_error::BIND); }
     if s.bindings.pool == 0 {
@@ -166,7 +169,7 @@ fn bind_target(handle: gs_runtime::Handle, target: BindingTarget, value: gs_valu
 }
 fn clear_bindings(handle: gs_runtime::Handle) -> i32 {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return guarded; }
-    let i = context_index(handle); if i < 0 { return gs_memory::MISUSE; }
+    let i = context_index_checked(handle); if i < 0 { return gs_memory::MISUSE; }
     let s .= gs_engine_runtime::statements.contexts[i]; if !inactive(s) { return diagnostic_status(handle,gs_memory::BUSY,gs_error::BIND); }
     let observed = gs_engine_observation::begin(pool_handle(i),gs_statement_metrics::CLEANUP);
     let status = if s.bindings.pool == 0 { 0 } else { gs_bindings::clear(gs_engine_runtime::bindings,gs_engine_runtime::broker,s.bindings) };
@@ -197,7 +200,7 @@ fn finalize_resources(handle: gs_runtime::Handle&, snapshot: CleanupSnapshot&) -
     let ti = gs_runtime::statement_index(gs_engine_runtime::runtime,handle); if ti < 0 { return Result { status: gs_memory::MISUSE }; }
     let slot .= gs_engine_runtime::runtime.slots[ti];
     if slot.context >= 0 {
-        let i = context_index(handle,true); if i < 0 { return Result { status: gs_memory::MISUSE }; }
+        let i = context_index_checked(handle,true); if i < 0 { return Result { status: gs_memory::MISUSE }; }
         let s .= gs_engine_runtime::statements.contexts[i];
         if !s.retiring {
             s.diagnostic.query = gs_query_execute::Diagnostic {};
@@ -280,17 +283,39 @@ fn column_metadata(handle: gs_runtime::Handle, index: i64) -> Metadata {
     let fields = plan.nodes[plan.root].fields; let field = plan.fields[plan.ids[fields.start + index]];
     return Metadata { descriptor: field.descriptor, name: plan.bytes[field.name.start..field.name.start + field.name.count], nullable: field.nullable };
 }
-fn column(handle: gs_runtime::Handle, index: i64) -> gs_value::ValueResult {
-    let i = context_index(handle); if i < 0 || index < 0 { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+fn column_at(i: i64, index: i64) -> gs_value::ValueResult {
     let s .= gs_engine_runtime::statements.contexts[i];
     if s.iteration == 2 || s.state != gs_statement_pool::ROW { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
-    let values = gs_vector_pool::items(s.values);
+    if s.buffered_flat && s.buffered_row > s.buffered_flat_skip {
+        if index >= s.buffered_cols { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+        let r = s.buffered_row - 1 - s.buffered_flat_skip;
+        let seq = gs_engine_runtime::sorts.rows[s.buffered_sort_start + r].sequence as i64;
+        let base = s.buffered_flat_offset + seq * s.buffered_flat_stride;
+        let fbuf = gs_engine_runtime::slab.bytes[..];
+        let c = if s.buffered_use_proj { s.buffered_proj_cols[index] as i64 } else { index };
+        let pmask = gs_page::read_u64(fbuf,base + s.buffered_flat_fields * 8);
+        let is_null = (pmask & (1 as u64 << c)) == 0;
+        let integer = if is_null { 0 } else { gs_page::read_u64(fbuf,base + c * 8) as! i64 };
+        return gs_value::ValueResult { value: gs_value::Value { descriptor: gs_value::Type {}, is_null: is_null, integer: integer } };
+    }
+    let slot = gs_engine_runtime::statements.slots[i].values.slot;
+    if slot < 0 { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+    let values = gs_engine_runtime::statements.value_index.entries[slot].values[..];
     if s.buffered_row > 0 {
         if index >= s.buffered_cols { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
         return gs_value::ValueResult { value: values[(s.buffered_row - 1) * s.buffered_cols + index] };
     }
     if index >= values.len { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
     return gs_value::ValueResult { value: values[index] };
+}
+fn column(handle: gs_runtime::Handle, index: i64) -> gs_value::ValueResult {
+    let i = context_index(handle); if i < 0 || index < 0 { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+    return column_at(i,index);
+}
+fn column_guarded(handle: gs_runtime::Handle, index: i64) -> gs_value::ValueResult {
+    if gs_engine_connection::check_access_guarded() != 0 { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+    let i = context_index_checked(handle); if i < 0 || index < 0 { return gs_value::ValueResult { status: gs_memory::MISUSE }; }
+    return column_at(i,index);
 }
 fn affected_rows(handle: gs_runtime::Handle) -> Count {
     let i = context_index(handle); if i < 0 { return Count { status: gs_memory::MISUSE }; }
@@ -306,7 +331,7 @@ fn error_info(handle: gs_runtime::Handle) -> gs_error::Info {
 fn error_message_copy(handle: gs_runtime::Handle, output: u8[:]) -> gs_error::CopyResult {
     let guarded = gs_engine_connection::check_access(); if guarded != 0 { return gs_error::CopyResult { status: guarded }; }
     let ti = gs_runtime::statement_index(gs_engine_runtime::runtime,handle); if ti < 0 { return gs_error::CopyResult { status: gs_memory::MISUSE }; }
-    let i = context_index(handle,true);
+    let i = context_index_checked(handle,true);
     if i >= 0 && gs_engine_runtime::statements.contexts[i].message.len != 0 {
         return gs_error::copy(gs_vector_pool::items(gs_engine_runtime::statements.contexts[i].message),output);
     }
@@ -366,9 +391,8 @@ fn prepare(connection: gs_runtime::Handle, sql: const u8[:]) -> Result {
     let i = gs_engine_connection::context_index(connection); if i < 0 { return Result { status: gs_memory::MISUSE }; }
     return prepare_with_options(connection,sql,gs_engine_runtime::connections.contexts[i].statement_options);
 }
-fn advance(handle: gs_runtime::Handle, mode: u8, batch_rows: u64 = 0) -> i32 {
-    let guarded = gs_engine_connection::check_access(); if guarded != 0 { return guarded; }
-    let i = context_index(handle,true); if i < 0 { return gs_memory::MISUSE; }
+fn advance_checked(handle: gs_runtime::Handle, mode: u8, batch_rows: u64 = 0) -> i32 {
+    let i = context_index_checked(handle,true); if i < 0 { return gs_memory::MISUSE; }
     let s .= gs_engine_runtime::statements.contexts[i]; let c .= gs_engine_runtime::connections.contexts[s.connection.index];
     if mode == 1 && s.iteration == 1 && s.state == gs_statement_pool::ROW &&
        s.buffered_row > 0 && s.buffered_row < s.buffered_count &&
@@ -406,7 +430,15 @@ fn advance(handle: gs_runtime::Handle, mode: u8, batch_rows: u64 = 0) -> i32 {
     let remembered = gs_runtime::remember(gs_engine_runtime::runtime,handle,gs_runtime::STATEMENT,info);
     return if remembered != 0 { remembered } else { traced_step(i,info.status) };
 }
+fn advance(handle: gs_runtime::Handle, mode: u8, batch_rows: u64 = 0) -> i32 {
+    let guarded = gs_engine_connection::check_access(); if guarded != 0 { return guarded; }
+    return advance_checked(handle,mode,batch_rows);
+}
 fn step(handle: gs_runtime::Handle) -> i32 { return advance(handle,1); }
+fn step_guarded(handle: gs_runtime::Handle) -> i32 {
+    let guarded = gs_engine_connection::check_access_guarded(); if guarded != 0 { return guarded; }
+    return advance_checked(handle,1);
+}
 fn step_for_batch(handle: gs_runtime::Handle, demand: u64) -> i32 { return advance(handle,2,demand); }
 
 fn diagnostic_status(handle: gs_runtime::Handle, status: i32, phase: u32, cleanup: i32 = 0) -> i32 {
@@ -431,7 +463,7 @@ fn capture_cleanup(index: i64, snapshot: CleanupSnapshot&) {
 }
 fn reset(handle: gs_runtime::Handle) -> i32 {
     let accessed = gs_engine_connection::check_access(); if accessed != 0 { return accessed; }
-    let i = context_index(handle,true); if i < 0 { return gs_memory::MISUSE; }
+    let i = context_index_checked(handle,true); if i < 0 { return gs_memory::MISUSE; }
     let before = gs_engine_observation::trace(pool_handle(i),gs_c_trace::BEFORE_RESET,0);
     if before != 0 { return diagnostic_status(handle,before,gs_error::CLEANUP); }
     var snapshot = CleanupSnapshot {}; var info = reset_resources(handle,snapshot);
@@ -444,7 +476,7 @@ fn reset(handle: gs_runtime::Handle) -> i32 {
 fn finalize(handle: gs_runtime::Handle&) -> Result {
     let accessed = gs_engine_connection::check_access(); if accessed != 0 { return Result { status: accessed, handle: handle }; }
     let ti = gs_runtime::statement_index(gs_engine_runtime::runtime,handle); if ti < 0 { return Result { status: gs_memory::MISUSE, handle: handle }; }
-    let original = handle; let i = context_index(handle,true); var snapshot = CleanupSnapshot {};
+    let original = handle; let i = context_index_checked(handle,true); var snapshot = CleanupSnapshot {};
     let before = if i >= 0 { gs_engine_observation::trace(pool_handle(i),gs_c_trace::BEFORE_FINALIZE,0) }
         else { gs_c_trace::emit(handle,gs_runtime::STATEMENT,gs_c_trace::BEFORE_FINALIZE,0,snapshot.metrics) };
     if before != 0 { return Result { status: diagnostic_status(handle,before,gs_error::CLEANUP), handle: handle }; }

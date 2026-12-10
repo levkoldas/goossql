@@ -272,7 +272,8 @@ fn sort3<C,Poll>(rows: Row[:], a: i64, b: i64, c: i64, types: const gs_value::Ty
     }
     return 0;
 }
-fn compare_fast_inline(a: const Row&, b: const Row&, k0: Key, k1: Key, k2: Key, nkeys: i64, dir: gs_value::RowDirectory) -> i32 {
+fn compare_fast_inline(a: const Row&, b: const Row&, k0: Key, k1: Key, k2: Key, nkeys: i64, dir: gs_value::RowDirectory,
+    flat_buf: const u8[:] = "", flat_stride: i64 = 0, flat_cols: i64 = 0) -> i32 {
     if a.fast_state != b.fast_state {
         return if a.fast_state == 1 { if k0.nulls_first { -1 } else { 1 } }
             else { if k0.nulls_first { 1 } else { -1 } };
@@ -292,28 +293,48 @@ fn compare_fast_inline(a: const Row&, b: const Row&, k0: Key, k1: Key, k2: Key, 
         }
         if nkeys == 3 {
             let col = k2.column;
-            let an = a.bytes[dir.bitmap + col / 8] & (1 as u8 << (col % 8)) != 0;
-            let bn = b.bytes[dir.bitmap + col / 8] & (1 as u8 << (col % 8)) != 0;
-            if an != bn {
-                return if an { if k2.nulls_first { -1 } else { 1 } } else { if k2.nulls_first { 1 } else { -1 } };
-            }
-            if !an {
-                let av = gs_page::read_u64(a.bytes,dir.values + gs_page::read_u32(a.bytes,8 + col * 4)) as! i64;
-                let bv = gs_page::read_u64(b.bytes,dir.values + gs_page::read_u32(b.bytes,8 + col * 4)) as! i64;
-                if av != bv {
-                    let raw: i32 = if av < bv { -1 } else { 1 };
-                    return if k2.descending { -raw } else { raw };
+            if flat_stride > 0 {
+                let abase = (a.sequence as i64) * flat_stride;
+                let bbase = (b.sequence as i64) * flat_stride;
+                let bit = 1 as u64 << col;
+                let an = (gs_page::read_u64(flat_buf,abase + flat_cols * 8) & bit) == 0;
+                let bn = (gs_page::read_u64(flat_buf,bbase + flat_cols * 8) & bit) == 0;
+                if an != bn {
+                    return if an { if k2.nulls_first { -1 } else { 1 } } else { if k2.nulls_first { 1 } else { -1 } };
+                }
+                if !an {
+                    let av = gs_page::read_u64(flat_buf,abase + col * 8) as! i64;
+                    let bv = gs_page::read_u64(flat_buf,bbase + col * 8) as! i64;
+                    if av != bv {
+                        let raw: i32 = if av < bv { -1 } else { 1 };
+                        return if k2.descending { -raw } else { raw };
+                    }
+                }
+            } else {
+                let an = a.bytes[dir.bitmap + col / 8] & (1 as u8 << (col % 8)) != 0;
+                let bn = b.bytes[dir.bitmap + col / 8] & (1 as u8 << (col % 8)) != 0;
+                if an != bn {
+                    return if an { if k2.nulls_first { -1 } else { 1 } } else { if k2.nulls_first { 1 } else { -1 } };
+                }
+                if !an {
+                    let av = gs_page::read_u64(a.bytes,dir.values + gs_page::read_u32(a.bytes,8 + col * 4)) as! i64;
+                    let bv = gs_page::read_u64(b.bytes,dir.values + gs_page::read_u32(b.bytes,8 + col * 4)) as! i64;
+                    if av != bv {
+                        let raw: i32 = if av < bv { -1 } else { 1 };
+                        return if k2.descending { -raw } else { raw };
+                    }
                 }
             }
         }
     }
     return if a.sequence < b.sequence { -1 } else if a.sequence > b.sequence { 1 } else { 0 };
 }
-fn sort3_fast(rows: Row[:], a: i64, b: i64, c: i64, k0: Key, k1: Key, k2: Key, nkeys: i64, dir: gs_value::RowDirectory) {
-    if compare_fast_inline(rows[a],rows[b],k0,k1,k2,nkeys,dir) > 0 { let t = rows[a]; rows[a] = rows[b]; rows[b] = t; }
-    if compare_fast_inline(rows[b],rows[c],k0,k1,k2,nkeys,dir) > 0 {
+fn sort3_fast(rows: Row[:], a: i64, b: i64, c: i64, k0: Key, k1: Key, k2: Key, nkeys: i64, dir: gs_value::RowDirectory,
+    flat_buf: const u8[:] = "", flat_stride: i64 = 0, flat_cols: i64 = 0) {
+    if compare_fast_inline(rows[a],rows[b],k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) > 0 { let t = rows[a]; rows[a] = rows[b]; rows[b] = t; }
+    if compare_fast_inline(rows[b],rows[c],k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) > 0 {
         let t = rows[b]; rows[b] = rows[c]; rows[c] = t;
-        if compare_fast_inline(rows[a],rows[b],k0,k1,k2,nkeys,dir) > 0 { let t2 = rows[a]; rows[a] = rows[b]; rows[b] = t2; }
+        if compare_fast_inline(rows[a],rows[b],k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) > 0 { let t2 = rows[a]; rows[a] = rows[b]; rows[b] = t2; }
     }
 }
 fn spend_many<C,Poll>(meter: gs_work::Meter&, context: C&, total: u64) -> bool {
@@ -326,7 +347,8 @@ fn spend_many<C,Poll>(meter: gs_work::Meter&, context: C&, total: u64) -> bool {
     return true;
 }
 fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, dir: gs_value::RowDirectory,
-    all_nonnull: bool, meter: gs_work::Meter&, context: C&) -> i32 {
+    all_nonnull: bool, meter: gs_work::Meter&, context: C&,
+    flat_buf: const u8[:] = "", flat_stride: i64 = 0, flat_cols: i64 = 0) -> i32 {
     let asc_fast = all_nonnull && !k0.descending && (nkeys < 2 || !k1.descending);
     var sorted = true;
     var cmps: u64 = 0;
@@ -359,7 +381,7 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
                 if !gs_work::spend(meter,context,1024,Poll) { gs_work::count(meter.physical.key_comparisons,cmps); return meter.status; }
                 pending_work = 0;
             }
-            if compare_fast_inline(rows[i - 1],rows[i],k0,k1,k2,nkeys,dir) > 0 { sorted = false; break; }
+            if compare_fast_inline(rows[i - 1],rows[i],k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) > 0 { sorted = false; break; }
         }
     }
     gs_work::count(meter.physical.key_comparisons,cmps);
@@ -406,7 +428,7 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
                         ic += 1;
                         let pk0 = rows[j - 1].fast_key;
                         if pk0 < ik0 || (pk0 == ik0 && (rows[j - 1].fast_key2 < ik1 ||
-                           (rows[j - 1].fast_key2 == ik1 && compare_fast_inline(rows[j - 1],item,k0,k1,k2,3,dir) <= 0))) { break; }
+                           (rows[j - 1].fast_key2 == ik1 && compare_fast_inline(rows[j - 1],item,k0,k1,k2,3,dir,flat_buf,flat_stride,flat_cols) <= 0))) { break; }
                         rows[j] = rows[j - 1]; j -= 1;
                     }
                     rows[j] = item;
@@ -416,7 +438,7 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
                     let item = rows[i]; var j = i;
                     while j > lo {
                         ic += 1;
-                        if compare_fast_inline(rows[j - 1],item,k0,k1,k2,nkeys,dir) <= 0 { break; }
+                        if compare_fast_inline(rows[j - 1],item,k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) <= 0 { break; }
                         rows[j] = rows[j - 1]; j -= 1;
                     }
                     rows[j] = item;
@@ -435,10 +457,10 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
                     var ch = par * 2 + 1;
                     if ch + 1 < len {
                         hc += 1;
-                        if compare_fast_inline(rows[lo + ch],rows[lo + ch + 1],k0,k1,k2,nkeys,dir) < 0 { ch += 1; }
+                        if compare_fast_inline(rows[lo + ch],rows[lo + ch + 1],k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) < 0 { ch += 1; }
                     }
                     hc += 1;
-                    if compare_fast_inline(rows[lo + par],rows[lo + ch],k0,k1,k2,nkeys,dir) >= 0 { break; }
+                    if compare_fast_inline(rows[lo + par],rows[lo + ch],k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) >= 0 { break; }
                     let sv = rows[lo + par]; rows[lo + par] = rows[lo + ch]; rows[lo + ch] = sv;
                     par = ch;
                 }
@@ -452,10 +474,10 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
                     var ch = par * 2 + 1;
                     if ch + 1 < end {
                         hc += 1;
-                        if compare_fast_inline(rows[lo + ch],rows[lo + ch + 1],k0,k1,k2,nkeys,dir) < 0 { ch += 1; }
+                        if compare_fast_inline(rows[lo + ch],rows[lo + ch + 1],k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) < 0 { ch += 1; }
                     }
                     hc += 1;
-                    if compare_fast_inline(rows[lo + par],rows[lo + ch],k0,k1,k2,nkeys,dir) >= 0 { break; }
+                    if compare_fast_inline(rows[lo + par],rows[lo + ch],k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) >= 0 { break; }
                     let sv2 = rows[lo + par]; rows[lo + par] = rows[lo + ch]; rows[lo + ch] = sv2;
                     par = ch;
                 }
@@ -466,12 +488,12 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
         }
         let mid = lo + len / 2; let last = hi - 1;
         if len >= 128 {
-            sort3_fast(rows,lo,lo + 1,lo + 2,k0,k1,k2,nkeys,dir);
-            sort3_fast(rows,mid - 1,mid,mid + 1,k0,k1,k2,nkeys,dir);
-            sort3_fast(rows,last - 2,last - 1,last,k0,k1,k2,nkeys,dir);
-            sort3_fast(rows,lo + 1,mid,last - 1,k0,k1,k2,nkeys,dir);
+            sort3_fast(rows,lo,lo + 1,lo + 2,k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols);
+            sort3_fast(rows,mid - 1,mid,mid + 1,k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols);
+            sort3_fast(rows,last - 2,last - 1,last,k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols);
+            sort3_fast(rows,lo + 1,mid,last - 1,k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols);
         } else {
-            sort3_fast(rows,lo,mid,last,k0,k1,k2,nkeys,dir);
+            sort3_fast(rows,lo,mid,last,k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols);
         }
         let pivot = rows[mid];
         var i = lo; var j = last; var pc: u64 = 0; var pw: u64 = 0;
@@ -513,10 +535,10 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
             let pk0 = pivot.fast_key; let pk1 = pivot.fast_key2;
             while i <= j {
                 while rows[i].fast_key < pk0 || (rows[i].fast_key == pk0 && (rows[i].fast_key2 < pk1 ||
-                      (rows[i].fast_key2 == pk1 && compare_fast_inline(rows[i],pivot,k0,k1,k2,3,dir) < 0))) { i += 1; pc += 1; pw += 1; }
+                      (rows[i].fast_key2 == pk1 && compare_fast_inline(rows[i],pivot,k0,k1,k2,3,dir,flat_buf,flat_stride,flat_cols) < 0))) { i += 1; pc += 1; pw += 1; }
                 pc += 1; pw += 1;
                 while rows[j].fast_key > pk0 || (rows[j].fast_key == pk0 && (rows[j].fast_key2 > pk1 ||
-                      (rows[j].fast_key2 == pk1 && compare_fast_inline(rows[j],pivot,k0,k1,k2,3,dir) > 0))) { j -= 1; pc += 1; pw += 1; }
+                      (rows[j].fast_key2 == pk1 && compare_fast_inline(rows[j],pivot,k0,k1,k2,3,dir,flat_buf,flat_stride,flat_cols) > 0))) { j -= 1; pc += 1; pw += 1; }
                 pc += 1; pw += 1;
                 if pw >= 1024 {
                     if !spend_many(meter,context,pw,Poll) { gs_work::count(meter.physical.key_comparisons,pc); return meter.status; }
@@ -529,9 +551,9 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
             }
         } else {
             while i <= j {
-                while compare_fast_inline(rows[i],pivot,k0,k1,k2,nkeys,dir) < 0 { i += 1; pc += 1; pw += 1; }
+                while compare_fast_inline(rows[i],pivot,k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) < 0 { i += 1; pc += 1; pw += 1; }
                 pc += 1; pw += 1;
-                while compare_fast_inline(rows[j],pivot,k0,k1,k2,nkeys,dir) > 0 { j -= 1; pc += 1; pw += 1; }
+                while compare_fast_inline(rows[j],pivot,k0,k1,k2,nkeys,dir,flat_buf,flat_stride,flat_cols) > 0 { j -= 1; pc += 1; pw += 1; }
                 pc += 1; pw += 1;
                 if pw >= 1024 {
                     if !spend_many(meter,context,pw,Poll) { gs_work::count(meter.physical.key_comparisons,pc); return meter.status; }
@@ -556,10 +578,11 @@ fn sort_fast_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, d
     }
     return 0;
 }
-fn sort_flat_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, nkeys: i64, all_nonnull: bool,
+fn sort_flat_rows<C,Poll>(rows: Row[:], k0: Key, k1: Key, k2: Key, nkeys: i64, all_nonnull: bool,
+    flat_buf: const u8[:], flat_stride: i64, flat_cols: i64,
     meter: gs_work::Meter&, context: C&) -> i32 {
     if rows.len <= 1 { return 0; }
-    return sort_fast_rows(rows,k0,k1,Key {},nkeys,gs_value::RowDirectory {},all_nonnull,meter,context,Poll);
+    return sort_fast_rows(rows,k0,k1,k2,nkeys,gs_value::RowDirectory {},all_nonnull,meter,context,flat_buf,flat_stride,flat_cols,Poll);
 }
 // Sort admitted row views in place. Payloads never move or copy. On nonzero
 // status metadata may be partially permuted and must not be emitted as sorted.

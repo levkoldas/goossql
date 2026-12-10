@@ -1081,11 +1081,35 @@ fn execute_with_options(h: gs_statement_pool::Handle, options: Options) -> Resul
     var has_statistics = false;
     var has_triggers = false;
     for entry in original.entries { if entry.kind == gs_catalog::TRIGGER { has_triggers = true; break; } }
-    // Plain INSERT VALUES without triggers or subqueries never visits another
-    // table's TableSchema/Prepared entry; FK checks read final_schema directly.
-    let single_target = !has_triggers && top_compiled.kind == gs_mutation_compile::INSERT &&
-        top_compiled.source_query < 0 && !has_non_column_operand(gs_engine_runtime::current_plan,top_compiled);
+    // Plain INSERT VALUES, or single-table UPDATE/DELETE without triggers,
+    // subqueries, foreign-key child references, or other scanned tables, never
+    // visits another table's TableSchema/Prepared entry; FK checks read final_schema.
     let target_table = top_compiled.table;
+    var single_target = !has_triggers && !has_non_column_operand(gs_engine_runtime::current_plan,top_compiled);
+    if single_target {
+        if top_compiled.kind == gs_mutation_compile::INSERT {
+            single_target = top_compiled.source_query < 0;
+        } else if top_compiled.kind == gs_mutation_compile::UPDATE || top_compiled.kind == gs_mutation_compile::DELETE {
+            for node in gs_engine_runtime::current_plan.nodes {
+                if node.kind == gs_relational::PROVIDER { single_target = false; break; }
+                if node.kind == gs_relational::SCAN && gs_engine_runtime::current_plan.sources[node.spec].object_id != target_table {
+                    single_target = false; break;
+                }
+            }
+            if single_target {
+                for entry in original.entries {
+                    if entry.kind != gs_catalog::CONSTRAINT_OBJECT { continue; }
+                    let bytes = original.bytes[entry.offset..entry.offset + entry.length];
+                    let record = gs_query_catalog::record_view(bytes,s.work,s.polling,gs_polling::poll);
+                    if record.status != 0 { single_target = false; break; }
+                    if gs_page::read_u16(gs_catalog::data(bytes,record,120),0) == gs_mutation_schema::FOREIGN_KEY {
+                        let definition = gs_catalog::data(bytes,record,123);
+                        if gs_page::read_u64(definition,0) == target_table { single_target = false; break; }
+                    }
+                }
+            }
+        } else { single_target = false; }
+    }
     for entry in original.entries {
         if !gs_work::spend(s.work,s.polling,1,gs_polling::poll) { status = s.work.status; break; }
         if entry.kind == gs_catalog::TABLE {

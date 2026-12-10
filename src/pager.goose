@@ -112,10 +112,12 @@ fn directory_category(s: Store&, db: i64) -> i32 {
     return if s.databases[db].native { gs_memory::DIRTY } else { gs_memory::PRIVATE_DB };
 }
 fn hash(s: Store&, db: i64, id: u64) -> i64 {
-    var state = gs_siphash::create(s.databases[db].key0,s.databases[db].key1);
-    gs_siphash::compress(state,id); state.length = 8;
-    return s.databases[db].bucket_base +
-        (gs_siphash::finish(state).value & (s.databases[db].bucket_count - 1) as u64) as i64;
+    let d .= s.databases[db];
+    var h = (id ^ d.key0) * 0x9e3779b97f4a7c15;
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9;
+    h = (h ^ (h >> 27) ^ d.key1) * 0x94d049bb133111eb;
+    h = h ^ (h >> 31);
+    return d.bucket_base + (h & (d.bucket_count - 1) as u64) as i64;
 }
 fn lookup(s: Store&, db: i64, id: u64) -> i64 {
     if !spend(s,db,1) { return -1; }
@@ -448,9 +450,9 @@ fn with_tree_page_view<C,Visit>(s: Store&, b: gs_memory::Broker&, db: i64, id: u
     tree_kind: u32, tree_owner: u64, leaf: LeafView&) -> i32 {
     if !valid(s,db) { return MISUSE; }
     let d .= s.databases[db];
-    let reuse = leaf.enabled && tree_kind == gs_page::TREE_TABLE && !d.native && !d.frozen && d.view_generation != MAX_U64;
+    let reuse = leaf.enabled && (tree_kind == gs_page::TREE_TABLE || tree_kind == gs_page::TREE_INDEX) && !d.native && !d.frozen && d.view_generation != MAX_U64;
     if reuse && leaf.frame >= 0 && leaf.db == db && leaf.epoch == d.view_generation &&
-       leaf.header.page_id == id && leaf.header.owner_id == tree_owner {
+       leaf.header.page_id == id && leaf.header.owner_id == tree_owner && leaf.header.flags == tree_kind {
         if gs_memory::connection_index(b,d.owner) < 0 { return MISUSE; }
         if !spend(s,db,1) { return d.work.status; }
         return Visit(context,s.frames[leaf.frame].bytes[..],leaf.header);

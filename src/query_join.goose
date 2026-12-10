@@ -275,6 +275,15 @@ fn find_int2<C,Poll>(p: const HashIndex&, h: Handle, k1: i64, n1: bool, k2: i64,
 // reuse the cached hashes, as in DuckDB's two-part hash table:
 // https://duckdb.org/2022/03/07/aggregate-hashtable
 // The caller owns both generations until copying and old-index close succeed.
+fn entry_count(p: const HashIndex&, h: Handle) -> i64 {
+    let i = index(p,h);
+    return if i < 0 { -1 } else { p.indexes[i].used };
+}
+fn entry_at(p: const HashIndex&, h: Handle, position: i64) -> Entry {
+    let i = index(p,h);
+    if i < 0 || position < 0 || position >= p.indexes[i].used { return Entry {}; }
+    return p.entries[p.indexes[i].entries + position];
+}
 fn rehash<C,Poll>(p: HashIndex&, previous: Handle, replacement: Handle, meter: gs_work::Meter&, context: C&) -> i32 {
     let source = index(p,previous); let destination = index(p,replacement);
     if source < 0 || destination < 0 || source == destination || previous.invocation != replacement.invocation { return MISUSE; }

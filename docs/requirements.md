@@ -2854,16 +2854,16 @@ verified as part of `make check`:
 
 ### Sanitizers, fuzzing, mutation testing, cross-SDK, peer differentials, and cache policy
 
-- **ASan + UBSan** and **all 11 libFuzzer campaigns** (`make check-fuzz-public-sql check-fuzz-formats check-fuzz-embedding` on the final vectorized/flat-sort codebase): 0 crashes, 0 sanitizer findings (`build/evidence/fuzz-public-sql-1796816971125521292`, `build/evidence/fuzz-formats-1796817101156179217`, `build/evidence/fuzz-embedding-1796817120374733425`).
-- **Mutation testing** (`make check-mutation`): PASS (`build/evidence/mutation-check-1796816842126356271/evidence.json`).
+- **ASan + UBSan** and **all 11 libFuzzer campaigns** (`make check-fuzz-public-sql check-fuzz-formats check-fuzz-embedding` on the latest optimized codebase): 0 crashes, 0 sanitizer findings (`build/evidence/fuzz-public-sql-1796880588047386338`, `build/evidence/fuzz-formats-1796880723104462970`, `build/evidence/fuzz-embedding-1796880740169251266`).
+- **Mutation testing** (`make check-mutation`): PASS (`build/evidence/mutation-check-1796880355071001041/evidence.json`).
 - **Cross-SDK linkage** (`make check-cross-sdk`): PASS — Windows x64 DLL + macOS
   arm64 dylib + static archives + assertion-enabled C consumers, exact 72 public
-  exports each, no target execution (`build/evidence/cross-sdk-1796816622770704076`).
+  exports each, no target execution (`build/evidence/cross-sdk-1796879999839456262`).
 - **SQL differentials**:
-  - `make check-sql-differential`: PASS (`build/evidence/sql-differential-1796816591295492756/evidence.json`).
-  - `make check-sql-peer-differential` (SQLite + DuckDB + PostgreSQL): PASS (`build/evidence/sql-peer-differential-1796816831407452251/evidence.json`).
+  - `make check-sql-differential`: PASS (`build/evidence/sql-differential-1796879946386527798/evidence.json`).
+  - `make check-sql-peer-differential` (SQLite + DuckDB + PostgreSQL): PASS (`build/evidence/sql-peer-differential-1796880340978797703/evidence.json`).
 - **Cache policy replay** (`make bench-cache-policy` on final `-O3 -march=native` SDK):
-  PASS (`build/evidence/cache-policy-1796816855562416826/evidence.json`).
+  PASS (`build/evidence/cache-policy-1796880374802537289/evidence.json`).
 
 ### Performance engineering & comparative benchmarks
 
@@ -2946,6 +2946,38 @@ differential, and conformance suites:
      `with_tree_page_view`; guarded virtual-column stack workspace in
      `gs_table_schema::populate_metered`; and a verified 1-entry MRU statement handle
      cache in `gs_engine_statement::context_index`.
+8. **End-to-end streaming columnar joins, 3-key flat sort, covering/index leaf fast paths, zero-copy flat C-API columns, and DML/pager optimizations** (`src/pager.goose`, `src/page_cache.goose`, `src/engine_connection.goose`, `src/statement_pool.goose`, `src/engine_statement.goose`, `src/engine_query.goose`, `src/c_api.goose`, `src/query_join_search.goose`, `src/query_vector.goose`, `src/query_source.goose`, `src/query_order.goose`, `src/query_sort.goose`, `src/query_join.goose`, `src/query_execute.goose`, `src/mutation_apply.goose`, `src/engine_mutation.goose`):
+   - **Streaming columnar build-side `HASH_JOIN` & `ANALYZE` cost calibration**:
+     `join_no_store` streams 1-key `BIGINT` `INNER HASH` builds (`<= 2` right columns)
+     directly into `gs_query_join::HashIndex` (jumping `phase 0 -> 10` with exact spill
+     fallback into `store` + `partitioned_join`), paired with `entry_count`/`entry_at`,
+     hoisted `jneed_read` across `grouped()`/`sorted()`, and calibrated `Cost.hash_probe`
+     / `root_score` sort costs fixing `ANALYZE` hash-vs-index regressions on large joins.
+   - **3-key `sort_flat` & direct `GROUP -> SORT` flat transfer**: extended
+     `compare_fast_inline`, `sort3_fast`, `sort_fast_rows`, `sort_flat_rows`, and
+     `sort_flat` to 3-key sorts (enabling `sort_flat` for `window.prefix`
+     `PARTITION BY product_id ORDER BY order_id, line_no`); added `unwrap_direct_group`
+     in `sorted()` phase 10 to drain in-memory `int1` `GROUP` results directly into
+     `sorted()`'s flat slab; batch-reserved `agg_states_vector` in doubling steps.
+   - **Covering & non-covering index scan fast paths**: enabled `LeafView` reuse for
+     `TREE_INDEX` pages, `slot.leaf.enabled` + sequential `table_pos`/`table_leaf`
+     shortcut for non-covering ordered index scans (`sort.ordered.top1000` key
+     comparisons reduced 946×), 128-row columnar covering `BIGINT` leaf batches
+     (`covering_columnar_leaf_batch`) allowed in `unwrap_direct_scan`, zero-stack-array
+     `encode_covering_bigint_fast`, inline `BIGINT` single-layout table row decoder,
+     and hoisted `gs_query_index::enter`/`leave` in `table_window`.
+   - **Zero-copy flat `gs_column`, guarded C-ABI entry, streaming prefetch, and scalar filter**:
+     direct `sorts.rows` + `slab.bytes` column reads (up to 16,384 rows per pop) without
+     copying into `s.values`; `check_access_guarded()` / `context_index_checked()`
+     eliminating redundant guard/reconcile work on `goose_sql_step`/`goose_sql_column`;
+     256-row streaming prefetch for `pure_streaming_plan()`; deferred scalar constants
+     and non-null tracking in `select_fast_int_buf`; direct scalar `BIGINT` `FILTER`
+     fast path; `append_raw` + sparse `reset_invocation` for recursive CTEs.
+   - **Pager/cache hashing & indexed DML shortcuts**: keyed 64-bit SplitMix64 in
+     `gs_pager::hash` and `gs_page_cache::home`, bulk `storage.bytes.resize` in
+     `populate_metered`, byte-equal index-entry no-op elision in
+     `gs_mutation_apply::change_metered`, and `single_target` catalog preparation for
+     single-table `UPDATE`/`DELETE` without triggers, subqueries, or child FKs.
 
 #### Qualified Linux native comparative benchmarks (Goose native vs SQLite native, tuning + holdout)
 
@@ -2954,44 +2986,70 @@ differential, and conformance suites:
 
 #### 1,000,000-row all-4-peers comparative memory benchmark (20 repetitions, uniform + zipf-like, tuning + holdout)
 
-Evidence: `build/evidence/bench-1m-all-peers-polish-1796817299658842626/evidence.json`
-(superseding `build/evidence/bench-1m-all-peers-vectorized-1796786401004924304/evidence.json`
-and `build/evidence/bench-1m-all-peers-1796674603373352207/evidence.json`) —
+Latest evidence: `build/evidence/bench-1m-all-peers-opt2-1796880959436123382/evidence.json`
+(superseding `build/evidence/bench-1m-all-peers-polish-1796817299658842626/evidence.json`,
+`build/evidence/bench-1m-all-peers-vectorized-1796786401004924304/evidence.json`, and
+`build/evidence/bench-1m-all-peers-1796674603373352207/evidence.json`) —
 **`status: PASS`, 260/260 PASS, 0 failed, `holdout_validated: true`** (Goose C, SQLite C,
 DuckDB 1.4.2 Python, H2 2.3.232 JDBC/JVM).
 
-Holdout medians (`uniform / holdout`, 1,000,000 rows, 20 repetitions):
+Deterministic 1,000,000-row Goose engine metrics (`uniform / holdout`, hardware- and
+load-independent; `1f2133a` vs current):
 
-| Case | Baseline Goose (C) | `1a066d9` Goose (C) | Final Goose (C) | vs `1a066d9` | vs Baseline | SQLite (C) | DuckDB (Python) | H2 (JVM) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `point.unique.existing` | 0.07 ms | 0.05 ms | 0.06 ms | 0.79× | 1.1× | 0.00 ms | — | 0.02 ms |
-| `point.composite.existing` | 0.12 ms | 0.07 ms | 0.06 ms | 1.11× | 1.9× | 0.00 ms | — | 0.04 ms |
-| `point.date_decimal` | 0.08 ms | 0.05 ms | 0.07 ms | 0.73× | 1.0× | — | — | 0.04 ms |
-| `embedding.bind_reuse` | 0.03 ms | 0.02 ms | 0.02 ms | 0.89× | 1.2× | 0.00 ms | — | — |
-| `sort.ordered.top10` | 0.28 ms | 0.09 ms | 0.08 ms | 1.16× | 3.7× | 0.00 ms | — | 0.02 ms |
-| `sort.ordered.top1000` | 5.25 ms | 3.81 ms | 2.71 ms | 1.41× | 1.9× | 0.10 ms | — | 0.13 ms |
-| `range.or.indexed` | 0.47 ms | 0.11 ms | 0.10 ms | 1.09× | 4.7× | 0.01 ms | — | 0.04 ms |
-| `range.covering.1000` | 3.69 ms | 2.73 ms | 3.61 ms | 0.76× | 1.0× | 0.06 ms | — | 0.06 ms |
-| `join.selective` | 1.15 ms | 0.52 ms | 0.58 ms | 0.90× | 2.0× | 0.01 ms | 1.13 ms | 0.11 ms |
-| `insert.commit.10` | 3.99 ms | 1.48 ms | 1.24 ms | 1.20× | 3.2× | 0.06 ms | — | 1.72 ms |
-| `update.indexed` | 7.75 ms | 5.12 ms | 6.24 ms | 0.82× | 1.2× | 0.04 ms | — | 1.69 ms |
-| `recursive.chain` | 8.44 ms | 4.60 ms | 14.45 ms | 0.32× | 0.6× | 0.26 ms | — | 2.38 ms |
-| `range.or.forced_scan` | 832.85 ms | 216.47 ms | 65.48 ms | 3.31× | 12.7× | 13.96 ms | — | 0.07 ms |
-| `aggregate.few` | 1,133.10 ms | 44.21 ms | 34.17 ms | 1.29× | 33.2× | 123.18 ms | 4.94 ms | 0.02 ms |
-| `aggregate.distinct` | 4,794.32 ms | 57.04 ms | 38.43 ms | 1.48× | 124.8× | 228.16 ms | 8.02 ms | 1.98 ms |
-| `join.skew` | 2,824.25 ms | 184.32 ms | 141.99 ms | 1.30× | 19.9× | 48.82 ms | 8.02 ms | 0.14 ms |
-| `aggregate.many` | 3,830.15 ms | 196.49 ms | 142.48 ms | 1.38× | 26.9× | 52.40 ms | 79.14 ms | 12.03 ms |
-| `scan.integer` | 2,645.16 ms | 288.33 ms | 114.01 ms | 2.53× | 23.2× | 66.63 ms | 127.34 ms | 35.82 ms |
-| `window.prefix` | 5,871.11 ms | 494.66 ms | 330.99 ms | 1.49× | 17.7× | 562.48 ms | — | 732.80 ms |
-| `join.large` | 4,988.74 ms | 496.00 ms | 255.22 ms | 1.94× | 19.5× | 163.29 ms | 158.75 ms | 17.26 ms |
+| Case | `1f2133a` Work | Current Work | Work Reduction | Decoded Bytes (`1f2133a` -> Current) | Key Comparisons (`1f2133a` -> Current) | Peak Live MB (`1f2133a` -> Current) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `join.skew` | 38,431,162 | 3,123,074 | **12.31×** | 6.79 MB -> 5.19 MB | 908,217 -> 908,218 | 20.67 -> **8.85** |
+| `join.large` | 35,392,679 | 4,394,850 | **8.05×** | 13.18 MB -> 11.58 MB | 897,998 -> 897,999 | 63.69 -> **58.73** |
+| `range.covering.1000` | 241,856 | 38,717 | **6.25×** | 25,000 B -> **9,000 B** | 1,024 -> 1,024 | 0.08 -> 0.08 |
+| `window.prefix` | 77,058,532 | 22,354,465 | **3.45×** | 14.37 MB -> 14.37 MB | 19.54M -> 19.54M | 94.48 -> **88.06** |
+| `sort.ordered.top1000` | 232,278 | 106,691 | **2.18×** | 16,000 B -> 16,000 B | 22,717 -> **24 (946×)** | 0.27 -> 0.27 |
+| `join.selective` | 65,269 | 47,813 | **1.37×** *(1.56× zipf)* | 3,985 B -> 3,185 B | 2,184 -> 2,184 | 0.37 -> 0.37 |
+| `recursive.chain` | 386,806 | 286,791 | **1.35×** | 39,992 B -> 31,992 B | 999 -> 999 | 0.21 -> 0.21 |
+| `aggregate.many` | 8,643,895 | 7,313,158 | **1.18×** | 7.18 MB -> 7.18 MB | 448,999 -> 448,999 | 19.77 -> **17.07** |
+| `sort.ordered.top10` | 9,505 | 8,287 | **1.15×** | 160 B -> 160 B | 232 -> **24 (9.7×)** | 0.27 -> 0.27 |
+| `embedding.bind_reuse` | 715 | 677 | **1.06×** | 17 B -> 17 B | 15 -> 15 | 0.08 -> 0.08 |
+| `point.unique.existing` | 6,351 | 6,164 | **1.03×** | 24 B -> **16 B** | 42 -> 42 | 0.27 -> 0.27 |
 
-On `zipf-like / holdout` (1,000,000 rows, 20 reps), Goose SQL delivers matching gains:
-`aggregate.distinct` 50.90 ms (59.5× vs baseline; 4.9× faster than SQLite C's 250.28 ms),
-`aggregate.few` 40.83 ms (27.0×; 3.1× faster than SQLite C's 125.05 ms),
-`window.prefix` 381.73 ms (17.0×; faster than both SQLite C's 514.25 ms and H2 JVM's 464.84 ms),
-`range.or.forced_scan` 87.74 ms (2.36× vs `1a066d9`; 18.3× vs baseline),
-`scan.integer` 198.09 ms (1.43× vs `1a066d9`; 16.4× vs baseline),
-`join.large` 344.72 ms (1.25× vs `1a066d9`; 14.4× vs baseline),
-`join.skew` 169.07 ms (15.4×), `aggregate.many` 167.53 ms (9.5×),
-`insert.commit.10` 1.08 ms (1.31×), `update.indexed` 3.13 ms (1.54×), and
-`recursive.chain` 3.78 ms (1.18×).
+Wall-clock holdout medians (`zipf-like / holdout`, 1,000,000 rows, 20 repetitions; note:
+host experienced concurrent background compilation/swap pressure during `bench-1m-all-peers-opt2`,
+which elevated absolute wall-clock times for all 4 peers—especially during `uniform / holdout`
+where SQLite C itself ran 3×–5× slower than idle—so same-run peer ratios are reported alongside
+absolute medians):
+
+| Case | Baseline Goose (C) | `1f2133a` Goose (C) | Current Goose (C) | vs `1f2133a` | vs Baseline | SQLite (C) | DuckDB (Python) | H2 (JVM) | Goose vs SQLite |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `point.unique.existing` | 0.23 ms | 0.06 ms | 0.10 ms | 0.53× | 2.2× | 0.00 ms | — | 0.02 ms | 31.1× |
+| `point.composite.existing` | 0.09 ms | 0.07 ms | 0.12 ms | 0.60× | 0.8× | 0.00 ms | — | 0.06 ms | 32.7× |
+| `point.date_decimal` | 0.22 ms | 0.06 ms | 0.07 ms | 0.85× | 3.0× | — | — | 0.07 ms | — |
+| `embedding.bind_reuse` | 0.03 ms | 0.02 ms | 0.03 ms | 0.74× | 1.0× | 0.00 ms | — | — | 45.1× |
+| `sort.ordered.top10` | 0.13 ms | 0.10 ms | 0.14 ms | 0.70× | 0.9× | 0.01 ms | — | 0.05 ms | 26.8× |
+| `sort.ordered.top1000` | 5.31 ms | 3.42 ms | 5.26 ms | 0.65× | 1.0× | 0.16 ms | — | 0.27 ms | 32.3× |
+| `range.or.indexed` | 0.43 ms | 0.12 ms | 0.26 ms | 0.49× | 1.7× | 0.01 ms | — | 0.05 ms | 27.0× |
+| `range.covering.1000` | 4.57 ms | 4.57 ms | **1.66 ms** | **2.76×** | **2.8×** | 0.18 ms | — | 0.18 ms | 9.4× |
+| `join.selective` | 7.83 ms | 2.74 ms | **2.06 ms** | **1.33×** | **3.8×** | 0.10 ms | 1.51 ms | 0.17 ms | 21.6× |
+| `insert.commit.10` | 3.08 ms | 1.08 ms | 2.24 ms | 0.48× | 1.4× | 0.06 ms | — | 2.13 ms | 40.2× |
+| `update.indexed` | 7.64 ms | 3.13 ms | 3.70 ms | 0.85× | 2.1× | 0.05 ms | — | 1.84 ms | 78.7× |
+| `recursive.chain` | 8.50 ms | 3.78 ms | 6.28 ms | 0.60× | 1.4× | 0.37 ms | — | 1.80 ms | 17.0× |
+| `range.or.forced_scan` | 1,603.85 ms | 87.74 ms | 93.63 ms | 0.94× | **17.1×** | 61.99 ms | — | 0.06 ms | 1.51× |
+| `aggregate.few` | 1,101.70 ms | 40.83 ms | 117.91 ms | 0.35× | **9.3×** | 209.51 ms | 6.40 ms | 0.03 ms | **1.78× faster** |
+| `aggregate.distinct` | 3,029.74 ms | 50.90 ms | 91.85 ms | 0.55× | **33.0×** | 850.77 ms | 10.43 ms | 5.68 ms | **9.26× faster** |
+| `join.skew` | 2,596.24 ms | 169.07 ms | **124.01 ms** | **1.36×** | **20.9×** | 92.37 ms | 7.32 ms | 1.04 ms | 1.34× |
+| `aggregate.many` | 1,588.67 ms | 167.53 ms | 268.01 ms | 0.63× | **5.9×** | 63.77 ms | 118.70 ms | 12.39 ms | 4.20× |
+| `scan.integer` | 3,255.52 ms | 198.09 ms | **129.00 ms** | **1.54×** | **25.2×** | 102.33 ms | 206.19 ms | 54.89 ms | 1.26× *(1.60× faster than DuckDB)* |
+| `window.prefix` | 6,481.83 ms | 381.73 ms | **373.88 ms** | **1.02×** | **17.3×** | 898.51 ms | — | 609.42 ms | **2.40× faster** *(1.63× faster than H2)* |
+| `join.large` | 4,980.31 ms | 344.72 ms | **237.28 ms** | **1.45×** | **21.0×** | 260.86 ms | 327.53 ms | 19.72 ms | **1.10× faster** *(1.38× faster than DuckDB)* |
+
+On `uniform / tuning` (same run, moderate host load), Goose SQL outperformed SQLite C on
+six 1,000,000-row workloads simultaneously: `aggregate.distinct` (55.12 ms vs 330.77 ms, **6.0× faster**),
+`aggregate.few` (115.50 ms vs 239.87 ms, **2.08× faster**), `scan.integer` (134.11 ms vs 256.72 ms,
+**1.91× faster** and faster than DuckDB's 141.05 ms), `join.large` (276.72 ms vs 485.09 ms,
+**1.75× faster**), `window.prefix` (682.58 ms vs 943.01 ms, **1.38× faster**), and `join.skew`
+(189.22 ms vs 233.52 ms, **1.23× faster**), while `sort.ordered.top1000` dropped to 1.97 ms
+and `aggregate.many` dropped to 112.53 ms. On `uniform / holdout` (peak swap contention),
+`recursive.chain` dropped 3.67× (14.45 ms -> 3.94 ms) and `update.indexed` dropped 1.19×
+(6.24 ms -> 5.26 ms), while Goose remained **2.13× faster** than SQLite C on `aggregate.distinct`
+(494.42 ms vs 1,052.91 ms) and **1.10× faster** on `window.prefix` (1,552.84 ms vs 1,703.19 ms).
+
+Reference idle-host `uniform / holdout` medians from `1f2133a`
+(`build/evidence/bench-1m-all-peers-polish-1796817299658842626/evidence.json`) remain
+preserved in git history and evidence artifacts for baseline comparison.

@@ -36,6 +36,16 @@ fn check_access() -> i32 {
     if gs_engine_runtime::control.phase != gs_engine_runtime::READY || !gs_engine_runtime::guarded() { return gs_memory::MISUSE; }
     let guarded = gs_host_native::api_guard(); if guarded != 0 { return guarded; }
     let traced = gs_c_trace::guarded_status(); if traced != 0 { return traced; }
+    if gs_engine_c_exports::state.context == 0 && gs_engine_c_exports::state.charged == 0 { return 0; }
+    let reconciled = gs_engine_c_exports::reconcile(gs_engine_runtime::broker);
+    return gs_host::sql_native(reconciled.status);
+}
+// Called from private C-ABI exports right after platform/public.c enter()
+// already verified gs_host_api_guard().
+fn check_access_guarded() -> i32 {
+    if gs_engine_runtime::control.phase != gs_engine_runtime::READY || !gs_engine_runtime::guarded() { return gs_memory::MISUSE; }
+    let traced = gs_c_trace::guarded_status(); if traced != 0 { return traced; }
+    if gs_engine_c_exports::state.context == 0 && gs_engine_c_exports::state.charged == 0 { return 0; }
     let reconciled = gs_engine_c_exports::reconcile(gs_engine_runtime::broker);
     return gs_host::sql_native(reconciled.status);
 }
